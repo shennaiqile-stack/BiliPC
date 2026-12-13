@@ -83,7 +83,7 @@
     prevView: "feed",
     loggedIn: false,
     user: null,
-    appVersion: "1.0.2",
+    appVersion: "1.0.3",
     updateInfo: null,
     updatePollTimer: null,
     updateBusy: false,
@@ -117,6 +117,8 @@
     searchKeyword: "",
     searchPage: 1,
     searchType: "all",
+    msgTab: "dm",
+    msgActivePeer: null,
     loadingGrid: false,
 
     // Live player state
@@ -624,6 +626,7 @@
     popular: "全站热门",
     ranking: "分区排行",
     favorites: "我的收藏",
+    messages: "消息中心",
     watch_later: "稍后再看",
     history: "历史记录",
     search: "搜索结果",
@@ -651,11 +654,13 @@
     triggerAnim(titleEl, "title-enter");
 
     const isStory = view === "story";
-    $("gridView").classList.toggle("hidden", isStory);
+    const isMessages = view === "messages";
+    $("gridView").classList.toggle("hidden", isStory || isMessages);
     $("storyView").classList.toggle("hidden", !isStory);
+    $("messagesView").classList.toggle("hidden", !isMessages);
     $("subBar").classList.add("hidden");
     $("spaceBanner").classList.add("hidden");
-    triggerAnim(isStory ? $("storyView") : $("gridView"), "view-enter");
+    triggerAnim(isStory ? $("storyView") : (isMessages ? $("messagesView") : $("gridView")), "view-enter");
     if (view !== "feed") $("gridView").scrollTop = 0;
 
     if (isStory) {
@@ -670,6 +675,10 @@
         else playCurrentStory();
       }
       syncUpscalerUI();
+    } else if (isMessages) {
+      pauseStoryVideo();
+      syncUpscalerUI();
+      loadMessagesView();
     } else {
       pauseStoryVideo();
       syncUpscalerUI();
@@ -4005,6 +4014,258 @@
   }
 
   // ------------------------------------------------------------------
+  // Message Center (Unread Badge, DM Chat, Reply / @ / Like / Sys)
+  // ------------------------------------------------------------------
+  function updateMsgBadges(d) {
+    if (!d) return;
+    const setBadge = (id, n) => {
+      const el = $(id);
+      if (!el) return;
+      const num = Number(n || 0);
+      el.classList.toggle("hidden", num <= 0);
+      el.textContent = num > 99 ? "99+" : String(num);
+    };
+    setBadge("msgNavBadge", d.total);
+    setBadge("msgTabNumDm", d.dm);
+    setBadge("msgTabNumReply", d.reply);
+    setBadge("msgTabNumAt", d.at);
+    setBadge("msgTabNumLike", d.like);
+    setBadge("msgTabNumSys", d.sys_msg);
+  }
+
+  async function refreshMsgUnread() {
+    if (!state.loggedIn) {
+      updateMsgBadges({ total: 0, dm: 0, reply: 0, at: 0, like: 0, sys_msg: 0 });
+      return;
+    }
+    try {
+      const res = await apiGet("/api/msg/unread");
+      if (res.code === 0 && res.data) updateMsgBadges(res.data);
+    } catch {}
+  }
+
+  function loadMessagesView() {
+    refreshMsgUnread();
+    document.querySelectorAll("#msgTabs .sub-pill").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mtab === state.msgTab);
+    });
+    const isDm = state.msgTab === "dm";
+    $("msgDmLayout").classList.toggle("hidden", !isDm);
+    $("msgFeedList").classList.toggle("hidden", isDm);
+    if (isDm) loadDmSessions();
+    else loadMsgFeed(state.msgTab);
+  }
+
+  async function loadDmSessions() {
+    const listEl = $("msgSessionList");
+    if (!state.loggedIn) {
+      listEl.innerHTML = `<div class="empty-tip">请先扫码登录查看私信</div>`;
+      return;
+    }
+    listEl.innerHTML = `<div class="empty-tip">加载私信会话中...</div>`;
+    const res = await apiGet("/api/msg/sessions");
+    if (res.code !== 0) {
+      listEl.innerHTML = `<div class="empty-tip">${escapeHtml(res.message || "加载私信失败")}</div>`;
+      return;
+    }
+    const items = res.data?.items || [];
+    if (!items.length) {
+      listEl.innerHTML = `<div class="empty-tip">暂无私信会话</div>`;
+      return;
+    }
+    listEl.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    for (const s of items) {
+      const row = document.createElement("div");
+      row.className = `msg-session-item ${state.msgActivePeer?.talker_id === s.talker_id ? "active" : ""}`;
+      row.dataset.tid = s.talker_id;
+      const avatarHtml = s.face
+        ? `<img class="msg-session-avatar" src="${proxyImg(s.face)}" alt="" />`
+        : `<div class="msg-session-avatar" style="display:grid;place-items:center;background:linear-gradient(135deg,#ff5d8f,#7c3aed);color:#fff;font-weight:700;font-size:14px;">${escapeHtml((s.uname || "B").slice(0, 1))}</div>`;
+      row.innerHTML = `
+        ${avatarHtml}
+        <div class="msg-session-meta">
+          <div class="msg-session-top">
+            <span class="msg-session-name">${escapeHtml(s.uname)}</span>
+            <span class="msg-session-time">${escapeHtml(s.time_text)}</span>
+          </div>
+          <div class="msg-session-sub">
+            <span class="msg-session-preview">${escapeHtml(s.last_text || "")}</span>
+            ${s.unread_count > 0 ? `<span class="msg-session-unread">${s.unread_count > 99 ? "99+" : s.unread_count}</span>` : ""}
+          </div>
+        </div>
+      `;
+      row.addEventListener("click", () => openDmConversation(s, row));
+      frag.appendChild(row);
+    }
+    listEl.appendChild(frag);
+    if (!state.msgActivePeer && items[0]) {
+      openDmConversation(items[0], listEl.firstElementChild);
+    }
+  }
+
+  async function openDmConversation(session, rowEl = null) {
+    state.msgActivePeer = session;
+    document.querySelectorAll("#msgSessionList .msg-session-item").forEach((el) => {
+      el.classList.toggle("active", el.dataset.tid === session.talker_id);
+    });
+    if (rowEl) rowEl.querySelector(".msg-session-unread")?.remove();
+
+    $("msgChatPeerName").textContent = session.uname || `用户 ${session.talker_id}`;
+    $("msgChatPeerSign").textContent = session.sign || (session.is_official ? "B站官方通知" : "");
+    $("msgPeerSpaceBtn").classList.toggle("hidden", Boolean(session.is_official));
+    $("msgDmInput").disabled = false;
+    $("msgDmSendBtn").disabled = false;
+
+    const bodyEl = $("msgChatBody");
+    bodyEl.innerHTML = `<div class="empty-tip">加载聊天记录中...</div>`;
+    const res = await apiGet(`/api/msg/session_msgs?talker_id=${encodeURIComponent(session.talker_id)}`);
+    if (res.code !== 0) {
+      bodyEl.innerHTML = `<div class="empty-tip">${escapeHtml(res.message || "加载消息失败")}</div>`;
+      return;
+    }
+    const msgs = res.data?.items || [];
+    if (!msgs.length) {
+      bodyEl.innerHTML = `<div class="empty-tip">暂无聊天记录，打个招呼吧</div>`;
+      return;
+    }
+    bodyEl.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    for (const m of msgs) {
+      const wrap = document.createElement("div");
+      wrap.className = `msg-bubble-row ${m.is_mine ? "mine" : ""}`;
+      let innerHtml = "";
+      if (m.image_url) {
+        innerHtml = `<img class="msg-bubble-img" src="${proxyImg(m.image_url)}" alt="图片" />`;
+      } else if (m.video) {
+        innerHtml = `
+          <div class="msg-bubble-video">
+            ${m.video.cover ? `<img src="${proxyImg(m.video.cover)}" alt="" />` : ""}
+            <span>${escapeHtml(m.video.title || "视频分享")}</span>
+          </div>`;
+      } else {
+        innerHtml = `<div class="msg-bubble">${escapeHtml(m.text || "")}</div>`;
+      }
+      wrap.innerHTML = `${innerHtml}<span class="msg-bubble-time">${escapeHtml(m.time_text || "")}</span>`;
+      if (m.image_url) {
+        wrap.querySelector(".msg-bubble-img")?.addEventListener("click", () => openImageViewer(m.image_url));
+      }
+      if (m.video) {
+        wrap.querySelector(".msg-bubble-video")?.addEventListener("click", () => {
+          openPlayer(m.video.aid || "", m.video.bvid || "", "");
+        });
+      }
+      frag.appendChild(wrap);
+    }
+    bodyEl.appendChild(frag);
+    bodyEl.scrollTop = bodyEl.scrollHeight;
+    refreshMsgUnread();
+  }
+
+  async function loadMsgFeed(kind) {
+    const listEl = $("msgFeedList");
+    if (!state.loggedIn) {
+      listEl.innerHTML = `<div class="empty-tip">请先扫码登录查看消息</div>`;
+      return;
+    }
+    listEl.innerHTML = `<div class="empty-tip">正在加载消息...</div>`;
+    const res = await apiGet(`/api/msg/feed?kind=${encodeURIComponent(kind)}`);
+    if (res.code !== 0) {
+      listEl.innerHTML = `<div class="empty-tip">${escapeHtml(res.message || "加载消息失败")}</div>`;
+      return;
+    }
+    const items = res.data?.items || [];
+    if (!items.length) {
+      listEl.innerHTML = `<div class="empty-tip">暂无此类消息</div>`;
+      return;
+    }
+    listEl.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    for (const it of items) {
+      const card = document.createElement("article");
+      const hasVideo = Boolean(it.aid || it.bvid);
+      card.className = `msg-card ${hasVideo ? "clickable" : ""}`;
+      if (kind === "sys") {
+        card.innerHTML = `
+          <div class="msg-card-main">
+            <div class="msg-card-head">
+              <span class="msg-card-user">${escapeHtml(it.title || "系统通知")}</span>
+              <span class="msg-card-time">${escapeHtml(it.time_text || "")}</span>
+            </div>
+            <div class="msg-card-content">${escapeHtml(it.content || "")}</div>
+          </div>
+        `;
+      } else {
+        card.innerHTML = `
+          <img class="msg-card-avatar clickable" src="${proxyImg(it.avatar)}" alt="" title="点击进入 UP 主空间" />
+          <div class="msg-card-main">
+            <div class="msg-card-head">
+              <span class="msg-card-user clickable">${escapeHtml(it.uname || "B站用户")}</span>
+              <span class="msg-card-action">${escapeHtml(it.action || "")}</span>
+              <span class="msg-card-time">${escapeHtml(it.time_text || "")}</span>
+            </div>
+            ${it.content ? `<div class="msg-card-content">${escapeHtml(it.content)}</div>` : ""}
+            ${it.quote ? `<div class="msg-card-quote">${escapeHtml(it.quote)}</div>` : ""}
+            ${!it.quote && it.source_title && it.source_title !== it.content ? `<div class="msg-card-quote">${escapeHtml(it.source_title)}</div>` : ""}
+          </div>
+          ${it.cover ? `<img class="msg-card-thumb" src="${proxyImg(it.cover, "@240w_150h_1c.webp")}" alt="" />` : ""}
+        `;
+        if (it.uid) {
+          card.querySelector(".msg-card-avatar")?.addEventListener("click", (e) => {
+            e.stopPropagation();
+            openUpSpace(it.uid);
+          });
+          card.querySelector(".msg-card-user")?.addEventListener("click", (e) => {
+            e.stopPropagation();
+            openUpSpace(it.uid);
+          });
+        }
+        if (hasVideo) {
+          card.addEventListener("click", () => openPlayer(it.aid || "", it.bvid || "", ""));
+        }
+      }
+      frag.appendChild(card);
+    }
+    listEl.appendChild(frag);
+    refreshMsgUnread();
+  }
+
+  function bindMessageEvents() {
+    document.querySelectorAll("#msgTabs .sub-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (state.msgTab === btn.dataset.mtab) return;
+        state.msgTab = btn.dataset.mtab;
+        loadMessagesView();
+      });
+    });
+    $("msgPeerSpaceBtn")?.addEventListener("click", () => {
+      if (state.msgActivePeer?.talker_id) openUpSpace(state.msgActivePeer.talker_id);
+    });
+    $("msgDmForm")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!state.msgActivePeer?.talker_id) return;
+      const input = $("msgDmInput");
+      const text = input.value.trim();
+      if (!text) return;
+      input.disabled = true;
+      $("msgDmSendBtn").disabled = true;
+      const res = await apiPost("/api/msg/send", {
+        talker_id: state.msgActivePeer.talker_id,
+        text,
+      });
+      input.disabled = false;
+      $("msgDmSendBtn").disabled = false;
+      if (res.code === 0) {
+        input.value = "";
+        openDmConversation(state.msgActivePeer);
+      } else {
+        toast(res.message || "私信发送失败");
+      }
+      input.focus();
+    });
+  }
+
+  // ------------------------------------------------------------------
   // Bootstrap
   // ------------------------------------------------------------------
   async function boot() {
@@ -4017,7 +4278,10 @@
     applyTheme();
     initEvents();
     bindUpdateEvents();
+    bindMessageEvents();
     await refreshStatus();
+    refreshMsgUnread();
+    setInterval(() => refreshMsgUnread(), 60000);
     loadFeed(true, state.loggedIn ? 1 : 2);
     // Automatically prompt QR login on first open when not yet logged in
     if (!state.loggedIn) {

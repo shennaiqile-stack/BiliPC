@@ -34,7 +34,7 @@ ROOT_DIR = DATA_DIR
 STATIC_DIR = BUNDLE_DIR / "static"
 CUSTOM_BG_GLOB = "custom_bg.*"
 
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 GITHUB_REPO = "shennaiqile-stack/BiliPC"
 ALLOWED_UPDATE_HOSTS = (
     "github.com",
@@ -786,6 +786,24 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             self._send_json(client.get_search_suggest(term))
             return
 
+        if path == "/api/msg/unread":
+            self._send_json(client.get_msg_unread())
+            return
+
+        if path == "/api/msg/feed":
+            kind = q("kind", "reply").strip()
+            self._send_json(client.get_msg_feed(kind))
+            return
+
+        if path == "/api/msg/sessions":
+            self._send_json(client.get_dm_sessions())
+            return
+
+        if path == "/api/msg/session_msgs":
+            talker_id = q("talker_id", "").strip()
+            self._send_json(client.get_dm_messages(talker_id))
+            return
+
         if path == "/api/search":
             keyword = q("keyword", "").strip()
             page = int(q("page", "1") or 1)
@@ -1158,6 +1176,12 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/update/apply":
             self._send_json(apply_downloaded_update())
+            return
+
+        if path == "/api/msg/send":
+            talker_id = str(body.get("talker_id") or "").strip()
+            text = str(body.get("text") or "").strip()
+            self._send_json(client.send_dm_message(talker_id, text))
             return
 
         self.send_error(HTTPStatus.NOT_FOUND, "Unknown API endpoint")

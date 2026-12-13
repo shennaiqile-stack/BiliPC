@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
@@ -2389,6 +2390,409 @@ class BiliClient:
                 "matches": out,
             },
         }
+
+    # ------------------------------------------------------------------
+    # Message Center (Unread, Reply, @Me, Likes, System Notify, Direct Messages)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _fmt_msg_time(ts: int) -> str:
+        if not ts:
+            return ""
+        now = time.time()
+        diff = max(0, now - ts)
+        if diff < 60:
+            return "刚刚"
+        if diff < 3600:
+            return f"{int(diff // 60)}分钟前"
+        if diff < 86400:
+            return f"{int(diff // 3600)}小时前"
+        lt = time.localtime(ts)
+        now_lt = time.localtime(now)
+        if lt.tm_year == now_lt.tm_year:
+            return time.strftime("%m-%d %H:%M", lt)
+        return time.strftime("%Y-%m-%d %H:%M", lt)
+
+    @staticmethod
+    def _extract_video_ref(item_obj: dict[str, Any]) -> tuple[str, str]:
+        aid = ""
+        bvid = ""
+        uri = str(item_obj.get("uri") or "")
+        bv_m = re.search(r"(BV[0-9A-Za-z]{10,})", uri, re.I)
+        if bv_m:
+            bvid = bv_m.group(1)
+        av_m = re.search(r"/video/av(\d+)", uri, re.I)
+        if av_m:
+            aid = av_m.group(1)
+        if not aid and not bvid:
+            biz_id = int(item_obj.get("business_id") or 0)
+            subj = str(item_obj.get("subject_id") or "")
+            if biz_id == 1 and subj.isdigit():
+                aid = subj
+        return aid, bvid
+
+    @staticmethod
+    def _parse_dm_content(msg_type: int, raw_content: str) -> dict[str, Any]:
+        text = ""
+        image_url = ""
+        video_ref: dict[str, str] | None = None
+        obj: dict[str, Any] = {}
+        try:
+            parsed = json.loads(raw_content or "{}")
+            if isinstance(parsed, dict):
+                obj = parsed
+        except Exception:
+            text = str(raw_content or "")
+
+        if msg_type == 1:
+            text = str(obj.get("content") or text or "")
+        elif msg_type == 2:
+            image_url = str(obj.get("url") or "")
+            if image_url.startswith("//"):
+                image_url = "https:" + image_url
+            text = "[图片]"
+        elif msg_type == 5:
+            text = "撤回了一条消息"
+        elif msg_type == 6:
+            text = str(obj.get("text") or "[表情]")
+        elif msg_type == 7:
+            title = str(obj.get("title") or "分享内容")
+            bvid = str(obj.get("bvid") or "")
+            aid = str(obj.get("id") or "")
+            cover = str(obj.get("thumb") or "")
+            if cover.startswith("//"):
+                cover = "https:" + cover
+            text = f"[分享] {title}"
+            if bvid or (aid and aid.isdigit()):
+                video_ref = {"aid": aid, "bvid": bvid, "title": title, "cover": cover}
+        elif msg_type in (10, 11, 12, 13, 18):
+            title = str(obj.get("title") or obj.get("text") or obj.get("content") or "")
+            text = title or "[卡片消息]"
+        else:
+            text = str(obj.get("content") or obj.get("text") or obj.get("title") or "[消息]")
+
+        return {
+            "msg_type": msg_type,
+            "text": text,
+            "image_url": image_url,
+            "video": video_ref,
+        }
+
+    def get_msg_unread(self) -> dict[str, Any]:
+        if not self.is_logged_in:
+            return {
+                "code": 0,
+                "data": {"reply": 0, "at": 0, "like": 0, "sys_msg": 0, "dm": 0, "total": 0},
+            }
+        r1 = self._request_json(
+            "https://api.bilibili.com/x/msgfeed/unread",
+            use_web_ua=True,
+            use_cookie=True,
+            timeout=8,
+        )
+        r2 = self._request_json(
+            "https://api.vc.bilibili.com/session_svr/v1/session_svr/single_unread",
+            use_web_ua=True,
+            use_cookie=True,
+            timeout=8,
+        )
+        d1 = r1.get("data") or {} if r1.get("code") == 0 else {}
+        d2 = r2.get("data") or {} if r2.get("code") == 0 else {}
+        reply_n = int(d1.get("reply") or 0)
+        at_n = int(d1.get("at") or 0)
+        like_n = int(d1.get("like") or 0)
+        sys_n = int(d1.get("sys_msg") or 0)
+        dm_n = int(d2.get("follow_unread") or 0) + int(d2.get("unfollow_unread") or 0)
+        return {
+            "code": 0,
+            "data": {
+                "reply": reply_n,
+                "at": at_n,
+                "like": like_n,
+                "sys_msg": sys_n,
+                "dm": dm_n,
+                "total": reply_n + at_n + like_n + sys_n + dm_n,
+            },
+        }
+
+    def get_msg_feed(self, kind: str = "reply") -> dict[str, Any]:
+        if not self.is_logged_in:
+            return {"code": -101, "message": "请先扫码登录查看消息"}
+        k = (kind or "reply").strip().lower()
+
+        if k == "sys":
+            res = self._request_json(
+                "https://message.bilibili.com/x/sys-msg/query_user_notify",
+                params={"page_size": "20", "build": "0", "mobi_app": "web"},
+                use_web_ua=True,
+                use_cookie=True,
+            )
+            if res.get("code") != 0:
+                return res
+            items = []
+            for it in (res.get("data") or {}).get("system_notify_list") or []:
+                items.append(
+                    {
+                        "id": str(it.get("id") or ""),
+                        "title": str(it.get("title") or "系统通知"),
+                        "content": str(it.get("content") or ""),
+                        "time_text": str(it.get("time_at") or ""),
+                    }
+                )
+            return {"code": 0, "data": {"items": items}}
+
+        if k == "like":
+            res = self._request_json(
+                "https://api.bilibili.com/x/msgfeed/like",
+                params={"build": "0", "mobi_app": "web"},
+                use_web_ua=True,
+                use_cookie=True,
+            )
+            if res.get("code") != 0:
+                return res
+            d = res.get("data") or {}
+            raw_items = list((d.get("latest") or {}).get("items") or []) + list(
+                (d.get("total") or {}).get("items") or []
+            )
+            items = []
+            seen: set[str] = set()
+            for it in raw_items:
+                mid_id = str(it.get("id") or "")
+                if mid_id and mid_id in seen:
+                    continue
+                if mid_id:
+                    seen.add(mid_id)
+                users = it.get("users") or []
+                first_u = users[0] if users else {}
+                names = [str(u.get("nickname") or "") for u in users[:2] if u.get("nickname")]
+                counts = int(it.get("counts") or len(users) or 1)
+                who = "、".join(names) + (f" 等 {counts} 人" if counts > len(names) else "")
+                sub = it.get("item") or {}
+                aid, bvid = self._extract_video_ref(sub)
+                cover = str(sub.get("image") or "")
+                if cover.startswith("//"):
+                    cover = "https:" + cover
+                ts = int(it.get("like_time") or 0)
+                items.append(
+                    {
+                        "id": mid_id,
+                        "uid": str(first_u.get("mid") or ""),
+                        "uname": who or "B站用户",
+                        "avatar": str(first_u.get("avatar") or ""),
+                        "action": f"赞了你的{sub.get('business') or '内容'}",
+                        "content": str(sub.get("title") or sub.get("desc") or ""),
+                        "source_title": str(sub.get("title") or ""),
+                        "cover": cover,
+                        "time_text": self._fmt_msg_time(ts),
+                        "aid": aid,
+                        "bvid": bvid,
+                    }
+                )
+            return {"code": 0, "data": {"items": items}}
+
+        endpoint = (
+            "https://api.bilibili.com/x/msgfeed/at"
+            if k == "at"
+            else "https://api.bilibili.com/x/msgfeed/reply"
+        )
+        res = self._request_json(
+            endpoint,
+            params={"build": "0", "mobi_app": "web"},
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0:
+            return res
+        items = []
+        for it in (res.get("data") or {}).get("items") or []:
+            u = it.get("user") or {}
+            sub = it.get("item") or {}
+            aid, bvid = self._extract_video_ref(sub)
+            cover = str(sub.get("image") or "")
+            if cover.startswith("//"):
+                cover = "https:" + cover
+            ts = int(it.get("reply_time") or it.get("at_time") or 0)
+            items.append(
+                {
+                    "id": str(it.get("id") or ""),
+                    "uid": str(u.get("mid") or ""),
+                    "uname": str(u.get("nickname") or "B站用户"),
+                    "avatar": str(u.get("avatar") or ""),
+                    "action": (
+                        f"在{sub.get('business') or '评论'}中 @ 了你"
+                        if k == "at"
+                        else f"回复了你的{sub.get('business') or '评论'}"
+                    ),
+                    "content": str(sub.get("source_content") or ""),
+                    "quote": str(sub.get("target_reply_content") or sub.get("root_reply_content") or ""),
+                    "source_title": str(sub.get("title") or ""),
+                    "cover": cover,
+                    "time_text": self._fmt_msg_time(ts),
+                    "aid": aid,
+                    "bvid": bvid,
+                }
+            )
+        return {"code": 0, "data": {"items": items}}
+
+    def get_dm_sessions(self) -> dict[str, Any]:
+        if not self.is_logged_in:
+            return {"code": -101, "message": "请先扫码登录查看私信"}
+        res = self._request_json(
+            "https://api.vc.bilibili.com/session_svr/v1/session_svr/get_sessions",
+            params={
+                "session_type": "1",
+                "group_fold": "1",
+                "unfollow_fold": "0",
+                "sort_rule": "2",
+                "size": "30",
+            },
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0:
+            return res
+        raw_sessions = (res.get("data") or {}).get("session_list") or []
+        uids = [
+            str(s.get("talker_id"))
+            for s in raw_sessions
+            if s.get("talker_id") and int(s.get("session_type", 1)) == 1
+        ]
+        cards_map: dict[str, dict[str, Any]] = {}
+        if uids:
+            cr = self._request_json(
+                "https://api.vc.bilibili.com/account/v1/user/cards",
+                params={"uids": ",".join(uids[:30])},
+                use_web_ua=True,
+                use_cookie=True,
+            )
+            if cr.get("code") == 0 and isinstance(cr.get("data"), list):
+                for c in cr["data"]:
+                    cards_map[str(c.get("mid") or "")] = c
+
+        out = []
+        for s in raw_sessions:
+            if int(s.get("session_type", 1)) != 1:
+                continue
+            tid = str(s.get("talker_id") or "")
+            if not tid:
+                continue
+            card = cards_map.get(tid) or {}
+            acc_info = s.get("account_info") or {}
+            last_msg = s.get("last_msg") or {}
+            parsed = self._parse_dm_content(
+                int(last_msg.get("msg_type") or 1),
+                str(last_msg.get("content") or ""),
+            )
+            ts = int(last_msg.get("timestamp") or 0)
+            face = str(card.get("face") or acc_info.get("pic_url") or "")
+            if face.startswith("//"):
+                face = "https:" + face
+            uname = str(card.get("name") or acc_info.get("name") or f"用户 {tid}")
+            out.append(
+                {
+                    "talker_id": tid,
+                    "uname": uname,
+                    "face": face,
+                    "sign": str(card.get("sign") or ""),
+                    "is_official": bool(acc_info) or int(s.get("system_msg_type") or 0) > 0,
+                    "unread_count": int(s.get("unread_count") or 0),
+                    "last_text": parsed["text"],
+                    "last_ts": ts,
+                    "time_text": self._fmt_msg_time(ts),
+                }
+            )
+        return {"code": 0, "data": {"items": out}}
+
+    def get_dm_messages(self, talker_id: str) -> dict[str, Any]:
+        if not self.is_logged_in:
+            return {"code": -101, "message": "请先扫码登录查看私信"}
+        tid = str(talker_id or "").strip()
+        if not tid:
+            return {"code": -400, "message": "缺少会话对象"}
+        res = self._request_json(
+            "https://api.vc.bilibili.com/svr_sync/v1/svr_sync/fetch_session_msgs",
+            params={"talker_id": tid, "session_type": "1", "size": "40"},
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0:
+            return res
+        raw_msgs = list((res.get("data") or {}).get("messages") or [])
+        max_seq = int((res.get("data") or {}).get("max_seqno") or 0)
+        # Mark session read asynchronously/best-effort
+        if max_seq and self.cookies.get("bili_jct"):
+            try:
+                self._request_json(
+                    "https://api.vc.bilibili.com/session_svr/v1/session_svr/update_ack",
+                    params={
+                        "talker_id": tid,
+                        "session_type": "1",
+                        "ack_seqno": str(max_seq),
+                        "csrf": self.cookies["bili_jct"],
+                        "csrf_token": self.cookies["bili_jct"],
+                    },
+                    method="POST",
+                    use_web_ua=True,
+                    use_cookie=True,
+                    timeout=5,
+                )
+            except Exception:
+                pass
+
+        raw_msgs.reverse()  # chronological order
+        out = []
+        for m in raw_msgs:
+            parsed = self._parse_dm_content(
+                int(m.get("msg_type") or 1),
+                str(m.get("content") or ""),
+            )
+            ts = int(m.get("timestamp") or 0)
+            sender = str(m.get("sender_uid") or "")
+            out.append(
+                {
+                    "msg_key": str(m.get("msg_key") or ""),
+                    "sender_uid": sender,
+                    "is_mine": sender == str(self.mid),
+                    "msg_type": parsed["msg_type"],
+                    "text": parsed["text"],
+                    "image_url": parsed["image_url"],
+                    "video": parsed["video"],
+                    "time_text": self._fmt_msg_time(ts),
+                }
+            )
+        return {"code": 0, "data": {"items": out}}
+
+    def send_dm_message(self, talker_id: str, text: str) -> dict[str, Any]:
+        if not self.is_logged_in or not self.cookies.get("bili_jct"):
+            return {"code": -101, "message": "请先扫码登录发送私信"}
+        tid = str(talker_id or "").strip()
+        msg_text = (text or "").strip()
+        if not tid or not msg_text:
+            return {"code": -400, "message": "私信内容不能为空"}
+        csrf = self.cookies["bili_jct"]
+        dev_id = str(uuid.uuid4()).upper()
+        params = {
+            "msg[sender_uid]": str(self.mid),
+            "msg[receiver_id]": tid,
+            "msg[receiver_type]": "1",
+            "msg[msg_type]": "1",
+            "msg[msg_status]": "0",
+            "msg[content]": json.dumps({"content": msg_text}, ensure_ascii=False),
+            "msg[timestamp]": str(int(time.time())),
+            "msg[new_face_version]": "0",
+            "msg[dev_id]": dev_id,
+            "from_firework": "0",
+            "build": "0",
+            "mobi_app": "web",
+            "csrf": csrf,
+            "csrf_token": csrf,
+        }
+        return self._request_json(
+            "https://api.vc.bilibili.com/web_im/v1/web_im/send_msg",
+            params=params,
+            method="POST",
+            use_web_ua=True,
+            use_cookie=True,
+        )
 
     def get_mpd(self, key: str) -> str:
         cache = getattr(self, "_mpd_cache", {})
