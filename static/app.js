@@ -82,6 +82,10 @@
     prevView: "feed",
     loggedIn: false,
     user: null,
+    appVersion: "1.0.1",
+    updateInfo: null,
+    updatePollTimer: null,
+    updateBusy: false,
     quality: Number(localStorage.getItem("bili_qn") || 80),
     theme: localStorage.getItem("bili_theme") || "dark",
     upscaleMode: localStorage.getItem("bili_upscale") || "off",
@@ -584,6 +588,11 @@
     if (res.code !== 0) return;
     state.loggedIn = Boolean(res.data.logged_in);
     state.user = res.data.user || null;
+    if (res.data.version) {
+      state.appVersion = res.data.version;
+      const verEl = $("appVersionLabel");
+      if (verEl) verEl.textContent = `v${state.appVersion}`;
+    }
 
     if (state.loggedIn && state.user) {
       $("userName").textContent = state.user.uname || "B站用户";
@@ -3216,6 +3225,7 @@
         $("dmSettingsPanel").classList.add("hidden");
         $("storySettingsPopover").classList.add("hidden");
         if (!$("imageViewerModal").classList.contains("hidden")) closeImageViewer();
+        else if (!$("updateModal").classList.contains("hidden")) closeUpdateModal();
         else if (!$("shareModal").classList.contains("hidden")) closeShareModal();
         else if (!$("bgSettingsModal").classList.contains("hidden")) $("bgSettingsModal").classList.add("hidden");
         else if (!$("favModal").classList.contains("hidden")) closeFavModal();
@@ -3311,6 +3321,186 @@
   }
 
   // ------------------------------------------------------------------
+  // GitHub Auto-Update (Auto check on startup + One-click download & restart)
+  // ------------------------------------------------------------------
+  function formatBytes(bytes) {
+    if (!bytes || bytes <= 0) return "";
+    const mb = bytes / (1024 * 1024);
+    return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
+  }
+
+  function openUpdateModal(info) {
+    if (!info) return;
+    $("updCurrentVer").textContent = `v${info.current_version || state.appVersion}`;
+    $("updLatestVer").textContent = `v${info.latest_version || ""}`;
+    $("updSizeTag").textContent = info.asset_size ? formatBytes(info.asset_size) : "";
+    $("updNotes").textContent = info.notes || `BiliPC v${info.latest_version} 已发布，点击下方按钮即可自动更新。`;
+    $("updGithubLink").href = info.html_url || "https://github.com/shennaiqile-stack/BiliPC/releases";
+
+    const installBtn = $("updInstallBtn");
+    if (info.can_auto_install) {
+      installBtn.textContent = "立即更新并重启";
+      installBtn.disabled = false;
+      installBtn.style.display = "";
+    } else {
+      installBtn.style.display = "none";
+    }
+    $("updProgressWrap").classList.add("hidden");
+    $("updProgressBar").style.width = "0%";
+    $("updProgressPct").textContent = "0%";
+    $("updateModal").classList.remove("hidden");
+  }
+
+  function closeUpdateModal() {
+    if (state.updateBusy) return;
+    $("updateModal").classList.add("hidden");
+  }
+
+  async function checkForUpdates(manual = false) {
+    const btn = $("checkUpdateBtn");
+    const statusText = $("updateStatusText");
+    if (manual && statusText) statusText.textContent = "检测中...";
+
+    try {
+      const res = await apiGet("/api/update/check");
+      if (res.code !== 0 || !res.data) {
+        if (manual) {
+          toast(res.message || "检查更新失败，请检查网络连接");
+          if (statusText) statusText.textContent = "检查更新";
+        }
+        return;
+      }
+
+      const info = res.data;
+      state.updateInfo = info;
+      if (info.current_version) {
+        state.appVersion = info.current_version;
+        $("appVersionLabel").textContent = `v${info.current_version}`;
+      }
+
+      if (info.has_update) {
+        if (btn) btn.classList.add("has-update");
+        $("updateBadgeDot").classList.remove("hidden");
+        if (statusText) statusText.textContent = `发现 v${info.latest_version}`;
+        const ignored = localStorage.getItem("bili_ignored_ver") || "";
+        if (manual || ignored !== info.latest_version) {
+          openUpdateModal(info);
+        }
+      } else {
+        if (btn) btn.classList.remove("has-update");
+        $("updateBadgeDot").classList.add("hidden");
+        if (statusText) statusText.textContent = "已是最新";
+        if (manual) {
+          toast(`当前已是最新版本 v${state.appVersion}`);
+        }
+      }
+    } catch {
+      if (manual) {
+        toast("检查更新失败，请稍后重试");
+        if (statusText) statusText.textContent = "检查更新";
+      }
+    }
+  }
+
+  async function startAutoUpdate() {
+    const info = state.updateInfo;
+    if (!info || !info.download_url || state.updateBusy) return;
+    state.updateBusy = true;
+    const installBtn = $("updInstallBtn");
+    installBtn.disabled = true;
+    installBtn.textContent = "下载中...";
+    $("updSkipBtn").disabled = true;
+    $("updProgressWrap").classList.remove("hidden");
+    $("updProgressText").textContent = "正在连接 GitHub 下载更新包...";
+    $("updProgressPct").textContent = "0%";
+    $("updProgressBar").style.width = "0%";
+
+    const startRes = await apiPost("/api/update/start", {
+      download_url: info.download_url,
+      latest_version: info.latest_version,
+    });
+    if (startRes.code !== 0) {
+      state.updateBusy = false;
+      installBtn.disabled = false;
+      installBtn.textContent = "重试更新";
+      $("updSkipBtn").disabled = false;
+      toast(startRes.message || "启动下载失败");
+      return;
+    }
+
+    if (state.updatePollTimer) clearInterval(state.updatePollTimer);
+    state.updatePollTimer = setInterval(async () => {
+      try {
+        const pRes = await apiGet("/api/update/progress");
+        if (pRes.code !== 0 || !pRes.data) return;
+        const st = pRes.data;
+        const pct = Math.max(0, Math.min(100, Number(st.percent || 0)));
+        $("updProgressBar").style.width = `${pct}%`;
+        $("updProgressPct").textContent = `${pct}%`;
+
+        if (st.status === "downloading") {
+          const dl = formatBytes(st.downloaded);
+          const tot = formatBytes(st.total);
+          $("updProgressText").textContent = tot ? `正在下载更新 (${dl} / ${tot})` : `正在下载更新 (${dl || "..."})`;
+        } else if (st.status === "ready") {
+          clearInterval(state.updatePollTimer);
+          state.updatePollTimer = null;
+          $("updProgressBar").style.width = "100%";
+          $("updProgressPct").textContent = "100%";
+          $("updProgressText").textContent = "下载完成，正在替换并重启应用...";
+          installBtn.textContent = "正在重启...";
+          const applyRes = await apiPost("/api/update/apply", {});
+          if (applyRes.code === 0) {
+            toast("更新包已就绪，正在自动重启 BiliPC...");
+            setTimeout(() => {
+              try {
+                window.close();
+              } catch {}
+            }, 900);
+          } else {
+            state.updateBusy = false;
+            installBtn.disabled = false;
+            installBtn.textContent = "立即更新并重启";
+            $("updSkipBtn").disabled = false;
+            toast(applyRes.message || "安装更新失败");
+          }
+        } else if (st.status === "error") {
+          clearInterval(state.updatePollTimer);
+          state.updatePollTimer = null;
+          state.updateBusy = false;
+          installBtn.disabled = false;
+          installBtn.textContent = "重试更新";
+          $("updSkipBtn").disabled = false;
+          $("updProgressText").textContent = st.error || "下载失败";
+          toast(`更新下载失败：${st.error || "网络异常"}`);
+        }
+      } catch {}
+    }, 300);
+  }
+
+  function bindUpdateEvents() {
+    $("checkUpdateBtn")?.addEventListener("click", () => {
+      if (state.updateInfo && state.updateInfo.has_update) {
+        openUpdateModal(state.updateInfo);
+      } else {
+        checkForUpdates(true);
+      }
+    });
+    $("closeUpdateModal")?.addEventListener("click", closeUpdateModal);
+    $("updateModal")?.addEventListener("click", (e) => {
+      if (e.target === $("updateModal")) closeUpdateModal();
+    });
+    $("updSkipBtn")?.addEventListener("click", () => {
+      if (state.updateInfo?.latest_version) {
+        localStorage.setItem("bili_ignored_ver", state.updateInfo.latest_version);
+      }
+      closeUpdateModal();
+      toast("已忽略此版本，随时可在左下角手动检查更新");
+    });
+    $("updInstallBtn")?.addEventListener("click", startAutoUpdate);
+  }
+
+  // ------------------------------------------------------------------
   // Bootstrap
   // ------------------------------------------------------------------
   async function boot() {
@@ -3322,12 +3512,15 @@
 
     applyTheme();
     initEvents();
+    bindUpdateEvents();
     await refreshStatus();
     loadFeed(true, state.loggedIn ? 1 : 2);
     // Automatically prompt QR login on first open when not yet logged in
     if (!state.loggedIn) {
       openLoginModal();
     }
+    // Automatically check GitHub Releases on every startup (non-blocking)
+    setTimeout(() => checkForUpdates(false), 1500);
   }
 
   boot();

@@ -106,6 +106,16 @@
           <button class="ghost-btn" id="themeToggleBtn" title="切换深浅色主题">深色外观</button>
           <button class="ghost-btn" id="bgSettingsBtn" title="自定义主页背景">背景</button>
         </div>
+        <button class="sidebar-version-btn" id="checkUpdateBtn" title="检查 GitHub 新版本">
+          <span class="ver-left">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span id="appVersionLabel">v1.0.1</span>
+          </span>
+          <span class="ver-right">
+            <span id="updateStatusText">检查更新</span>
+            <span class="update-dot hidden" id="updateBadgeDot"></span>
+          </span>
+        </button>
       </div>
     </aside>
 
@@ -212,39 +222,11 @@
               <span class="dy-rail-num" id="storyFavNum">收藏</span>
             </button>
 
-            <button class="dy-rail-btn" id="storyCoinBtn" title="投币">
-              <span class="dy-rail-ico">
-                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v10M9 10h6" stroke-linecap="round"/></svg>
-              </span>
-              <span class="dy-rail-num">投币</span>
-            </button>
-
-            <button class="dy-rail-btn" id="storyTripleBtn" title="一键三连">
-              <span class="dy-rail-ico">
-                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-              </span>
-              <span class="dy-rail-num">三连</span>
-            </button>
-
             <button class="dy-rail-btn" id="storyShareBtn" title="分享视频">
               <span class="dy-rail-ico">
                 <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
               </span>
               <span class="dy-rail-num" id="storyShareNum">分享</span>
-            </button>
-
-            <button class="dy-rail-btn" id="storyOpenFullBtn" title="宽屏播放器打开">
-              <span class="dy-rail-ico">
-                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
-              </span>
-              <span class="dy-rail-num">宽屏</span>
-            </button>
-
-            <button class="dy-rail-btn subtle" id="storyDislikeBtn" title="不感兴趣，切换下一条">
-              <span class="dy-rail-ico">
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-              </span>
-              <span class="dy-rail-num">不看</span>
             </button>
           </div>
 
@@ -316,8 +298,20 @@
             </div>
 
             <div class="story-set-row">
-              <span>稍后再看</span>
-              <button class="ctrl-btn" id="storyWatchLaterBtn" title="添加至稍后再看">+ 加入列表</button>
+              <span>互动操作</span>
+              <div class="story-set-actions">
+                <button class="ctrl-btn" id="storyCoinBtn" title="投币">投币</button>
+                <button class="ctrl-btn" id="storyTripleBtn" title="一键三连">一键三连</button>
+              </div>
+            </div>
+
+            <div class="story-set-row">
+              <span>更多操作</span>
+              <div class="story-set-actions">
+                <button class="ctrl-btn" id="storyWatchLaterBtn" title="添加至稍后再看">稍后再看</button>
+                <button class="ctrl-btn" id="storyOpenFullBtn" title="宽屏播放器打开">宽屏</button>
+                <button class="ctrl-btn" id="storyDislikeBtn" title="不感兴趣，切换下一条">不看</button>
+              </div>
             </div>
           </div>
         </div>
@@ -750,6 +744,45 @@
         <button class="dm-seg-btn active" data-max="65">适中</button>
         <button class="dm-seg-btn" data-max="120">密集</button>
         <button class="dm-seg-btn" data-max="300">无限制</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 自动更新弹窗 -->
+  <div class="modal-backdrop hidden" id="updateModal">
+    <div class="modal-card update-modal">
+      <div class="modal-head">
+        <h3>发现新版本</h3>
+        <button class="icon-btn" id="closeUpdateModal" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <div class="update-ver-row">
+        <span class="update-ver-pill current" id="updCurrentVer">v1.0.1</span>
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+        <span class="update-ver-pill latest" id="updLatestVer">v1.0.2</span>
+        <span class="update-size-tag" id="updSizeTag"></span>
+      </div>
+
+      <div class="update-notes" id="updNotes">暂无更新说明</div>
+
+      <div class="update-progress-wrap hidden" id="updProgressWrap">
+        <div class="update-progress-head">
+          <span id="updProgressText">正在下载更新...</span>
+          <span id="updProgressPct">0%</span>
+        </div>
+        <div class="update-progress-track">
+          <div class="update-progress-bar" id="updProgressBar" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <div class="modal-foot update-foot">
+        <button class="ghost-btn" id="updSkipBtn">忽略此版本</button>
+        <div class="update-foot-right">
+          <a class="ghost-btn" id="updGithubLink" href="#" target="_blank" rel="noopener">前往 GitHub</a>
+          <button class="primary-btn" id="updInstallBtn">立即更新并重启</button>
+        </div>
       </div>
     </div>
   </div>

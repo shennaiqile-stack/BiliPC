@@ -34,6 +34,17 @@ ROOT_DIR = DATA_DIR
 STATIC_DIR = BUNDLE_DIR / "static"
 CUSTOM_BG_GLOB = "custom_bg.*"
 
+APP_VERSION = "1.0.1"
+GITHUB_REPO = "shennaiqile-stack/BiliPC"
+ALLOWED_UPDATE_HOSTS = (
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+    "raw.githubusercontent.com",
+)
+
 ALLOWED_PROXY_SUFFIXES = (
     "hdslb.com",
     "bilivideo.com",
@@ -68,6 +79,308 @@ BAD_CDN_LOCK = threading.Lock()
 LAST_ACTIVITY_TS: float = time.time()
 CLIENT_CONNECTED: bool = False
 CLIENT_CLOSED_EVENT = threading.Event()
+
+# Auto-update state
+UPDATE_LOCK = threading.Lock()
+UPDATE_STATE: dict[str, Any] = {
+    "status": "idle",  # idle | downloading | ready | installing | error
+    "downloaded": 0,
+    "total": 0,
+    "percent": 0,
+    "latest_version": "",
+    "file_path": "",
+    "error": "",
+}
+
+
+def _parse_version(tag: str) -> tuple[int, ...]:
+    cleaned = (tag or "").strip().lstrip("vV")
+    nums = [int(x) for x in re.findall(r"\d+", cleaned)]
+    return tuple(nums) if nums else (0,)
+
+
+def _is_allowed_update_url(url: str) -> bool:
+    try:
+        p = urllib.parse.urlparse(url)
+        host = (p.hostname or "").lower()
+        return p.scheme == "https" and any(
+            host == h or host.endswith("." + h) for h in ALLOWED_UPDATE_HOSTS
+        )
+    except Exception:
+        return False
+
+
+def check_github_update() -> dict[str, Any]:
+    api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+    headers = {
+        "User-Agent": f"BiliPC/{APP_VERSION}",
+        "Accept": "application/vnd.github+json",
+    }
+    tag = ""
+    release_name = ""
+    notes = ""
+    html_url = f"https://github.com/{GITHUB_REPO}/releases/latest"
+    download_url = ""
+    asset_size = 0
+    published_at = ""
+
+    api_err = ""
+    try:
+        req = urllib.request.Request(api_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=8, context=MEDIA_SSL_CTX) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        tag = str(data.get("tag_name") or "").strip()
+        release_name = str(data.get("name") or tag).strip()
+        notes = str(data.get("body") or "").strip()
+        html_url = str(data.get("html_url") or html_url).strip()
+        published_at = str(data.get("published_at") or "").strip()
+        for asset in data.get("assets") or []:
+            aname = str(asset.get("name") or "").lower()
+            if aname.endswith(".exe"):
+                download_url = str(asset.get("browser_download_url") or "").strip()
+                asset_size = int(asset.get("size") or 0)
+                if aname == "bilipc.exe":
+                    break
+    except Exception as e:
+        api_err = str(e)
+
+    # Fallback 1: resolve redirect from /releases/latest if GitHub API is rate-limited
+    if not tag:
+        try:
+            req = urllib.request.Request(
+                f"https://github.com/{GITHUB_REPO}/releases/latest",
+                headers={"User-Agent": f"BiliPC/{APP_VERSION}"},
+            )
+            with urllib.request.urlopen(req, timeout=8, context=MEDIA_SSL_CTX) as resp:
+                final_url = resp.geturl()
+            m = re.search(r"/releases/tag/([^/?#]+)", final_url)
+            if m:
+                tag = urllib.parse.unquote(m.group(1)).strip()
+                release_name = f"BiliPC {tag}"
+                html_url = final_url
+                download_url = (
+                    f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/BiliPC.exe"
+                )
+        except Exception:
+            pass
+
+    # Fallback 2: check repository tags if no formal Release exists yet
+    if not tag:
+        try:
+            req = urllib.request.Request(
+                f"https://api.github.com/repos/{GITHUB_REPO}/tags?per_page=10",
+                headers=headers,
+            )
+            with urllib.request.urlopen(req, timeout=8, context=MEDIA_SSL_CTX) as resp:
+                tags_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(tags_data, list) and tags_data:
+                best = max(
+                    tags_data,
+                    key=lambda item: _parse_version(str(item.get("name") or "")),
+                )
+                tag = str(best.get("name") or "").strip()
+                if tag:
+                    release_name = f"BiliPC {tag}"
+                    html_url = f"https://github.com/{GITHUB_REPO}/releases/tag/{tag}"
+                    download_url = (
+                        f"https://raw.githubusercontent.com/{GITHUB_REPO}/{tag}/release/BiliPC.exe"
+                    )
+        except Exception as e2:
+            return {
+                "code": -1,
+                "message": f"检查更新失败: {api_err or e2}",
+                "data": {"current_version": APP_VERSION, "has_update": False},
+            }
+
+    if not tag:
+        return {
+            "code": 0,
+            "data": {
+                "current_version": APP_VERSION,
+                "latest_version": APP_VERSION,
+                "has_update": False,
+                "html_url": html_url,
+                "can_auto_install": bool(getattr(sys, "frozen", False)),
+            },
+        }
+
+    if not download_url:
+        download_url = (
+            f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/BiliPC.exe"
+        )
+
+    latest_ver = tag.lstrip("vV")
+    has_update = _parse_version(latest_ver) > _parse_version(APP_VERSION)
+    return {
+        "code": 0,
+        "data": {
+            "current_version": APP_VERSION,
+            "latest_version": latest_ver,
+            "tag": tag,
+            "has_update": has_update,
+            "release_name": release_name or f"BiliPC {tag}",
+            "notes": notes,
+            "html_url": html_url,
+            "download_url": download_url,
+            "asset_size": asset_size,
+            "published_at": published_at,
+            "can_auto_install": bool(getattr(sys, "frozen", False)),
+        },
+    }
+
+
+def start_update_download(download_url: str, latest_version: str) -> dict[str, Any]:
+    if not _is_allowed_update_url(download_url):
+        return {"code": -400, "message": "非法的更新下载地址"}
+
+    with UPDATE_LOCK:
+        if UPDATE_STATE["status"] == "downloading":
+            return {"code": 0, "data": dict(UPDATE_STATE)}
+        UPDATE_STATE.update(
+            {
+                "status": "downloading",
+                "downloaded": 0,
+                "total": 0,
+                "percent": 0,
+                "latest_version": latest_version,
+                "file_path": "",
+                "error": "",
+            }
+        )
+
+    def _worker() -> None:
+        upd_dir = DATA_DIR / "update"
+        upd_dir.mkdir(parents=True, exist_ok=True)
+        part_path = upd_dir / "BiliPC_new.exe.part"
+        final_path = upd_dir / "BiliPC_new.exe"
+        try:
+            req = urllib.request.Request(
+                download_url,
+                headers={"User-Agent": f"BiliPC/{APP_VERSION}"},
+            )
+            with urllib.request.urlopen(req, timeout=30, context=MEDIA_SSL_CTX) as resp:
+                total = int(resp.headers.get("Content-Length") or 0)
+                with UPDATE_LOCK:
+                    UPDATE_STATE["total"] = total
+                downloaded = 0
+                with open(part_path, "wb") as f:
+                    while True:
+                        chunk = resp.read(262144)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        pct = int(downloaded * 100 / total) if total > 0 else 0
+                        with UPDATE_LOCK:
+                            UPDATE_STATE["downloaded"] = downloaded
+                            UPDATE_STATE["percent"] = min(99, pct)
+
+            # Verify valid Windows PE executable (MZ header & > 1MB)
+            size = part_path.stat().st_size
+            with open(part_path, "rb") as f:
+                magic = f.read(2)
+            if magic != b"MZ" or size < 1024 * 1024:
+                try:
+                    part_path.unlink()
+                except Exception:
+                    pass
+                raise RuntimeError("下载的更新包校验失败，请重试或前往 GitHub 手动下载")
+
+            if final_path.exists():
+                final_path.unlink()
+            part_path.replace(final_path)
+            with UPDATE_LOCK:
+                UPDATE_STATE.update(
+                    {
+                        "status": "ready",
+                        "downloaded": size,
+                        "total": size,
+                        "percent": 100,
+                        "file_path": str(final_path),
+                        "error": "",
+                    }
+                )
+        except Exception as e:
+            try:
+                if part_path.exists():
+                    part_path.unlink()
+            except Exception:
+                pass
+            with UPDATE_LOCK:
+                UPDATE_STATE.update({"status": "error", "error": str(e)})
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"code": 0, "data": dict(UPDATE_STATE)}
+
+
+def apply_downloaded_update() -> dict[str, Any]:
+    if not getattr(sys, "frozen", False):
+        return {
+            "code": -400,
+            "message": "当前为源码运行模式，请使用桌面版 BiliPC.exe 执行自动覆盖更新",
+        }
+    with UPDATE_LOCK:
+        status = UPDATE_STATE.get("status")
+        new_exe = Path(UPDATE_STATE.get("file_path") or "")
+    if status != "ready" or not new_exe.is_file():
+        return {"code": -400, "message": "更新包尚未下载完成"}
+
+    current_exe = Path(sys.executable).resolve()
+    upd_dir = DATA_DIR / "update"
+    upd_dir.mkdir(parents=True, exist_ok=True)
+    bat_path = upd_dir / "apply_update.bat"
+    pid = os.getpid()
+
+    bat_content = (
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "setlocal\r\n"
+        f'set "SRC={new_exe}"\r\n'
+        f'set "DST={current_exe}"\r\n'
+        "set /a tries=0\r\n"
+        ":wait_pid\r\n"
+        f'tasklist /FI "PID eq {pid}" 2>nul | find /I "{pid}" >nul\r\n'
+        "if errorlevel 1 goto do_replace\r\n"
+        "set /a tries+=1\r\n"
+        "if %tries% GEQ 20 goto do_replace\r\n"
+        "timeout /t 1 /nobreak >nul\r\n"
+        "goto wait_pid\r\n"
+        ":do_replace\r\n"
+        "set /a mv_tries=0\r\n"
+        ":retry_move\r\n"
+        'move /Y "%SRC%" "%DST%" >nul 2>&1\r\n'
+        "if not errorlevel 1 goto launch\r\n"
+        "set /a mv_tries+=1\r\n"
+        "if %mv_tries% GEQ 12 goto end\r\n"
+        "timeout /t 1 /nobreak >nul\r\n"
+        "goto retry_move\r\n"
+        ":launch\r\n"
+        'start "" "%DST%"\r\n'
+        ":end\r\n"
+        'del "%~f0" >nul 2>&1\r\n'
+    )
+    bat_path.write_text(bat_content, encoding="utf-8")
+
+    with UPDATE_LOCK:
+        UPDATE_STATE["status"] = "installing"
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
+        subprocess, "DETACHED_PROCESS", 0x00000008
+    )
+    subprocess.Popen(
+        ["cmd.exe", "/c", str(bat_path)],
+        creationflags=creationflags,
+        close_fds=True,
+    )
+
+    def _delayed_exit() -> None:
+        time.sleep(0.45)
+        CLIENT_CLOSED_EVENT.set()
+        time.sleep(1.5)
+        os._exit(0)
+
+    threading.Thread(target=_delayed_exit, daemon=True).start()
+    return {"code": 0, "message": "正在安装更新并重启 BiliPC..."}
 
 
 def mark_bad_host(url: str, ttl: float = 600.0) -> None:
@@ -411,9 +724,20 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                         "logged_in": client.is_logged_in,
                         "mid": client.mid,
                         "user": client.user_info,
+                        "version": APP_VERSION,
+                        "repo": GITHUB_REPO,
                     },
                 }
             )
+            return
+
+        if path == "/api/update/check":
+            self._send_json(check_github_update())
+            return
+
+        if path == "/api/update/progress":
+            with UPDATE_LOCK:
+                self._send_json({"code": 0, "data": dict(UPDATE_STATE)})
             return
 
         if path == "/api/feed":
@@ -789,6 +1113,16 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/auth/logout":
             client.logout()
             self._send_json({"code": 0, "message": "已退出登录"})
+            return
+
+        if path == "/api/update/start":
+            download_url = str(body.get("download_url") or "").strip()
+            latest_version = str(body.get("latest_version") or "").strip()
+            self._send_json(start_update_download(download_url, latest_version))
+            return
+
+        if path == "/api/update/apply":
+            self._send_json(apply_downloaded_update())
             return
 
         self.send_error(HTTPStatus.NOT_FOUND, "Unknown API endpoint")
