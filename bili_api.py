@@ -1,0 +1,2043 @@
+"""Bilibili Mobile App API client (天马推荐流 + 竖屏短视频 Story Mode + App/TV 扫码登录)."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import hashlib
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+import zlib
+from pathlib import Path
+from typing import Any
+
+# Android App credentials (for app.bilibili.com feed / story / dislike)
+APP_KEY = "1d8b6e7d45233436"
+APP_SEC = "560c52ccd288fed045859ed18bffd973"
+
+# TV / Android-TV credentials (for QR login that yields BOTH access_key and Web cookies)
+TV_APP_KEY = "4409e2ce8ffd12b8"
+TV_APP_SEC = "59b43e04ad6965f34319062b478f83dd"
+
+ANDROID_UA = (
+    "Mozilla/5.0 BiliDroid/7.80.0 (bbcallen@gmail.com) os/android model/Mi 10 "
+    "mobi_app/android build/7800300 channel/bili innerVer/7800310 osVer/13 network/2"
+)
+WEB_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+)
+
+def get_data_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        d = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "BiliPC"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    return Path(__file__).resolve().parent
+
+
+SESSION_FILE = get_data_dir() / "session.json"
+
+
+def sign_params(
+    params: dict[str, Any],
+    appkey: str = APP_KEY,
+    appsec: str = APP_SEC,
+) -> str:
+    clean = {k: str(v) for k, v in params.items() if v is not None}
+    clean["appkey"] = appkey
+    clean["ts"] = str(int(time.time()))
+    query = urllib.parse.urlencode(sorted(clean.items()))
+    sign = hashlib.md5((query + appsec).encode("utf-8")).hexdigest()
+    return f"{query}&sign={sign}"
+
+
+class BiliClient:
+    def __init__(self, session_path: Path = SESSION_FILE) -> None:
+        self.session_path = session_path
+        self.access_key: str = ""
+        self.refresh_token: str = ""
+        self.mid: int = 0
+        self.cookies: dict[str, str] = {}
+        self.user_info: dict[str, Any] = {}
+        self._load_session()
+
+    def _load_session(self) -> None:
+        if not self.session_path.exists():
+            return
+        try:
+            data = json.loads(self.session_path.read_text(encoding="utf-8"))
+            self.access_key = data.get("access_key", "")
+            self.refresh_token = data.get("refresh_token", "")
+            self.mid = int(data.get("mid", 0) or 0)
+            self.cookies = data.get("cookies", {}) or {}
+            self.user_info = data.get("user_info", {}) or {}
+        except Exception:
+            pass
+
+    def _save_session(self) -> None:
+        data = {
+            "access_key": self.access_key,
+            "refresh_token": self.refresh_token,
+            "mid": self.mid,
+            "cookies": self.cookies,
+            "user_info": self.user_info,
+        }
+        self.session_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    def logout(self) -> None:
+        self.access_key = ""
+        self.refresh_token = ""
+        self.mid = 0
+        self.cookies = {}
+        self.user_info = {}
+        if self.session_path.exists():
+            try:
+                self.session_path.unlink()
+            except Exception:
+                pass
+
+    @property
+    def is_logged_in(self) -> bool:
+        return bool(self.access_key)
+
+    @property
+    def cookie_header(self) -> str:
+        return "; ".join(f"{k}={v}" for k, v in self.cookies.items() if v)
+
+    def _request_json(
+        self,
+        url: str,
+        params: dict[str, Any] | None = None,
+        method: str = "GET",
+        signed: bool = False,
+        appkey: str = APP_KEY,
+        appsec: str = APP_SEC,
+        use_web_ua: bool = False,
+        use_cookie: bool = False,
+        timeout: int = 12,
+    ) -> dict[str, Any]:
+        params = dict(params or {})
+        headers = {
+            "User-Agent": WEB_UA if use_web_ua else ANDROID_UA,
+            "Accept": "application/json, text/plain, */*",
+        }
+        if use_web_ua:
+            headers["Referer"] = "https://www.bilibili.com/"
+        if use_cookie and self.cookie_header:
+            headers["Cookie"] = self.cookie_header
+
+        if signed:
+            query_str = sign_params(params, appkey=appkey, appsec=appsec)
+        else:
+            query_str = urllib.parse.urlencode(
+                {k: str(v) for k, v in params.items() if v is not None}
+            )
+
+        if method.upper() == "POST":
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            req = urllib.request.Request(
+                url, data=query_str.encode("utf-8"), headers=headers, method="POST"
+            )
+        else:
+            full_url = f"{url}?{query_str}" if query_str else url
+            req = urllib.request.Request(full_url, headers=headers, method="GET")
+
+        last_err: dict[str, Any] = {"code": -1, "message": "请求失败"}
+        for attempt in range(2):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    data = json.loads(raw)
+                    if data.get("code") in (-509, -500) and attempt == 0:
+                        time.sleep(0.35)
+                        continue
+                    return data
+            except urllib.error.HTTPError as e:
+                body = e.read().decode("utf-8", errors="replace") if e.fp else ""
+                last_err = {"code": e.code, "message": f"HTTP {e.code}: {body[:200]}"}
+                if e.code >= 500 and attempt == 0:
+                    time.sleep(0.3)
+                    continue
+                return last_err
+            except Exception as e:
+                last_err = {"code": -1, "message": str(e)}
+                if attempt == 0:
+                    time.sleep(0.25)
+                    continue
+        return last_err
+
+    # ------------------------------------------------------------------
+    # Authentication (TV/App QR Login -> returns access_key + Web cookies)
+    # ------------------------------------------------------------------
+    def qr_generate(self) -> dict[str, Any]:
+        res = self._request_json(
+            "https://passport.bilibili.com/x/passport-tv-login/qrcode/auth_code",
+            params={
+                "local_id": "0",
+                "mobi_app": "android_tv_yst",
+                "platform": "android",
+            },
+            method="POST",
+            signed=True,
+            appkey=TV_APP_KEY,
+            appsec=TV_APP_SEC,
+        )
+        return res
+
+    def qr_poll(self, auth_code: str) -> dict[str, Any]:
+        res = self._request_json(
+            "https://passport.bilibili.com/x/passport-tv-login/qrcode/poll",
+            params={
+                "auth_code": auth_code,
+                "local_id": "0",
+                "mobi_app": "android_tv_yst",
+                "platform": "android",
+            },
+            method="POST",
+            signed=True,
+            appkey=TV_APP_KEY,
+            appsec=TV_APP_SEC,
+        )
+        if res.get("code") == 0 and res.get("data"):
+            data = res["data"]
+            self.access_key = data.get("access_token", "")
+            self.refresh_token = data.get("refresh_token", "")
+            self.mid = int(data.get("mid", 0) or 0)
+            cookie_list = (data.get("cookie_info") or {}).get("cookies") or []
+            self.cookies = {
+                c["name"]: c["value"]
+                for c in cookie_list
+                if c.get("name") and c.get("value")
+            }
+            self.refresh_user_info()
+            self._save_session()
+        return res
+
+    def refresh_user_info(self) -> dict[str, Any]:
+        if not self.is_logged_in:
+            return {}
+        res = self._request_json(
+            "https://api.bilibili.com/x/web-interface/nav",
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") == 0 and res.get("data"):
+            d = res["data"]
+            self.user_info = {
+                "mid": d.get("mid", self.mid),
+                "uname": d.get("uname", "B站用户"),
+                "face": d.get("face", ""),
+                "level": (d.get("level_info") or {}).get("current_level", 0),
+                "vip": d.get("vipStatus", 0) == 1,
+                "vip_label": (d.get("vip_label") or {}).get("text", ""),
+                "coins": d.get("money", 0),
+            }
+            self._save_session()
+            return self.user_info
+        return self.user_info
+
+    def _app_keys(self) -> tuple[str, str]:
+        """Use the matching appkey/appsec that issued access_key when logged in so Pegasus/Story personalize properly."""
+        if self.access_key:
+            return TV_APP_KEY, TV_APP_SEC
+        return APP_KEY, APP_SEC
+
+    # ------------------------------------------------------------------
+    # Mobile App Home Recommendation Algorithm (天马推荐流)
+    # ------------------------------------------------------------------
+    def get_app_feed(
+        self, idx: int = 0, pull: bool = True, flush: int = 0, login_event: int = 2
+    ) -> dict[str, Any]:
+        ak, asec = self._app_keys()
+        # Fetch 2 pages in parallel on initial load/refresh so we get ~14-18 cards in 1 RTT!
+        batch_specs = (
+            [(idx, True, flush, login_event), (idx, False, flush + 1, 2)]
+            if pull
+            else [(idx, False, flush, 2)]
+        )
+
+        def fetch_one(spec: tuple[int, bool, int, int]) -> dict[str, Any]:
+            s_idx, s_pull, s_flush, s_le = spec
+            params: dict[str, Any] = {
+                "build": "7800300",
+                "mobi_app": "android",
+                "platform": "android",
+                "c_locale": "zh_CN",
+                "s_locale": "zh_CN",
+                "idx": str(s_idx),
+                "pull": "true" if s_pull else "false",
+                "column": "4",
+                "flush": str(s_flush),
+                "login_event": str(s_le),
+                "fnval": "464",
+                "fnver": "0",
+                "fourk": "1",
+            }
+            if self.access_key:
+                params["access_key"] = self.access_key
+            return self._request_json(
+                "https://app.bilibili.com/x/v2/feed/index",
+                params=params,
+                signed=True,
+                appkey=ak,
+                appsec=asec,
+                use_cookie=bool(self.cookie_header),
+            )
+
+        if len(batch_specs) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(fetch_one, batch_specs))
+        else:
+            results = [fetch_one(batch_specs[0])]
+
+        cards: list[dict[str, Any]] = []
+        seen_aids: set[str] = set()
+        last_idx = idx
+        first_err: dict[str, Any] | None = None
+
+        for res in results:
+            if res.get("code") != 0:
+                if first_err is None:
+                    first_err = res
+                continue
+            raw_items = (res.get("data") or {}).get("items") or []
+            for it in raw_items:
+                if it.get("idx"):
+                    last_idx = int(it["idx"])
+                card_goto = it.get("card_goto", "")
+                if card_goto not in ("av", "vertical_av", "inline_av", "inline_av_v2"):
+                    continue
+
+                args = it.get("args") or {}
+                player_args = it.get("player_args") or {}
+                aid = str(player_args.get("aid") or args.get("aid") or it.get("param") or "")
+                if not aid.isdigit() or aid in seen_aids:
+                    continue
+                seen_aids.add(aid)
+
+                dislike_reasons = []
+                feedback_reasons = []
+                for tp in it.get("three_point_v2") or []:
+                    t_type = tp.get("type")
+                    if t_type == "dislike":
+                        for r in tp.get("reasons") or []:
+                            dislike_reasons.append(
+                                {
+                                    "id": r.get("id"),
+                                    "name": r.get("name", ""),
+                                    "toast": r.get("toast", "将减少相似内容推荐"),
+                                }
+                            )
+                    elif t_type == "feedback":
+                        for r in tp.get("reasons") or []:
+                            feedback_reasons.append(
+                                {
+                                    "id": r.get("id"),
+                                    "name": r.get("name", ""),
+                                    "toast": r.get("toast", "将优化首页此类内容"),
+                                }
+                            )
+
+                rcmd_reason = ""
+                if isinstance(it.get("rcmd_reason"), str):
+                    rcmd_reason = it["rcmd_reason"]
+                elif isinstance(it.get("rcmd_reason_style"), dict):
+                    rcmd_reason = it["rcmd_reason_style"].get("text", "")
+
+                uri_str = str(it.get("uri") or "")
+                is_vertical = (
+                    card_goto == "vertical_av"
+                    or "竖屏" in rcmd_reason
+                    or uri_str.startswith("bilibili://story/")
+                )
+
+                cards.append(
+                    {
+                        "aid": aid,
+                        "cid": str(player_args.get("cid") or ""),
+                        "goto": card_goto,
+                        "is_vertical": is_vertical,
+                        "title": it.get("title", ""),
+                        "cover": it.get("cover", ""),
+                        "views": it.get("cover_left_text_1", ""),
+                        "danmaku": it.get("cover_left_text_2", ""),
+                        "duration": it.get("cover_right_text", ""),
+                        "duration_sec": int(player_args.get("duration") or 0),
+                        "up_id": args.get("up_id", 0),
+                        "up_name": args.get("up_name", "") or (it.get("desc") or ""),
+                        "tname": args.get("tname", ""),
+                        "tid": args.get("tid", 0),
+                        "rcmd_reason": rcmd_reason,
+                        "idx": it.get("idx", 0),
+                        "track_id": it.get("track_id", ""),
+                        "dislike_reasons": dislike_reasons,
+                        "feedback_reasons": feedback_reasons,
+                    }
+                )
+
+        if not cards and first_err:
+            return first_err
+
+        return {
+            "code": 0,
+            "data": {
+                "items": cards,
+                "next_idx": last_idx,
+                "personalized": self.is_logged_in,
+            },
+        }
+
+    def dislike_item(
+        self,
+        goto: str,
+        item_id: str,
+        reason_id: int = 0,
+        feedback_id: int = 0,
+        mid: int = 0,
+        rid: int = 0,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "build": "7800300",
+            "mobi_app": "android",
+            "platform": "android",
+            "goto": goto or "av",
+            "id": str(item_id),
+            "mid": str(mid or 0),
+            "rid": str(rid or 0),
+            "pull": "false",
+        }
+        if reason_id:
+            params["reason_id"] = str(reason_id)
+        if feedback_id:
+            params["feedback_id"] = str(feedback_id)
+        if self.access_key:
+            params["access_key"] = self.access_key
+
+        ak, asec = self._app_keys()
+        return self._request_json(
+            "https://app.bilibili.com/x/feed/dislike",
+            params=params,
+            signed=True,
+            appkey=ak,
+            appsec=asec,
+        )
+
+    # ------------------------------------------------------------------
+    # Mobile App Short Video Stream (竖屏短视频 Story Mode)
+    # ------------------------------------------------------------------
+    def get_story_feed(
+        self, aid: str = "0", display_id: int = 1, pull: int = 1
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "build": "7800300",
+            "mobi_app": "android",
+            "platform": "android",
+            "c_locale": "zh_CN",
+            "s_locale": "zh_CN",
+            "pull": str(pull),
+            "display_id": str(display_id),
+            "aid": str(aid or "0"),
+            "qn": "80",
+            "fnval": "464",
+            "fnver": "0",
+            "fourk": "1",
+        }
+        if self.access_key:
+            params["access_key"] = self.access_key
+
+        ak, asec = self._app_keys()
+        res = self._request_json(
+            "https://app.bilibili.com/x/v2/feed/index/story",
+            params=params,
+            signed=True,
+            appkey=ak,
+            appsec=asec,
+            use_cookie=bool(self.cookie_header),
+        )
+        if res.get("code") != 0:
+            return res
+
+        raw_items = (res.get("data") or {}).get("items") or []
+        stories: list[dict[str, Any]] = []
+        for it in raw_items:
+            goto = it.get("goto", "")
+            if goto not in ("vertical_av", "av"):
+                continue
+            player_args = it.get("player_args") or {}
+            args = it.get("args") or {}
+            owner = it.get("owner") or {}
+            stat = it.get("stat") or {}
+            item_aid = str(player_args.get("aid") or args.get("aid") or it.get("param") or "")
+            if not item_aid.isdigit():
+                continue
+
+            stories.append(
+                {
+                    "aid": item_aid,
+                    "cid": str(player_args.get("cid") or ""),
+                    "goto": goto,
+                    "title": it.get("title", ""),
+                    "desc": it.get("desc", ""),
+                    "cover": it.get("cover", ""),
+                    "duration_sec": int(player_args.get("duration") or 0),
+                    "owner": {
+                        "mid": owner.get("mid", args.get("up_id", 0)),
+                        "name": owner.get("name", args.get("up_name", "UP主")),
+                        "face": owner.get("face", ""),
+                        "fans": owner.get("fans", 0),
+                    },
+                    "stat": {
+                        "like": stat.get("like", 0),
+                        "coin": stat.get("coin", 0),
+                        "favorite": stat.get("favorite", 0),
+                        "reply": stat.get("reply", 0),
+                        "share": stat.get("share", 0),
+                        "view": stat.get("view", 0),
+                        "danmaku": stat.get("danmaku", 0),
+                    },
+                    "tname": args.get("tname", ""),
+                }
+            )
+
+        return {
+            "code": 0,
+            "data": {
+                "items": stories,
+                "personalized": self.is_logged_in,
+            },
+        }
+
+    # ------------------------------------------------------------------
+    # Video Detail, PlayURL, Comments, Popular, Search, User Actions
+    # ------------------------------------------------------------------
+    def get_video_detail(self, aid: str = "", bvid: str = "") -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if bvid:
+            params["bvid"] = bvid
+        else:
+            params["aid"] = str(aid)
+
+        res = self._request_json(
+            "https://api.bilibili.com/x/web-interface/view",
+            params=params,
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0 or not res.get("data"):
+            return res
+
+        d = res["data"]
+        rel_res = self._request_json(
+            "https://api.bilibili.com/x/web-interface/archive/related",
+            params={"aid": str(d.get("aid"))},
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        related = []
+        for r in (rel_res.get("data") or [])[:16]:
+            related.append(
+                {
+                    "aid": str(r.get("aid", "")),
+                    "bvid": r.get("bvid", ""),
+                    "cid": str(r.get("cid", "")),
+                    "title": r.get("title", ""),
+                    "cover": r.get("pic", ""),
+                    "duration_sec": r.get("duration", 0),
+                    "up_name": (r.get("owner") or {}).get("name", ""),
+                    "views": (r.get("stat") or {}).get("view", 0),
+                    "danmaku": (r.get("stat") or {}).get("danmaku", 0),
+                }
+            )
+
+        pages = [
+            {
+                "cid": str(p.get("cid", "")),
+                "page": p.get("page", 1),
+                "part": p.get("part", f"P{p.get('page', 1)}"),
+                "duration": p.get("duration", 0),
+            }
+            for p in (d.get("pages") or [])
+        ]
+
+        return {
+            "code": 0,
+            "data": {
+                "aid": str(d.get("aid", "")),
+                "bvid": d.get("bvid", ""),
+                "cid": str(d.get("cid", "")),
+                "title": d.get("title", ""),
+                "desc": d.get("desc", ""),
+                "pic": d.get("pic", ""),
+                "tname": d.get("tname", ""),
+                "pubdate": d.get("pubdate", 0),
+                "duration": d.get("duration", 0),
+                "owner": d.get("owner") or {},
+                "stat": d.get("stat") or {},
+                "dimension": d.get("dimension") or {},
+                "pages": pages,
+                "related": related,
+            },
+        }
+
+    def get_play_url(
+        self, aid: str, cid: str = "", qn: int = 80, force_mp4: bool = False
+    ) -> dict[str, Any]:
+        if not cid:
+            detail = self._request_json(
+                "https://api.bilibili.com/x/web-interface/view",
+                params={"aid": str(aid)},
+                use_web_ua=True,
+                use_cookie=True,
+            )
+            if detail.get("code") == 0 and detail.get("data"):
+                cid = str(detail["data"].get("cid", ""))
+        if not cid:
+            return {"code": -400, "message": "无法获取视频 cid"}
+
+        if force_mp4:
+            mp4_res = self._request_json(
+                "https://api.bilibili.com/x/player/playurl",
+                params={
+                    "avid": str(aid),
+                    "cid": str(cid),
+                    "qn": str(min(qn, 80)),
+                    "fnval": "1",
+                    "platform": "html5",
+                    "high_quality": "1",
+                },
+                use_web_ua=True,
+                use_cookie=True,
+            )
+            durl = (mp4_res.get("data") or {}).get("durl") or []
+            if mp4_res.get("code") == 0 and durl and durl[0].get("url"):
+                q_val = int(mp4_res["data"].get("quality", 64) or 64)
+                return {
+                    "code": 0,
+                    "data": {
+                        "aid": str(aid),
+                        "cid": str(cid),
+                        "quality": q_val,
+                        "accept_quality": mp4_res["data"].get("accept_quality", [q_val]),
+                        "accept_description": mp4_res["data"].get("accept_description", [f"{q_val}P"]),
+                        "available_qualities": [q_val],
+                        "mode": "mp4",
+                        "mpd_url": "",
+                        "url": durl[0]["url"],
+                        "audio_url": "",
+                    },
+                }
+            return mp4_res
+
+        # 1. Request full DASH (fnval=4048 + fourk=1) for all mobile/PC qualities (up to 4K/8K/HDR/1080P60/1080P+)
+        dash_res = self._request_json(
+            "https://api.bilibili.com/x/player/playurl",
+            params={
+                "avid": str(aid),
+                "cid": str(cid),
+                "qn": str(qn),
+                "fnval": "4048",
+                "fnver": "0",
+                "fourk": "1",
+            },
+            use_web_ua=True,
+            use_cookie=True,
+        )
+
+        accept_q = []
+        accept_desc = []
+        dash_video_url = ""
+        dash_audio_url = ""
+        dash_actual_qn = 0
+        available_qns: list[int] = []
+
+        if dash_res.get("code") == 0 and dash_res.get("data"):
+            dd = dash_res["data"]
+            accept_q = dd.get("accept_quality") or []
+            accept_desc = dd.get("accept_description") or []
+            dash = dd.get("dash") or {}
+            vids = dash.get("video") or []
+            auds = dash.get("audio") or []
+            available_qns = sorted({int(v.get("id", 0)) for v in vids if v.get("id")}, reverse=True)
+
+            if vids:
+                # Pick matching quality (prefer AVC codecid=7 for universal Chromium playback, fallback HEVC/AV1)
+                def pick_video(target_qn: int) -> dict[str, Any] | None:
+                    exact = [v for v in vids if int(v.get("id", 0)) == target_qn]
+                    if exact:
+                        exact.sort(key=lambda v: (0 if v.get("codecid") == 7 else 1, -int(v.get("bandwidth", 0))))
+                        return exact[0]
+                    return None
+
+                chosen_v = pick_video(qn)
+                if not chosen_v:
+                    # Pick highest available <= qn, else highest available overall
+                    le = [q for q in available_qns if q <= qn]
+                    fallback_qn = le[0] if le else available_qns[0]
+                    chosen_v = pick_video(fallback_qn)
+
+                if chosen_v:
+                    dash_video_urls = _pick_fast_cdn_urls(chosen_v)
+                    dash_video_url = dash_video_urls[0] if dash_video_urls else ""
+                    dash_actual_qn = int(chosen_v.get("id", 0))
+
+            if auds:
+                auds_sorted = sorted(auds, key=lambda a: -int(a.get("bandwidth", 0)))
+                dash_audio_urls = _pick_fast_cdn_urls(auds_sorted[0])
+                dash_audio_url = dash_audio_urls[0] if dash_audio_urls else ""
+
+        # Cache DASH manifest XML in memory if DASH is selected
+        mpd_url = ""
+        if dash_video_url and dash_res.get("code") == 0 and dash_res.get("data"):
+            dd = dash_res["data"]
+            dash = dd.get("dash") or {}
+            vids = dash.get("video") or []
+            auds = dash.get("audio") or []
+            if vids and auds:
+                v_match = [v for v in vids if _pick_fast_cdn_url(v) == dash_video_url]
+                a_match = [a for a in auds if _pick_fast_cdn_url(a) == dash_audio_url]
+                if v_match and a_match:
+                    v_obj = v_match[0]
+                    a_obj = a_match[0]
+                    dur = float(dash.get("duration") or (dd.get("timelength", 0) / 1000.0) or 60)
+                    mpd_key = f"{aid}_{cid}_{dash_actual_qn}"
+                    self._mpd_cache = getattr(self, "_mpd_cache", {})
+                    self._dash_tracks = getattr(self, "_dash_tracks", {})
+                    self._dash_tracks[mpd_key] = (
+                        _pick_fast_cdn_urls(v_obj),
+                        _pick_fast_cdn_urls(a_obj),
+                    )
+                    self._mpd_cache[mpd_key] = _build_mpd_xml(dur, v_obj, a_obj, mpd_key)
+                    if len(self._mpd_cache) > 50:
+                        old_k = next(iter(self._mpd_cache))
+                        self._mpd_cache.pop(old_k, None)
+                        self._dash_tracks.pop(old_k, None)
+                    mpd_url = f"/api/mpd?key={urllib.parse.quote(mpd_key)}"
+
+        # 2. If guest mode caused DASH to cap at <= 32 while user wants >= 64, try HTML5 progressive MP4 (often gives 720P)
+        if (not self.cookie_header) and qn >= 64 and dash_actual_qn < 64:
+            mp4_res = self._request_json(
+                "https://api.bilibili.com/x/player/playurl",
+                params={
+                    "avid": str(aid),
+                    "cid": str(cid),
+                    "qn": str(qn),
+                    "fnval": "1",
+                    "platform": "html5",
+                    "high_quality": "1",
+                },
+                use_web_ua=True,
+                use_cookie=True,
+            )
+            durl = (mp4_res.get("data") or {}).get("durl") or []
+            mp4_qn = int((mp4_res.get("data") or {}).get("quality", 0) or 0)
+            if mp4_res.get("code") == 0 and durl and durl[0].get("url") and mp4_qn > dash_actual_qn:
+                avail = sorted(set(available_qns + [mp4_qn]), reverse=True)
+                return {
+                    "code": 0,
+                    "data": {
+                        "aid": str(aid),
+                        "cid": str(cid),
+                        "quality": mp4_qn,
+                        "accept_quality": accept_q or (mp4_res["data"].get("accept_quality") or [mp4_qn]),
+                        "accept_description": accept_desc or (mp4_res["data"].get("accept_description") or [f"{mp4_qn}P"]),
+                        "available_qualities": avail,
+                        "mode": "mp4",
+                        "url": durl[0]["url"],
+                        "audio_url": "",
+                    },
+                }
+
+        if dash_video_url:
+            return {
+                "code": 0,
+                "data": {
+                    "aid": str(aid),
+                    "cid": str(cid),
+                    "quality": dash_actual_qn,
+                    "accept_quality": accept_q,
+                    "accept_description": accept_desc,
+                    "available_qualities": available_qns,
+                    "mode": "dash" if mpd_url else "mp4",
+                    "mpd_url": mpd_url,
+                    "url": dash_video_url,
+                    "audio_url": dash_audio_url,
+                },
+            }
+
+        # 3. Final fallback: progressive MP4
+        mp4_res = self._request_json(
+            "https://api.bilibili.com/x/player/playurl",
+            params={
+                "avid": str(aid),
+                "cid": str(cid),
+                "qn": str(qn),
+                "fnval": "1",
+                "platform": "html5",
+                "high_quality": "1",
+            },
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        durl = (mp4_res.get("data") or {}).get("durl") or []
+        if mp4_res.get("code") == 0 and durl and durl[0].get("url"):
+            q_val = int(mp4_res["data"].get("quality", qn) or qn)
+            return {
+                "code": 0,
+                "data": {
+                    "aid": str(aid),
+                    "cid": str(cid),
+                    "quality": q_val,
+                    "accept_quality": mp4_res["data"].get("accept_quality", [q_val]),
+                    "accept_description": mp4_res["data"].get("accept_description", [f"{q_val}P"]),
+                    "available_qualities": [q_val],
+                    "mode": "mp4",
+                    "url": durl[0]["url"],
+                    "audio_url": "",
+                },
+            }
+        return dash_res if dash_res.get("code") != 0 else mp4_res
+
+    def get_comments(self, aid: str, pn: int = 1, sort: int = 2) -> dict[str, Any]:
+        # sort: 2 = hot, 0 = latest
+        res = self._request_json(
+            "https://api.bilibili.com/x/v2/reply",
+            params={
+                "type": "1",
+                "oid": str(aid),
+                "pn": str(pn),
+                "ps": "20",
+                "sort": str(sort),
+            },
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0:
+            return res
+        data = res.get("data") or {}
+        def extract_emotes(content_obj: dict[str, Any]) -> dict[str, dict[str, Any]]:
+            out: dict[str, dict[str, Any]] = {}
+            for k, v in (content_obj.get("emote") or {}).items():
+                if isinstance(v, dict) and v.get("url"):
+                    out[k] = {
+                        "url": v["url"],
+                        "size": int((v.get("meta") or {}).get("size", 1) or 1),
+                    }
+            return out
+
+        replies = []
+        for r in data.get("replies") or []:
+            member = r.get("member") or {}
+            content = r.get("content") or {}
+            sub_replies = []
+            for sr in (r.get("replies") or [])[:3]:
+                sm = sr.get("member") or {}
+                sc = sr.get("content") or {}
+                sub_replies.append(
+                    {
+                        "rpid": str(sr.get("rpid", "")),
+                        "uname": sm.get("uname", ""),
+                        "message": sc.get("message", ""),
+                        "emotes": extract_emotes(sc),
+                        "like": sr.get("like", 0),
+                    }
+                )
+            pics = [
+                p.get("img_src", "")
+                for p in (content.get("pictures") or [])
+                if p.get("img_src")
+            ]
+            replies.append(
+                {
+                    "rpid": str(r.get("rpid", "")),
+                    "uname": member.get("uname", ""),
+                    "avatar": member.get("avatar", ""),
+                    "level": (member.get("level_info") or {}).get("current_level", 0),
+                    "message": content.get("message", ""),
+                    "emotes": extract_emotes(content),
+                    "pictures": pics,
+                    "like": r.get("like", 0),
+                    "ctime": r.get("ctime", 0),
+                    "rcount": r.get("rcount", 0),
+                    "sub_replies": sub_replies,
+                }
+            )
+        return {
+            "code": 0,
+            "data": {
+                "total": (data.get("page") or {}).get("acount", 0),
+                "replies": replies,
+            },
+        }
+
+    def get_popular(self, pn: int = 1) -> dict[str, Any]:
+        res = self._request_json(
+            "https://api.bilibili.com/x/web-interface/popular",
+            params={"pn": str(pn), "ps": "24"},
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0:
+            return res
+        items = []
+        for it in (res.get("data") or {}).get("list") or []:
+            stat = it.get("stat") or {}
+            owner = it.get("owner") or {}
+            rcmd = (it.get("rcmd_reason") or {}).get("content", "")
+            items.append(
+                {
+                    "aid": str(it.get("aid", "")),
+                    "bvid": it.get("bvid", ""),
+                    "cid": str(it.get("cid", "")),
+                    "goto": "av",
+                    "title": it.get("title", ""),
+                    "cover": it.get("pic", ""),
+                    "views": _fmt_num(stat.get("view", 0)),
+                    "danmaku": _fmt_num(stat.get("danmaku", 0)),
+                    "duration": _fmt_dur(it.get("duration", 0)),
+                    "duration_sec": it.get("duration", 0),
+                    "up_id": owner.get("mid", 0),
+                    "up_name": owner.get("name", ""),
+                    "tname": it.get("tname", ""),
+                    "rcmd_reason": rcmd,
+                    "dislike_reasons": [],
+                    "feedback_reasons": [],
+                }
+            )
+        return {"code": 0, "data": {"items": items}}
+
+    def search_videos(self, keyword: str, page: int = 1) -> dict[str, Any]:
+        res = self._request_json(
+            "https://api.bilibili.com/x/web-interface/search/type",
+            params={
+                "search_type": "video",
+                "keyword": keyword,
+                "page": str(page),
+                "page_size": "24",
+            },
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0:
+            return res
+        items = []
+        for it in (res.get("data") or {}).get("result") or []:
+            pic = it.get("pic", "")
+            if pic.startswith("//"):
+                pic = "https:" + pic
+            title = (
+                it.get("title", "")
+                .replace('<em class="keyword">', "")
+                .replace("</em>", "")
+            )
+            items.append(
+                {
+                    "aid": str(it.get("aid", "")),
+                    "bvid": it.get("bvid", ""),
+                    "cid": "",
+                    "goto": "av",
+                    "title": title,
+                    "cover": pic,
+                    "views": _fmt_num(it.get("play", 0)),
+                    "danmaku": _fmt_num(it.get("video_review", 0)),
+                    "duration": it.get("duration", ""),
+                    "up_id": it.get("mid", 0),
+                    "up_name": it.get("author", ""),
+                    "tname": it.get("typename", ""),
+                    "rcmd_reason": "",
+                    "dislike_reasons": [],
+                    "feedback_reasons": [],
+                }
+            )
+        return {"code": 0, "data": {"items": items}}
+
+    def like_video(self, aid: str, like: int = 1) -> dict[str, Any]:
+        if not self.cookies.get("bili_jct"):
+            return {"code": -101, "message": "请先扫码登录"}
+        return self._request_json(
+            "https://api.bilibili.com/x/web-interface/archive/like",
+            params={
+                "aid": str(aid),
+                "like": str(like),
+                "csrf": self.cookies.get("bili_jct", ""),
+            },
+            method="POST",
+            use_web_ua=True,
+            use_cookie=True,
+        )
+
+    def add_watch_later(self, aid: str) -> dict[str, Any]:
+        if not self.cookies.get("bili_jct"):
+            return {"code": -101, "message": "请先扫码登录"}
+        return self._request_json(
+            "https://api.bilibili.com/x/v2/history/toview/add",
+            params={
+                "aid": str(aid),
+                "csrf": self.cookies.get("bili_jct", ""),
+            },
+            method="POST",
+            use_web_ua=True,
+            use_cookie=True,
+        )
+
+    def share_to_dynamic(self, aid: str, content: str = "转发视频") -> dict[str, Any]:
+        if not self.cookies.get("bili_jct"):
+            return {"code": -101, "message": "请先扫码登录再转发到动态"}
+        return self._request_json(
+            "https://api.vc.bilibili.com/dynamic_repost/v1/dynamic_repost/repost",
+            params={
+                "uid": str(self.mid),
+                "rid": str(aid),
+                "type": "8",
+                "content": content or "转发视频",
+                "extension": '{"emoji_type":1}',
+                "at_uids": "",
+                "ctrl": "[]",
+                "csrf": self.cookies.get("bili_jct", ""),
+                "csrf_token": self.cookies.get("bili_jct", ""),
+            },
+            method="POST",
+            use_web_ua=True,
+            use_cookie=True,
+        )
+
+    def get_watch_later(self) -> dict[str, Any]:
+        if not self.cookie_header:
+            return {"code": -101, "message": "请先扫码登录查看稍后再看"}
+        res = self._request_json(
+            "https://api.bilibili.com/x/v2/history/toview",
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0:
+            return res
+        items = []
+        for it in (res.get("data") or {}).get("list") or []:
+            stat = it.get("stat") or {}
+            owner = it.get("owner") or {}
+            items.append(
+                {
+                    "aid": str(it.get("aid", "")),
+                    "bvid": it.get("bvid", ""),
+                    "cid": str(it.get("cid", "")),
+                    "goto": "av",
+                    "title": it.get("title", ""),
+                    "cover": it.get("pic", ""),
+                    "views": _fmt_num(stat.get("view", 0)),
+                    "danmaku": _fmt_num(stat.get("danmaku", 0)),
+                    "duration": _fmt_dur(it.get("duration", 0)),
+                    "up_id": owner.get("mid", 0),
+                    "up_name": owner.get("name", ""),
+                    "tname": it.get("tname", ""),
+                    "rcmd_reason": "稍后再看",
+                    "dislike_reasons": [],
+                    "feedback_reasons": [],
+                }
+            )
+        return {"code": 0, "data": {"items": items}}
+
+    def report_history(self, aid: str, cid: str, progress: int = 0) -> dict[str, Any]:
+        if not self.cookies.get("bili_jct") or not aid or not cid:
+            return {"code": 0}
+        return self._request_json(
+            "https://api.bilibili.com/x/v2/history/report",
+            params={
+                "aid": str(aid),
+                "cid": str(cid),
+                "progress": str(max(0, int(progress))),
+                "platform": "android",
+                "csrf": self.cookies.get("bili_jct", ""),
+            },
+            method="POST",
+            use_web_ua=True,
+            use_cookie=True,
+        )
+
+    def get_history(self) -> dict[str, Any]:
+        if not self.cookie_header:
+            return {"code": -101, "message": "请先扫码登录查看历史记录"}
+        res = self._request_json(
+            "https://api.bilibili.com/x/web-interface/history/cursor",
+            params={"ps": "24", "type": "archive"},
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0:
+            return res
+        items = []
+        for it in (res.get("data") or {}).get("list") or []:
+            hist = it.get("history") or {}
+            oid = str(hist.get("oid", ""))
+            if not oid:
+                continue
+            items.append(
+                {
+                    "aid": oid,
+                    "bvid": hist.get("bvid", ""),
+                    "cid": str(hist.get("cid", "")),
+                    "goto": "av",
+                    "title": it.get("title", ""),
+                    "cover": it.get("cover", ""),
+                    "views": "",
+                    "danmaku": "",
+                    "duration": _fmt_dur(it.get("duration", 0)),
+                    "up_id": it.get("author_mid", 0),
+                    "up_name": it.get("author_name", ""),
+                    "tname": it.get("tag_name", ""),
+                    "rcmd_reason": "观看历史",
+                    "dislike_reasons": [],
+                    "feedback_reasons": [],
+                }
+            )
+        return {"code": 0, "data": {"items": items}}
+
+    # ------------------------------------------------------------------
+    # Danmaku (Fetch XML + Send Danmaku)
+    # ------------------------------------------------------------------
+    def get_danmaku(self, cid: str) -> dict[str, Any]:
+        if not cid:
+            return {"code": -400, "message": "缺少 cid"}
+        url = f"https://comment.bilibili.com/{cid}.xml"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": WEB_UA,
+                "Referer": "https://www.bilibili.com/",
+                "Accept-Encoding": "gzip, deflate",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                raw = resp.read()
+                enc = (resp.headers.get("Content-Encoding") or "").lower()
+                if "deflate" in enc:
+                    try:
+                        raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+                    except Exception:
+                        raw = zlib.decompress(raw)
+                elif "gzip" in enc:
+                    raw = zlib.decompress(raw, 16 + zlib.MAX_WBITS)
+            root = ET.fromstring(raw.decode("utf-8", errors="ignore"))
+            items = []
+            for d in root.findall("d"):
+                p = (d.attrib.get("p") or "").split(",")
+                text = (d.text or "").strip()
+                if len(p) < 4 or not text:
+                    continue
+                try:
+                    t = float(p[0])
+                    mode = int(p[1])
+                    size = int(p[2])
+                    color_int = int(p[3])
+                    color = f"#{color_int:06x}"
+                except Exception:
+                    continue
+                items.append(
+                    {
+                        "time": round(t, 2),
+                        "mode": mode,
+                        "size": size,
+                        "color": color,
+                        "text": text,
+                    }
+                )
+            items.sort(key=lambda x: x["time"])
+            return {"code": 0, "data": {"items": items, "total": len(items)}}
+        except Exception as e:
+            return {"code": -1, "message": str(e)}
+
+    def send_danmaku(
+        self,
+        aid: str,
+        cid: str,
+        msg: str,
+        progress_ms: int = 0,
+        color: int = 16777215,
+        mode: int = 1,
+    ) -> dict[str, Any]:
+        if not self.cookies.get("bili_jct"):
+            return {"code": -101, "message": "请先扫码登录再发送弹幕"}
+        return self._request_json(
+            "https://api.bilibili.com/x/v2/dm/post",
+            params={
+                "type": "1",
+                "oid": str(cid),
+                "msg": msg,
+                "aid": str(aid),
+                "progress": str(max(0, int(progress_ms))),
+                "color": str(color),
+                "fontsize": "25",
+                "pool": "0",
+                "mode": str(mode),
+                "rnd": str(int(time.time() * 1000000)),
+                "csrf": self.cookies.get("bili_jct", ""),
+            },
+            method="POST",
+            use_web_ua=True,
+            use_cookie=True,
+        )
+
+    # ------------------------------------------------------------------
+    # Ranking (Partitions via App API - avoids Web -352 risk check)
+    # ------------------------------------------------------------------
+    def get_ranking(self, rid: int = 0) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "rid": str(rid),
+            "build": "7800300",
+            "mobi_app": "android",
+            "platform": "android",
+            "pn": "1",
+            "ps": "40",
+        }
+        if self.access_key:
+            params["access_key"] = self.access_key
+        ak, asec = self._app_keys()
+        res = self._request_json(
+            "https://app.bilibili.com/x/v2/rank/region",
+            params=params,
+            signed=True,
+            appkey=ak,
+            appsec=asec,
+        )
+        if res.get("code") != 0:
+            return res
+        raw_list = res.get("data") or []
+        items = []
+        for idx, it in enumerate(raw_list, start=1):
+            aid = str(it.get("param") or it.get("aid") or "")
+            if not aid.isdigit():
+                continue
+            items.append(
+                {
+                    "aid": aid,
+                    "bvid": it.get("bvid", ""),
+                    "cid": str(it.get("cid", "")),
+                    "goto": "av",
+                    "title": it.get("title", ""),
+                    "cover": it.get("cover") or it.get("pic", ""),
+                    "views": _fmt_num(it.get("play", 0)),
+                    "danmaku": _fmt_num(it.get("danmaku", 0)),
+                    "duration": _fmt_dur(it.get("duration", 0)),
+                    "up_id": it.get("mid", 0),
+                    "up_name": it.get("name", ""),
+                    "tname": it.get("rname", ""),
+                    "rcmd_reason": f"Top {idx}",
+                    "dislike_reasons": [],
+                    "feedback_reasons": [],
+                }
+            )
+        return {"code": 0, "data": {"items": items}}
+
+    # ------------------------------------------------------------------
+    # Dynamic Feed (Followed UPs' latest videos)
+    # ------------------------------------------------------------------
+    def get_dynamic_feed(self, offset: str = "") -> dict[str, Any]:
+        if not self.cookie_header:
+            return {"code": -101, "message": "请先扫码登录查看关注 UP 主动态"}
+        params: dict[str, Any] = {"type": "video"}
+        if offset:
+            params["offset"] = offset
+        res = self._request_json(
+            "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all",
+            params=params,
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0:
+            return res
+        data = res.get("data") or {}
+        items = []
+        for it in data.get("items") or []:
+            mods = it.get("modules") or {}
+            author = mods.get("module_author") or {}
+            dyn = mods.get("module_dynamic") or {}
+            major = dyn.get("major") or {}
+            archive = major.get("archive") or {}
+            aid = str(archive.get("aid") or "")
+            if not aid:
+                continue
+            stat = archive.get("stat") or {}
+            items.append(
+                {
+                    "aid": aid,
+                    "bvid": archive.get("bvid", ""),
+                    "cid": "",
+                    "goto": "av",
+                    "title": archive.get("title", ""),
+                    "cover": archive.get("cover", ""),
+                    "views": stat.get("play", ""),
+                    "danmaku": stat.get("danmaku", ""),
+                    "duration": archive.get("duration_text", ""),
+                    "up_id": author.get("mid", 0),
+                    "up_name": author.get("name", ""),
+                    "tname": "",
+                    "rcmd_reason": author.get("pub_time", "最新动态"),
+                    "dislike_reasons": [],
+                    "feedback_reasons": [],
+                }
+            )
+        return {
+            "code": 0,
+            "data": {
+                "items": items,
+                "offset": data.get("offset", ""),
+                "has_more": bool(data.get("has_more")),
+            },
+        }
+
+    # ------------------------------------------------------------------
+    # Favorites (Folders, List, Add/Remove)
+    # ------------------------------------------------------------------
+    def get_fav_folders(self, aid: str = "") -> dict[str, Any]:
+        if not self.cookie_header or not self.mid:
+            return {"code": -101, "message": "请先扫码登录查看收藏夹"}
+        params: dict[str, Any] = {"up_mid": str(self.mid)}
+        if aid:
+            params["rid"] = str(aid)
+            params["type"] = "2"
+        res = self._request_json(
+            "https://api.bilibili.com/x/v3/fav/folder/created/list-all",
+            params=params,
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0:
+            return res
+        folders = []
+        for f in (res.get("data") or {}).get("list") or []:
+            folders.append(
+                {
+                    "id": f.get("id"),
+                    "title": f.get("title", "默认收藏夹"),
+                    "media_count": f.get("media_count", 0),
+                    "fav_state": f.get("fav_state", 0),
+                }
+            )
+        return {"code": 0, "data": {"folders": folders}}
+
+    def get_fav_resources(self, media_id: str, pn: int = 1) -> dict[str, Any]:
+        if not self.cookie_header:
+            return {"code": -101, "message": "请先扫码登录"}
+        res = self._request_json(
+            "https://api.bilibili.com/x/v3/fav/resource/list",
+            params={
+                "media_id": str(media_id),
+                "pn": str(pn),
+                "ps": "20",
+                "platform": "web",
+            },
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0:
+            return res
+        data = res.get("data") or {}
+        items = []
+        for it in data.get("medias") or []:
+            upper = it.get("upper") or {}
+            cnt = it.get("cnt_info") or {}
+            items.append(
+                {
+                    "aid": str(it.get("id", "")),
+                    "bvid": it.get("bvid", ""),
+                    "cid": "",
+                    "goto": "av",
+                    "title": it.get("title", ""),
+                    "cover": it.get("cover", ""),
+                    "views": _fmt_num(cnt.get("play", 0)),
+                    "danmaku": _fmt_num(cnt.get("danmaku", 0)),
+                    "duration": _fmt_dur(it.get("duration", 0)),
+                    "up_id": upper.get("mid", 0),
+                    "up_name": upper.get("name", ""),
+                    "tname": "",
+                    "rcmd_reason": "已收藏",
+                    "dislike_reasons": [],
+                    "feedback_reasons": [],
+                }
+            )
+        return {
+            "code": 0,
+            "data": {"items": items, "has_more": bool(data.get("has_more"))},
+        }
+
+    def deal_fav(
+        self, aid: str, add_media_ids: str = "", del_media_ids: str = ""
+    ) -> dict[str, Any]:
+        if not self.cookies.get("bili_jct"):
+            return {"code": -101, "message": "请先扫码登录"}
+        return self._request_json(
+            "https://api.bilibili.com/x/v3/fav/resource/deal",
+            params={
+                "rid": str(aid),
+                "type": "2",
+                "add_media_ids": add_media_ids,
+                "del_media_ids": del_media_ids,
+                "csrf": self.cookies.get("bili_jct", ""),
+            },
+            method="POST",
+            use_web_ua=True,
+            use_cookie=True,
+        )
+
+    # ------------------------------------------------------------------
+    # Coin, Triple, Relation (Follow), Comment, Video User Status
+    # ------------------------------------------------------------------
+    def coin_video(self, aid: str, multiply: int = 1) -> dict[str, Any]:
+        if not self.cookies.get("bili_jct"):
+            return {"code": -101, "message": "请先扫码登录"}
+        return self._request_json(
+            "https://api.bilibili.com/x/web-interface/coin/add",
+            params={
+                "aid": str(aid),
+                "multiply": str(multiply),
+                "select_like": "1",
+                "csrf": self.cookies.get("bili_jct", ""),
+            },
+            method="POST",
+            use_web_ua=True,
+            use_cookie=True,
+        )
+
+    def triple_video(self, aid: str) -> dict[str, Any]:
+        if not self.cookies.get("bili_jct"):
+            return {"code": -101, "message": "请先扫码登录"}
+        return self._request_json(
+            "https://api.bilibili.com/x/web-interface/archive/like/triple",
+            params={
+                "aid": str(aid),
+                "csrf": self.cookies.get("bili_jct", ""),
+            },
+            method="POST",
+            use_web_ua=True,
+            use_cookie=True,
+        )
+
+    def modify_relation(self, fid: str, act: int = 1) -> dict[str, Any]:
+        if not self.cookies.get("bili_jct"):
+            return {"code": -101, "message": "请先扫码登录"}
+        return self._request_json(
+            "https://api.bilibili.com/x/relation/modify",
+            params={
+                "fid": str(fid),
+                "act": str(act),
+                "re_src": "11",
+                "csrf": self.cookies.get("bili_jct", ""),
+            },
+            method="POST",
+            use_web_ua=True,
+            use_cookie=True,
+        )
+
+    def get_video_user_status(self, aid: str, up_mid: str = "") -> dict[str, Any]:
+        if not self.cookie_header:
+            return {
+                "code": 0,
+                "data": {"liked": False, "coins": 0, "favoured": False, "following": False},
+            }
+        r_like = self._request_json(
+            "https://api.bilibili.com/x/web-interface/archive/has/like",
+            params={"aid": str(aid)},
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        r_coin = self._request_json(
+            "https://api.bilibili.com/x/web-interface/archive/coins",
+            params={"aid": str(aid)},
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        r_fav = self._request_json(
+            "https://api.bilibili.com/x/v2/fav/video/favoured",
+            params={"aid": str(aid)},
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        following = False
+        if up_mid and str(up_mid).isdigit():
+            r_rel = self._request_json(
+                "https://api.bilibili.com/x/relation",
+                params={"fid": str(up_mid)},
+                use_web_ua=True,
+                use_cookie=True,
+            )
+            attr = (r_rel.get("data") or {}).get("attribute", 0)
+            following = attr in (2, 6)
+        return {
+            "code": 0,
+            "data": {
+                "liked": r_like.get("data") == 1,
+                "coins": (r_coin.get("data") or {}).get("multiply", 0),
+                "favoured": bool((r_fav.get("data") or {}).get("favoured")),
+                "following": following,
+            },
+        }
+
+    def get_comment_replies(self, aid: str, root: str, pn: int = 1) -> dict[str, Any]:
+        res = self._request_json(
+            "https://api.bilibili.com/x/v2/reply/reply",
+            params={
+                "type": "1",
+                "oid": str(aid),
+                "root": str(root),
+                "pn": str(pn),
+                "ps": "15",
+            },
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0:
+            return res
+        data = res.get("data") or {}
+        replies = []
+        for r in data.get("replies") or []:
+            member = r.get("member") or {}
+            content = r.get("content") or {}
+            emotes = {
+                k: {
+                    "url": v["url"],
+                    "size": int((v.get("meta") or {}).get("size", 1) or 1),
+                }
+                for k, v in (content.get("emote") or {}).items()
+                if isinstance(v, dict) and v.get("url")
+            }
+            replies.append(
+                {
+                    "rpid": str(r.get("rpid", "")),
+                    "uname": member.get("uname", ""),
+                    "avatar": member.get("avatar", ""),
+                    "message": content.get("message", ""),
+                    "emotes": emotes,
+                    "like": r.get("like", 0),
+                }
+            )
+        page = data.get("page") or {}
+        return {
+            "code": 0,
+            "data": {
+                "replies": replies,
+                "count": page.get("count", len(replies)),
+                "has_more": (page.get("num", pn) * page.get("size", 15)) < page.get("count", 0),
+            },
+        }
+
+    def add_comment(
+        self, aid: str, message: str, root: str = "", parent: str = ""
+    ) -> dict[str, Any]:
+        if not self.cookies.get("bili_jct"):
+            return {"code": -101, "message": "请先扫码登录再发表评论"}
+        params: dict[str, Any] = {
+            "oid": str(aid),
+            "type": "1",
+            "message": message,
+            "plat": "1",
+            "csrf": self.cookies.get("bili_jct", ""),
+        }
+        if root:
+            params["root"] = str(root)
+        if parent:
+            params["parent"] = str(parent)
+        return self._request_json(
+            "https://api.bilibili.com/x/v2/reply/add",
+            params=params,
+            method="POST",
+            use_web_ua=True,
+            use_cookie=True,
+        )
+
+    # ------------------------------------------------------------------
+    # UP Space (via App API - no Web WBI 412 issues!)
+    # ------------------------------------------------------------------
+    def get_up_space(self, mid: str) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "vmid": str(mid),
+            "build": "7800300",
+            "mobi_app": "android",
+            "platform": "android",
+            "ps": "30",
+        }
+        if self.access_key:
+            params["access_key"] = self.access_key
+        ak, asec = self._app_keys()
+        res = self._request_json(
+            "https://app.bilibili.com/x/v2/space",
+            params=params,
+            signed=True,
+            appkey=ak,
+            appsec=asec,
+        )
+        if res.get("code") != 0:
+            return res
+        data = res.get("data") or {}
+        card = data.get("card") or {}
+        archive = data.get("archive") or {}
+        items = []
+        for it in archive.get("item") or []:
+            aid = str(it.get("param", ""))
+            if not aid.isdigit():
+                continue
+            items.append(
+                {
+                    "aid": aid,
+                    "bvid": it.get("bvid", ""),
+                    "cid": "",
+                    "goto": "av",
+                    "title": it.get("title", ""),
+                    "cover": it.get("cover", ""),
+                    "views": _fmt_num(it.get("play", 0)),
+                    "danmaku": _fmt_num(it.get("danmaku", 0)),
+                    "duration": _fmt_dur(it.get("duration", 0)),
+                    "up_id": card.get("mid", mid),
+                    "up_name": card.get("name", ""),
+                    "tname": it.get("tname", ""),
+                    "rcmd_reason": "",
+                    "dislike_reasons": [],
+                    "feedback_reasons": [],
+                }
+            )
+        return {
+            "code": 0,
+            "data": {
+                "card": {
+                    "mid": card.get("mid", mid),
+                    "name": card.get("name", "UP主"),
+                    "face": card.get("face", ""),
+                    "sign": card.get("sign", ""),
+                    "fans": card.get("fans", 0),
+                    "attention": card.get("attention", 0),
+                    "likes": (card.get("likes") or {}).get("like_num", 0),
+                    "level": (card.get("level_info") or {}).get("current_level", 0),
+                    "following": bool(card.get("relation", {}).get("is_follow")),
+                },
+                "items": items,
+                "total": archive.get("count", len(items)),
+            },
+        }
+
+    def get_up_dynamics(self, mid: str, offset: str = "") -> dict[str, Any]:
+        params: dict[str, Any] = {"host_mid": str(mid)}
+        if offset:
+            params["offset"] = offset
+        res = self._request_json(
+            "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space",
+            params=params,
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0:
+            return res
+
+        def parse_dyn_body(it: dict[str, Any]) -> dict[str, Any]:
+            mods = it.get("modules") or {}
+            au = mods.get("module_author") or {}
+            dy = mods.get("module_dynamic") or {}
+            stat = mods.get("module_stat") or {}
+            maj = dy.get("major") or {}
+            mtype = maj.get("type", "")
+
+            text = (dy.get("desc") or {}).get("text", "")
+            images: list[str] = []
+            video: dict[str, Any] | None = None
+
+            if mtype == "MAJOR_TYPE_DRAW":
+                for pic in (maj.get("draw") or {}).get("items") or []:
+                    if pic.get("src"):
+                        images.append(pic["src"])
+            elif mtype == "MAJOR_TYPE_OPUS":
+                opus = maj.get("opus") or {}
+                if not text:
+                    text = (opus.get("summary") or {}).get("text", "")
+                title = opus.get("title") or ""
+                if title and title not in text:
+                    text = f"【{title}】\n{text}".strip()
+                for pic in opus.get("pics") or []:
+                    if pic.get("url"):
+                        images.append(pic["url"])
+            elif mtype == "MAJOR_TYPE_ARCHIVE":
+                arch = maj.get("archive") or {}
+                aid = str(arch.get("aid") or "")
+                if aid:
+                    astat = arch.get("stat") or {}
+                    video = {
+                        "aid": aid,
+                        "bvid": arch.get("bvid", ""),
+                        "title": arch.get("title", ""),
+                        "cover": arch.get("cover", ""),
+                        "duration": arch.get("duration_text", ""),
+                        "views": astat.get("play", ""),
+                        "danmaku": astat.get("danmaku", ""),
+                    }
+
+            return {
+                "id": it.get("id_str", ""),
+                "type": it.get("type", ""),
+                "author": {
+                    "mid": au.get("mid", 0),
+                    "name": au.get("name", ""),
+                    "face": au.get("face", ""),
+                    "pub_time": au.get("pub_time", ""),
+                    "pub_action": au.get("pub_action", ""),
+                },
+                "text": text,
+                "images": images,
+                "video": video,
+                "stat": {
+                    "like": (stat.get("like") or {}).get("count", 0),
+                    "comment": (stat.get("comment") or {}).get("count", 0),
+                    "forward": (stat.get("forward") or {}).get("count", 0),
+                },
+            }
+
+        data = res.get("data") or {}
+        out_items = []
+        for it in data.get("items") or []:
+            parsed = parse_dyn_body(it)
+            if it.get("orig"):
+                parsed["orig"] = parse_dyn_body(it["orig"])
+            out_items.append(parsed)
+
+        return {
+            "code": 0,
+            "data": {
+                "items": out_items,
+                "offset": data.get("offset", ""),
+                "has_more": bool(data.get("has_more")),
+            },
+        }
+
+    # ------------------------------------------------------------------
+    # Live Streaming (Rooms, HLS PlayInfo, Chat History & Send)
+    # ------------------------------------------------------------------
+    def get_live_rooms(self, page: int = 1, parent_area_id: int = 0) -> dict[str, Any]:
+        if parent_area_id:
+            res = self._request_json(
+                "https://api.live.bilibili.com/room/v3/area/getRoomList",
+                params={
+                    "parent_area_id": str(parent_area_id),
+                    "area_id": "0",
+                    "page": str(page),
+                    "page_size": "24",
+                    "sort_type": "online",
+                },
+                use_web_ua=True,
+                use_cookie=True,
+            )
+            raw = (res.get("data") or {}).get("list") or []
+        else:
+            res = self._request_json(
+                "https://api.live.bilibili.com/room/v1/room/get_user_recommend",
+                params={"page": str(page), "page_size": "24"},
+                use_web_ua=True,
+                use_cookie=True,
+            )
+            raw = res.get("data") or []
+            if isinstance(raw, dict):
+                raw = raw.get("list") or []
+
+        if res.get("code") != 0:
+            return res
+
+        rooms = []
+        for rm in raw:
+            rid = rm.get("roomid") or rm.get("room_id")
+            if not rid:
+                continue
+            rooms.append(
+                {
+                    "room_id": str(rid),
+                    "uid": rm.get("uid", 0),
+                    "uname": rm.get("uname", "主播"),
+                    "face": rm.get("face", ""),
+                    "title": rm.get("title", "直播中"),
+                    "cover": rm.get("user_cover") or rm.get("system_cover") or rm.get("cover") or "",
+                    "online": rm.get("online", 0),
+                    "online_text": _fmt_num(rm.get("online", 0)),
+                    "area_name": rm.get("area_name") or rm.get("area_v2_name") or "直播",
+                    "parent_name": rm.get("parent_name") or rm.get("area_v2_parent_name") or "",
+                }
+            )
+        return {"code": 0, "data": {"items": rooms}}
+
+    def get_live_play_info(self, room_id: str, qn: int = 10000) -> dict[str, Any]:
+        pinfo = self._request_json(
+            "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo",
+            params={
+                "room_id": str(room_id),
+                "no_playurl": "0",
+                "mask": "1",
+                "qn": str(qn),
+                "platform": "web",
+                "protocol": "0,1",
+                "format": "0,1,2",
+                "codec": "0,1",
+            },
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if pinfo.get("code") != 0:
+            return pinfo
+
+        pdata = pinfo.get("data") or {}
+        real_room_id = str(pdata.get("room_id") or room_id)
+        playurl = (pdata.get("playurl_info") or {}).get("playurl") or {}
+        streams = playurl.get("stream") or []
+        g_qn_desc = {
+            int(q.get("qn", 0)): q.get("desc", "")
+            for q in (playurl.get("g_qn_desc") or [])
+            if q.get("qn")
+        }
+
+        hls_url = ""
+        current_qn = int(qn)
+        accept_qn: list[int] = []
+
+        # Prefer http_hls -> ts/fmp4 -> avc for universal hls.js compatibility
+        for preferred_fmt in ("ts", "fmp4"):
+            if hls_url:
+                break
+            for s in streams:
+                if s.get("protocol_name") != "http_hls":
+                    continue
+                for f in s.get("format") or []:
+                    if f.get("format_name") != preferred_fmt:
+                        continue
+                    for c in f.get("codec") or []:
+                        if c.get("codec_name") == "avc" and c.get("url_info"):
+                            uinfo = c["url_info"][0]
+                            hls_url = uinfo.get("host", "") + c.get("base_url", "") + uinfo.get("extra", "")
+                            current_qn = int(c.get("current_qn") or qn)
+                            accept_qn = [int(x) for x in (c.get("accept_qn") or [])]
+                            break
+                    if hls_url:
+                        break
+
+        # Fallback: any http_hls codec
+        if not hls_url:
+            for s in streams:
+                if s.get("protocol_name") != "http_hls":
+                    continue
+                for f in s.get("format") or []:
+                    for c in f.get("codec") or []:
+                        if c.get("url_info"):
+                            uinfo = c["url_info"][0]
+                            hls_url = uinfo.get("host", "") + c.get("base_url", "") + uinfo.get("extra", "")
+                            current_qn = int(c.get("current_qn") or qn)
+                            accept_qn = [int(x) for x in (c.get("accept_qn") or [])]
+                            break
+                    if hls_url:
+                        break
+
+        qualities = [
+            {"qn": q_id, "desc": g_qn_desc.get(q_id, f"画质 {q_id}")}
+            for q_id in (accept_qn or [current_qn])
+        ]
+
+        info_res = self._request_json(
+            "https://api.live.bilibili.com/room/v1/Room/get_info",
+            params={"room_id": real_room_id},
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        id_data = info_res.get("data") or {}
+        uid = id_data.get("uid", pdata.get("uid", 0))
+
+        anchor_name = ""
+        anchor_face = ""
+        if uid:
+            card_res = self._request_json(
+                "https://api.bilibili.com/x/web-interface/card",
+                params={"mid": str(uid)},
+                use_web_ua=True,
+            )
+            c = (card_res.get("data") or {}).get("card") or {}
+            anchor_name = c.get("name", "")
+            anchor_face = c.get("face", "")
+
+        return {
+            "code": 0,
+            "data": {
+                "room_id": real_room_id,
+                "uid": uid,
+                "uname": anchor_name or "主播",
+                "face": anchor_face,
+                "title": id_data.get("title", "直播间"),
+                "area_name": id_data.get("area_name", ""),
+                "online": id_data.get("online", 0),
+                "live_status": pdata.get("live_status", id_data.get("live_status", 1)),
+                "hls_url": hls_url,
+                "current_qn": current_qn,
+                "qualities": qualities,
+            },
+        }
+
+    def get_live_chat(self, room_id: str) -> dict[str, Any]:
+        res = self._request_json(
+            "https://api.live.bilibili.com/xlive/web-room/v1/dM/gethistory",
+            params={"roomid": str(room_id)},
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0:
+            return res
+        msgs = []
+        for m in (res.get("data") or {}).get("room") or []:
+            msgs.append(
+                {
+                    "nickname": m.get("nickname", ""),
+                    "text": m.get("text", ""),
+                    "timeline": m.get("timeline", ""),
+                }
+            )
+        return {"code": 0, "data": {"messages": msgs}}
+
+    def send_live_chat(self, room_id: str, msg: str) -> dict[str, Any]:
+        if not self.cookies.get("bili_jct"):
+            return {"code": -101, "message": "请先扫码登录再发送直播弹幕"}
+        return self._request_json(
+            "https://api.live.bilibili.com/msg/send",
+            params={
+                "roomid": str(room_id),
+                "msg": msg,
+                "color": "16777215",
+                "fontsize": "25",
+                "mode": "1",
+                "bubble": "0",
+                "rnd": str(int(time.time())),
+                "csrf": self.cookies.get("bili_jct", ""),
+                "csrf_token": self.cookies.get("bili_jct", ""),
+            },
+            method="POST",
+            use_web_ua=True,
+            use_cookie=True,
+        )
+
+
+    def get_mpd(self, key: str) -> str:
+        cache = getattr(self, "_mpd_cache", {})
+        return cache.get(key, "")
+
+    def get_dash_track(self, key: str, kind: str) -> list[str]:
+        tracks = getattr(self, "_dash_tracks", {})
+        pair = tracks.get(key)
+        if not pair:
+            return []
+        val = pair[0] if kind == "video" else pair[1]
+        return val if isinstance(val, list) else ([val] if val else [])
+
+
+def _xml_esc(s: str) -> str:
+    return (
+        str(s)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def _pick_fast_cdn_urls(track: dict[str, Any]) -> list[str]:
+    """Return all candidate CDN URLs ordered from fastest/most reliable to slowest."""
+    candidates: list[str] = []
+    base = track.get("baseUrl") or track.get("base_url") or ""
+    if base:
+        candidates.append(base)
+    for b in track.get("backupUrl") or track.get("backup_url") or []:
+        if b and b not in candidates:
+            candidates.append(b)
+
+    def rank(u: str) -> int:
+        host = (urllib.parse.urlparse(u).hostname or "").lower()
+        if "mirrorcos" in host or "mirrorbd" in host or "mirrorali" in host or "estg" in host:
+            return 0
+        if "upos-" in host and "hwo" not in host and "bilivideo.com" in host:
+            return 1
+        if "hwo" in host:
+            return 3
+        if "mcdn" in host or "szbdyd" in host or "xycdn" in host:
+            return 4
+        return 2
+
+    candidates.sort(key=rank)
+    return candidates
+
+
+def _pick_fast_cdn_url(track: dict[str, Any]) -> str:
+    urls = _pick_fast_cdn_urls(track)
+    return urls[0] if urls else ""
+
+
+def _build_mpd_xml(
+    duration: float,
+    v: dict[str, Any],
+    a: dict[str, Any],
+    mpd_key: str,
+) -> str:
+    v_proxy = f"/proxy/dash/{mpd_key}/video.m4s"
+    a_proxy = f"/proxy/dash/{mpd_key}/audio.m4s"
+
+    v_sb = v.get("SegmentBase") or v.get("segment_base") or {}
+    a_sb = a.get("SegmentBase") or a.get("segment_base") or {}
+    v_init = v_sb.get("Initialization") or v_sb.get("initialization") or "0-999"
+    v_idx = v_sb.get("indexRange") or v_sb.get("index_range") or "1000-2000"
+    a_init = a_sb.get("Initialization") or a_sb.get("initialization") or "0-999"
+    a_idx = a_sb.get("indexRange") or a_sb.get("index_range") or "1000-2000"
+
+    v_mime = v.get("mimeType") or v.get("mime_type") or "video/mp4"
+    a_mime = a.get("mimeType") or a.get("mime_type") or "audio/mp4"
+    v_codecs = v.get("codecs") or "avc1.640028"
+    a_codecs = a.get("codecs") or "mp4a.40.2"
+    v_bw = int(v.get("bandwidth") or 2000000)
+    a_bw = int(a.get("bandwidth") or 128000)
+    v_w = int(v.get("width") or 1920)
+    v_h = int(v.get("height") or 1080)
+    v_fps = str(v.get("frameRate") or v.get("frame_rate") or "30")
+
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT{duration:.3f}S" minBufferTime="PT1.5S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">
+  <Period>
+    <AdaptationSet mimeType="{_xml_esc(v_mime)}" segmentAlignment="true" startWithSAP="1">
+      <Representation id="v0" bandwidth="{v_bw}" width="{v_w}" height="{v_h}" frameRate="{_xml_esc(v_fps)}" codecs="{_xml_esc(v_codecs)}">
+        <BaseURL>{_xml_esc(v_proxy)}</BaseURL>
+        <SegmentBase indexRange="{_xml_esc(v_idx)}">
+          <Initialization range="{_xml_esc(v_init)}"/>
+        </SegmentBase>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="{_xml_esc(a_mime)}" segmentAlignment="true" startWithSAP="1">
+      <Representation id="a0" bandwidth="{a_bw}" codecs="{_xml_esc(a_codecs)}">
+        <BaseURL>{_xml_esc(a_proxy)}</BaseURL>
+        <SegmentBase indexRange="{_xml_esc(a_idx)}">
+          <Initialization range="{_xml_esc(a_init)}"/>
+        </SegmentBase>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"""
+
+
+def _fmt_num(n: Any) -> str:
+    try:
+        v = int(n)
+    except Exception:
+        return str(n or "")
+    if v >= 10000:
+        return f"{v / 10000:.1f}万"
+    return str(v)
+
+
+def _fmt_dur(sec: Any) -> str:
+    try:
+        s = int(sec)
+    except Exception:
+        return ""
+    m, s = divmod(s, 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"

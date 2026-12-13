@@ -1,0 +1,12 @@
+# Sensitive user session & personal data (NEVER commit)
+session.json
+custom_bg.*
+.edge_profile/
+
+# Python & PyInstaller build artifacts
+__pycache__/
+*.pyc
+*.pyo
+build/
+dist/
+*.spec
