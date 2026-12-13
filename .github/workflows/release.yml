@@ -1,0 +1,35 @@
+name: Release BiliPC
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create GitHub Release with BiliPC.exe
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" release/BiliPC.exe \
+            --title "BiliPC $TAG" \
+            --notes "## BiliPC $TAG (Windows 独立单文件版)
+
+          下载下方 **BiliPC.exe** 后直接双击即可运行（无需安装 Python）。
+
+          ### 核心功能
+          - 手机端天马个性化推荐流 & 抖音 PC 风格竖屏短视频（后 3 条预加载 + 左键长按 2.0x 倍速）
+          - 全画质 DASH 播放（360P ~ 1080P60 / 4K / 8K）与多镜像自动容错
+          - GPU 实时 AI 超分（标准 / 强力 / 动漫线条重建）
+          - 实时弹幕引擎与手机端同款弹幕调节面板（全屏完整保留）
+          - 直播间（分区筛选、画质切换、实时飘屏弹幕）
+          - 关注动态、分区排行、收藏夹、历史记录同步、UP 主空间（投稿 + 动态）、评论区表情包与高清大图复制、自定义主页背景"
