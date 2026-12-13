@@ -15,16 +15,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Create GitHub Release with BiliPC.exe
+      - name: Create or Update GitHub Release with BiliPC.exe
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          gh release create "$TAG" release/BiliPC.exe \
-            --title "BiliPC $TAG" \
-            --notes "## BiliPC $TAG (Windows 独立单文件版)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/BiliPC.exe --clobber
+          else
+            gh release create "$TAG" release/BiliPC.exe \
+              --title "BiliPC $TAG" \
+              --notes "## BiliPC $TAG (Windows 独立单文件版)
 
-          下载下方 **BiliPC.exe** 后直接双击即可运行（无需安装 Python），已支持每次打开自动检测并一键更新。
+          下载下方 **BiliPC.exe** 后直接双击即可运行（无需安装 Python），已支持每次打开自动检测并静默一键更新。
 
           ### 核心功能与最新更新
           - **手机端天马推荐流 & 抖音 PC 风格竖屏短视频**：后 3 条预加载、左键长按 2.0x 倍速、低对比度沉浸信息层
@@ -33,3 +36,4 @@ jobs:
           - **全画质 DASH & GPU 实时 AI 超分**：360P ~ 1080P60 / 4K / 8K 多镜像容错、标准/强力/动漫超分、双击/按键全屏完整保留弹幕
           - **丝滑 GPU 交互动效**：弹窗与页面双向平滑过渡、首页推荐瞬切缓存
           - **完整 B 站生态**：关注动态、分区排行、收藏夹、历史记录同步、UP 主空间（投稿+动态）、评论表情包与大图复制、自定义主页背景"
+          fi

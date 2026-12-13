@@ -328,59 +328,75 @@ def apply_downloaded_update() -> dict[str, Any]:
     current_exe = Path(sys.executable).resolve()
     upd_dir = DATA_DIR / "update"
     upd_dir.mkdir(parents=True, exist_ok=True)
-    bat_path = upd_dir / "apply_update.bat"
+    ps1_path = upd_dir / "apply_update.ps1"
     pid = os.getpid()
 
-    bat_content = (
-        "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
-        "setlocal\r\n"
-        f'set "SRC={new_exe}"\r\n'
-        f'set "DST={current_exe}"\r\n'
-        "set /a tries=0\r\n"
-        ":wait_pid\r\n"
-        f'tasklist /FI "PID eq {pid}" 2>nul | find /I "{pid}" >nul\r\n'
-        "if errorlevel 1 goto do_replace\r\n"
-        "set /a tries+=1\r\n"
-        "if %tries% GEQ 20 goto do_replace\r\n"
-        "timeout /t 1 /nobreak >nul\r\n"
-        "goto wait_pid\r\n"
-        ":do_replace\r\n"
-        "set /a mv_tries=0\r\n"
-        ":retry_move\r\n"
-        'move /Y "%SRC%" "%DST%" >nul 2>&1\r\n'
-        "if not errorlevel 1 goto launch\r\n"
-        "set /a mv_tries+=1\r\n"
-        "if %mv_tries% GEQ 12 goto end\r\n"
-        "timeout /t 1 /nobreak >nul\r\n"
-        "goto retry_move\r\n"
-        ":launch\r\n"
-        'start "" "%DST%"\r\n'
-        ":end\r\n"
-        'del "%~f0" >nul 2>&1\r\n'
+    def _ps_quote(s: str) -> str:
+        return "'" + s.replace("'", "''") + "'"
+
+    ps1_content = (
+        "$ErrorActionPreference = 'SilentlyContinue'\r\n"
+        f"$src = {_ps_quote(str(new_exe))}\r\n"
+        f"$dst = {_ps_quote(str(current_exe))}\r\n"
+        f"$targetPid = {pid}\r\n"
+        "for ($i = 0; $i -lt 40; $i++) {\r\n"
+        "  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }\r\n"
+        "  Start-Sleep -Milliseconds 300\r\n"
+        "}\r\n"
+        "Start-Sleep -Milliseconds 400\r\n"
+        "$replaced = $false\r\n"
+        "for ($j = 0; $j -lt 25; $j++) {\r\n"
+        "  try {\r\n"
+        "    Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop\r\n"
+        "    $replaced = $true\r\n"
+        "    break\r\n"
+        "  } catch {\r\n"
+        "    Start-Sleep -Milliseconds 400\r\n"
+        "  }\r\n"
+        "}\r\n"
+        "if ($replaced) {\r\n"
+        "  Start-Process -FilePath $dst\r\n"
+        "}\r\n"
+        "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n"
     )
-    bat_path.write_text(bat_content, encoding="utf-8")
+    ps1_path.write_text(ps1_content, encoding="utf-8-sig")
 
     with UPDATE_LOCK:
         UPDATE_STATE["status"] = "installing"
 
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
-        subprocess, "DETACHED_PROCESS", 0x00000008
-    )
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0
+    # Use CREATE_NO_WINDOW alone (combining with DETACHED_PROCESS causes Windows 11 Terminal to pop up)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     subprocess.Popen(
-        ["cmd.exe", "/c", str(bat_path)],
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(ps1_path),
+        ],
+        startupinfo=si,
         creationflags=creationflags,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         close_fds=True,
     )
 
     def _delayed_exit() -> None:
-        time.sleep(0.45)
+        time.sleep(0.35)
         CLIENT_CLOSED_EVENT.set()
-        time.sleep(1.5)
+        time.sleep(1.2)
         os._exit(0)
 
     threading.Thread(target=_delayed_exit, daemon=True).start()
-    return {"code": 0, "message": "正在安装更新并重启 BiliPC..."}
+    return {"code": 0, "message": "正在静默安装更新并重启 BiliPC..."}
 
 
 def mark_bad_host(url: str, ttl: float = 600.0) -> None:
