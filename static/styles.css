@@ -506,6 +506,8 @@ html, body {
 
 /* Frosted Topbar */
 .topbar {
+  position: relative;
+  z-index: 30;
   height: var(--topbar-h);
   flex-shrink: 0;
   display: flex;
@@ -2823,5 +2825,693 @@ html, body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+}
+
+/* ================================================================
+   Esports Tournament Schedule Strip under Live Player
+   ================================================================ */
+.live-schedule-section {
+  margin-top: 6px;
+  padding: 12px 14px 14px;
+  border-radius: 14px;
+  background: rgba(16, 17, 23, 0.72);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(18px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.live-schedule-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.live-schedule-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.live-schedule-title-wrap svg {
+  color: var(--pink);
+}
+
+.live-schedule-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.live-schedule-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.live-season-select {
+  max-width: 220px;
+  height: 26px;
+  font-size: 11.5px;
+  padding: 0 8px;
+}
+
+.live-schedule-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.live-schedule-toggle-btn.active {
+  border-color: rgba(255, 93, 143, 0.55);
+  color: var(--pink);
+  background: rgba(255, 93, 143, 0.12);
+}
+
+.live-schedule-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.schedule-nav-btn {
+  width: 28px;
+  height: 76px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(255, 255, 255, 0.78);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background 0.16s, border-color 0.16s, color 0.16s;
+}
+.schedule-nav-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.25);
+  color: #fff;
+}
+
+.live-schedule-track {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  scroll-behavior: smooth;
+  scrollbar-width: none;
+  padding: 2px 0;
+}
+.live-schedule-track::-webkit-scrollbar {
+  display: none;
+}
+
+.schedule-card {
+  flex: 0 0 248px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: linear-gradient(180deg, rgba(36, 28, 30, 0.88) 0%, rgba(22, 19, 22, 0.94) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  display: flex;
+  flex-direction: column;
+  transition: border-color 0.18s, transform 0.18s, box-shadow 0.18s;
+}
+.schedule-card:hover {
+  border-color: rgba(255, 255, 255, 0.22);
+  transform: translateY(-1px);
+}
+.schedule-card.is-live {
+  border-color: rgba(255, 93, 143, 0.55);
+  box-shadow: 0 0 0 1px rgba(255, 93, 143, 0.2), 0 8px 20px rgba(0, 0, 0, 0.35);
+}
+
+.sch-stage {
+  text-align: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.88);
+  background: rgba(255, 255, 255, 0.08);
+  padding: 5px 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.schedule-card.is-live .sch-stage {
+  background: rgba(255, 93, 143, 0.22);
+  color: #ffd3e1;
+}
+
+.sch-body {
+  padding: 12px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sch-teams-row {
+  display: grid;
+  grid-template-columns: 62px 1fr 62px;
+  align-items: center;
+  gap: 4px;
+}
+
+.sch-team {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.sch-team-logo {
+  width: 34px;
+  height: 34px;
+  object-fit: contain;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  padding: 2px;
+}
+
+.sch-team-logo-fallback {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 12px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+}
+
+.sch-team-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.9);
+  max-width: 62px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: center;
+}
+
+.sch-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.sch-score-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: rgba(255, 255, 255, 0.72);
+  font-weight: 700;
+}
+
+.sch-score-box {
+  min-width: 24px;
+  height: 28px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.09);
+  color: #fff;
+  font-size: 17px;
+  font-weight: 800;
+  display: grid;
+  place-items: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.sch-vs-text {
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  color: rgba(255, 255, 255, 0.55);
+  height: 28px;
+  display: grid;
+  place-items: center;
+}
+
+.sch-time {
+  font-size: 11px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.78);
+  letter-spacing: 0.2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sch-action-btn {
+  width: 76%;
+  margin: 0 auto;
+  height: 28px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: transparent;
+  color: rgba(255, 255, 255, 0.74);
+  font-size: 11.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.sch-action-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.34);
+  color: #fff;
+}
+.sch-action-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.sch-action-btn.live {
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.34);
+  color: #fff;
+}
+.sch-action-btn.live:hover {
+  background: rgba(255, 93, 143, 0.85);
+  border-color: rgba(255, 93, 143, 0.95);
+}
+
+.sch-live-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 10px;
+}
+.sch-live-bars i {
+  display: block;
+  width: 2px;
+  background: currentColor;
+  border-radius: 1px;
+  animation: schBarPulse 0.9s ease-in-out infinite;
+}
+.sch-live-bars i:nth-child(1) { height: 6px; animation-delay: 0s; }
+.sch-live-bars i:nth-child(2) { height: 10px; animation-delay: 0.2s; }
+.sch-live-bars i:nth-child(3) { height: 5px; animation-delay: 0.4s; }
+
+@keyframes schBarPulse {
+  0%, 100% { transform: scaleY(0.45); }
+  50% { transform: scaleY(1); }
+}
+
+/* ================================================================
+   Smooth GPU-Accelerated UI Transitions & Motion System
+   ================================================================ */
+:root {
+  --ease-smooth: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+}
+
+.nav-item,
+.sub-pill,
+.primary-btn,
+.secondary-btn,
+.ghost-btn,
+.action-chip,
+.tab-btn,
+.ctrl-btn,
+.icon-btn,
+.icon-btn-sm {
+  transition:
+    background-color 0.2s var(--ease-smooth),
+    border-color 0.2s var(--ease-smooth),
+    color 0.18s var(--ease-smooth),
+    transform 0.18s var(--ease-smooth),
+    box-shadow 0.22s var(--ease-smooth),
+    opacity 0.18s ease;
+}
+
+.nav-item:active,
+.sub-pill:active,
+.primary-btn:active,
+.secondary-btn:active,
+.ghost-btn:active,
+.action-chip:active {
+  transform: scale(0.97);
+}
+
+@keyframes uiViewEnter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes uiTitleEnter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes uiCardReveal {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.view-enter {
+  animation: uiViewEnter 0.24s var(--ease-smooth) both;
+}
+
+.title-enter {
+  animation: uiTitleEnter 0.2s var(--ease-smooth) both;
+}
+
+.video-card {
+  contain: layout style;
+  animation: uiCardReveal 0.26s var(--ease-smooth) both;
+  transition:
+    transform 0.24s var(--ease-smooth),
+    box-shadow 0.24s var(--ease-smooth),
+    border-color 0.2s ease,
+    background-color 0.2s ease;
+}
+
+.video-card:active {
+  transform: scale(0.985);
+}
+
+/* Bidirectional smooth open/close for Widescreen Player & Live Overlay */
+.player-overlay {
+  opacity: 1;
+  transform: scale(1) translateY(0);
+  transition:
+    opacity 0.24s var(--ease-smooth),
+    transform 0.26s var(--ease-smooth),
+    display 0.24s allow-discrete;
+  will-change: opacity, transform;
+}
+
+.player-overlay.hidden {
+  opacity: 0;
+  transform: scale(0.975) translateY(12px);
+  pointer-events: none;
+  transition:
+    opacity 0.17s var(--ease-exit),
+    transform 0.17s var(--ease-exit),
+    display 0.17s allow-discrete;
+}
+
+@starting-style {
+  .player-overlay:not(.hidden) {
+    opacity: 0;
+    transform: scale(0.975) translateY(12px);
+  }
+}
+
+/* Bidirectional smooth open/close for all Modal Backdrops & Cards */
+.modal-backdrop {
+  opacity: 1;
+  transition:
+    opacity 0.22s var(--ease-smooth),
+    display 0.22s allow-discrete;
+}
+
+.modal-backdrop .modal-card {
+  opacity: 1;
+  transform: scale(1) translateY(0);
+  transition:
+    opacity 0.22s var(--ease-smooth),
+    transform 0.24s var(--ease-smooth);
+}
+
+.modal-backdrop.hidden {
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 0.16s var(--ease-exit),
+    display 0.16s allow-discrete;
+}
+
+.modal-backdrop.hidden .modal-card {
+  opacity: 0;
+  transform: scale(0.95) translateY(8px);
+}
+
+@starting-style {
+  .modal-backdrop:not(.hidden) {
+    opacity: 0;
+  }
+  .modal-backdrop:not(.hidden) .modal-card {
+    opacity: 0;
+    transform: scale(0.95) translateY(8px);
+  }
+}
+
+/* Smooth popovers & floating panels */
+.dm-settings-panel,
+.story-settings-popover,
+.popover {
+  opacity: 1;
+  transform: scale(1) translateY(0);
+  transform-origin: bottom right;
+  transition:
+    opacity 0.18s var(--ease-smooth),
+    transform 0.2s var(--ease-smooth),
+    display 0.18s allow-discrete;
+}
+
+.dm-settings-panel.hidden,
+.story-settings-popover.hidden,
+.popover.hidden {
+  opacity: 0;
+  transform: scale(0.96) translateY(6px);
+  pointer-events: none;
+}
+
+@starting-style {
+  .dm-settings-panel:not(.hidden),
+  .story-settings-popover:not(.hidden),
+  .popover:not(.hidden) {
+    opacity: 0;
+    transform: scale(0.96) translateY(6px);
+  }
+}
+
+/* Player right-side panel tab fade */
+.panel-fade-in {
+  animation: uiViewEnter 0.2s var(--ease-smooth) both;
+}
+
+/* Short-video smooth vertical slide transition */
+@keyframes storySlideUp {
+  from {
+    opacity: 0.35;
+    transform: translateY(28px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes storySlideDown {
+  from {
+    opacity: 0.35;
+    transform: translateY(-28px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.story-slide-up {
+  animation: storySlideUp 0.26s var(--ease-smooth) both;
+}
+
+.story-slide-down {
+  animation: storySlideDown 0.26s var(--ease-smooth) both;
+}
+
+@keyframes toastIn {
+  from {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.toast {
+  animation: toastIn 0.22s var(--ease-smooth) both;
+}
+
+/* ================================================================
+   Search History & Live Suggestions Dropdown
+   ================================================================ */
+.search-box {
+  position: relative;
+}
+
+.search-dropdown {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  z-index: 80;
+  background: var(--bg-solid);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  padding: 12px 14px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55), var(--specular);
+  backdrop-filter: blur(22px);
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transform-origin: top center;
+  transition:
+    opacity 0.18s var(--ease-smooth),
+    transform 0.2s var(--ease-smooth),
+    display 0.18s allow-discrete;
+}
+
+.search-dropdown.hidden {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.985);
+  pointer-events: none;
+}
+
+@starting-style {
+  .search-dropdown:not(.hidden) {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+}
+
+.sd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.sd-clear-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+  transition: color 0.15s, background 0.15s;
+}
+.sd-clear-btn:hover {
+  color: var(--pink);
+  background: var(--bg-hover);
+}
+
+.sd-history-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.sd-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.sd-chip:hover {
+  background: var(--bg-hover);
+  border-color: rgba(255, 93, 143, 0.45);
+  color: var(--pink);
+}
+.sd-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sd-chip-del {
+  display: inline-grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--text-muted);
+  transition: background 0.14s, color 0.14s;
+}
+.sd-chip-del:hover {
+  background: rgba(255, 93, 143, 0.25);
+  color: #fff;
+}
+
+.sd-suggest-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sd-suggest-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s;
+}
+.sd-suggest-item svg {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.sd-suggest-item:hover,
+.sd-suggest-item.active {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.sd-suggest-item.active svg,
+.sd-suggest-item:hover svg {
+  color: var(--pink);
+}
+.sd-hl {
+  color: var(--pink);
+  font-weight: 700;
 }
 

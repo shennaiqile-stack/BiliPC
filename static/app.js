@@ -20,6 +20,7 @@
 
   const LIVE_AREAS = [
     { id: 0, name: "推荐直播" },
+    { id: 13, name: "赛事" },
     { id: 2, name: "网游" },
     { id: 3, name: "手游" },
     { id: 6, name: "单机游戏" },
@@ -82,7 +83,7 @@
     prevView: "feed",
     loggedIn: false,
     user: null,
-    appVersion: "1.0.1",
+    appVersion: "1.0.2",
     updateInfo: null,
     updatePollTimer: null,
     updateBusy: false,
@@ -93,9 +94,11 @@
     dm: loadDmCfg(),
     bg: loadBgCfg(),
 
-    // Grid pagination
+    // Grid pagination & feed instant-restore cache
     feedIdx: 0,
     feedFlush: 0,
+    feedCache: [],
+    feedScrollTop: 0,
     liveArea: 0,
     livePage: 1,
     popularPage: 1,
@@ -113,6 +116,7 @@
     spaceVideoItems: [],
     searchKeyword: "",
     searchPage: 1,
+    searchType: "all",
     loadingGrid: false,
 
     // Live player state
@@ -626,20 +630,33 @@
     space: "UP 主空间",
   };
 
+  function triggerAnim(el, cls) {
+    if (!el) return;
+    el.classList.remove("view-enter", "title-enter", "panel-fade-in", "story-slide-up", "story-slide-down");
+    void el.offsetWidth;
+    el.classList.add(cls);
+  }
+
   function switchView(view, opts = {}) {
+    if (state.view === "feed" && view !== "feed") {
+      state.feedScrollTop = $("gridView").scrollTop || 0;
+    }
     state.view = view;
     document.querySelectorAll(".nav-item").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.view === view);
     });
-    $("viewTitle").textContent =
+    const titleEl = $("viewTitle");
+    titleEl.textContent =
       view === "search" ? `搜索: ${state.searchKeyword}` : (VIEW_TITLES[view] || "BiliPC");
+    triggerAnim(titleEl, "title-enter");
 
     const isStory = view === "story";
     $("gridView").classList.toggle("hidden", isStory);
     $("storyView").classList.toggle("hidden", !isStory);
     $("subBar").classList.add("hidden");
     $("spaceBanner").classList.add("hidden");
-    $("gridView").scrollTop = 0;
+    triggerAnim(isStory ? $("storyView") : $("gridView"), "view-enter");
+    if (view !== "feed") $("gridView").scrollTop = 0;
 
     if (isStory) {
       if (state.storyList.length === 0 || opts.forceReload) {
@@ -656,7 +673,19 @@
     } else {
       pauseStoryVideo();
       syncUpscalerUI();
-      if (view === "feed") loadFeed(true);
+      if (view === "feed") {
+        if (!opts.forceReload && state.feedCache.length > 0) {
+          $("loadMoreWrap").classList.remove("hidden");
+          $("loadMoreBtn").textContent = "加载更多";
+          renderCards(state.feedCache, false);
+          requestAnimationFrame(() => {
+            $("gridView").scrollTop = state.feedScrollTop || 0;
+          });
+        } else {
+          $("gridView").scrollTop = 0;
+          loadFeed(true);
+        }
+      }
       else if (view === "live") loadLiveView();
       else if (view === "dynamic") loadDynamic(true);
       else if (view === "popular") loadPopular(true);
@@ -693,6 +722,41 @@
 
     const frag = document.createDocumentFragment();
     for (const item of items) {
+      if (item.goto === "live" && item.room_id) {
+        const card = document.createElement("article");
+        card.className = "video-card";
+        card.innerHTML = `
+          <div class="thumb-wrap">
+            <img src="${proxyImg(item.cover, "@512w_320h_1c.webp")}" loading="lazy" alt="" />
+            <span class="thumb-badge live">LIVE</span>
+            <div class="thumb-overlay">
+              <div class="thumb-stats">
+                ${item.online_text ? `<span>${escapeHtml(item.online_text)} 人气</span>` : ""}
+              </div>
+              <span class="thumb-dur">${escapeHtml(item.area_name || "直播")}</span>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="card-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
+            <div class="card-footer">
+              <div class="card-up">
+                <span class="card-up-name ${item.uid ? "clickable" : ""}" title="${item.uid ? "点击进入主播空间" : ""}">主播 ${escapeHtml(item.uname || item.up_name || "未知")}</span>
+              </div>
+            </div>
+          </div>
+        `;
+        card.addEventListener("click", (e) => {
+          if (e.target.closest(".card-up-name") && item.uid) {
+            e.stopPropagation();
+            openUpSpace(item.uid);
+            return;
+          }
+          openLivePlayer(item);
+        });
+        frag.appendChild(card);
+        continue;
+      }
+
       const card = document.createElement("article");
       card.className = "video-card";
       card.dataset.aid = item.aid;
@@ -788,6 +852,8 @@
     }
     const items = res.data.items || [];
     state.feedIdx = res.data.next_idx || state.feedIdx;
+    state.feedCache = reset ? items.slice() : state.feedCache.concat(items);
+    if (reset) state.feedScrollTop = 0;
     renderCards(items, !reset);
   }
 
@@ -964,6 +1030,9 @@
     state.liveAnchorUid = "";
     state.liveFollowing = false;
     state.liveSeenMsgs = new Set();
+    state.liveChatHistory = [];
+    state.liveMeta = { title: "", area_name: "", parent_area_name: "" };
+    state.liveSeasons = [];
     if (liveDanmaku) liveDanmaku.clear();
 
     $("liveOverlay").classList.remove("hidden");
@@ -974,6 +1043,10 @@
     $("liveChatList").innerHTML = `<div class="empty-tip">等待实时弹幕...</div>`;
     $("liveFollowBtn").classList.remove("following");
     $("liveFollowBtn").textContent = "+ 关注";
+    $("liveScheduleToggleBtn")?.classList.add("hidden");
+    $("liveScheduleToggleBtn")?.classList.remove("active");
+    $("liveScheduleSection")?.classList.add("hidden");
+    if ($("liveScheduleTrack")) $("liveScheduleTrack").innerHTML = "";
 
     const res = await apiGet(`/api/live/play?room_id=${encodeURIComponent(roomId)}&qn=${state.liveQn}`);
     if (!state.liveOpen) return;
@@ -986,6 +1059,11 @@
     const d = res.data;
     state.liveRoomId = d.room_id;
     state.liveAnchorUid = String(d.uid || "");
+    state.liveMeta = {
+      title: d.title || "",
+      area_name: d.area_name || "",
+      parent_area_name: d.parent_area_name || "",
+    };
     $("liveTitle").textContent = d.title || "直播间";
     $("liveRoomIdLabel").textContent = `房间 ${d.room_id}`;
     $("liveUpName").textContent = d.uname || "主播";
@@ -1004,6 +1082,9 @@
         .join("");
       qSel.value = String(d.current_qn || state.liveQn);
     }
+
+    // Load tournament schedule below player (official rooms + co-stream/unofficial casters)
+    loadLiveSchedule(d.room_id, 0);
 
     if (d.live_status !== 1 || !d.hls_url) {
       $("liveLoading").classList.add("hidden");
@@ -1036,7 +1117,7 @@
 
     // Start polling live chat & pushing new messages to Live Danmaku canvas
     pollLiveChat(true);
-    state.liveChatTimer = setInterval(() => pollLiveChat(false), 2500);
+    state.liveChatTimer = setInterval(() => pollLiveChat(false), 1500);
   }
 
   async function pollLiveChat(isInitial = false) {
@@ -1055,27 +1136,45 @@
         freshMsgs.push(m);
       }
     }
-    if (state.liveSeenMsgs.size > 300) {
-      state.liveSeenMsgs = new Set([...state.liveSeenMsgs].slice(-150));
+    if (state.liveSeenMsgs.size > 500) {
+      state.liveSeenMsgs = new Set([...state.liveSeenMsgs].slice(-250));
     }
+    if (!freshMsgs.length) return;
 
     // Push newly arrived live chat messages onto the Live Danmaku overlay (on initial load, only latest 4)
-    if (liveDanmaku && state.dm.enabled && freshMsgs.length) {
-      const toPush = isInitial ? freshMsgs.slice(-4) : freshMsgs.slice(-10);
+    if (liveDanmaku && state.dm.enabled) {
+      const toPush = isInitial ? freshMsgs.slice(-4) : freshMsgs.slice(-12);
       toPush.forEach((m, i) => {
         setTimeout(() => {
           if (state.liveOpen && liveDanmaku) liveDanmaku.pushLocal(m.text, "#ffffff", 1, false);
-        }, i * 260);
+        }, i * 220);
       });
     }
 
-    listEl.innerHTML = msgs
-      .map(
-        (m) =>
-          `<div class="live-msg"><span class="live-msg-user">${escapeHtml(m.nickname)}:</span>${escapeHtml(m.text)}</div>`
-      )
-      .join("");
-    listEl.scrollTop = listEl.scrollHeight;
+    // Accumulate chat history so the right sidebar fills up naturally instead of capping at 10 rows
+    const nearBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 64;
+    if (!state.liveChatHistory.length) {
+      listEl.innerHTML = "";
+    }
+    state.liveChatHistory.push(...freshMsgs);
+
+    const frag = document.createDocumentFragment();
+    for (const m of freshMsgs) {
+      const row = document.createElement("div");
+      row.className = "live-msg";
+      row.innerHTML = `<span class="live-msg-user">${escapeHtml(m.nickname)}:</span>${escapeHtml(m.text)}`;
+      frag.appendChild(row);
+    }
+    listEl.appendChild(frag);
+
+    while (state.liveChatHistory.length > 200) {
+      state.liveChatHistory.shift();
+      if (listEl.firstElementChild) listEl.firstElementChild.remove();
+    }
+
+    if (isInitial || nearBottom) {
+      listEl.scrollTop = listEl.scrollHeight;
+    }
   }
 
   function stopLivePlayback() {
@@ -1097,10 +1196,156 @@
     }
   }
 
+  async function loadLiveSchedule(roomId, explicitSeasonId = 0) {
+    const sec = $("liveScheduleSection");
+    const track = $("liveScheduleTrack");
+    const toggleBtn = $("liveScheduleToggleBtn");
+    const seasonSel = $("liveScheduleSeasonSelect");
+    if (!sec || !track || !roomId) return;
+
+    const meta = state.liveMeta || {};
+    const qs = new URLSearchParams({
+      room_id: String(roomId),
+      title: meta.title || "",
+      area_name: meta.area_name || "",
+      parent_area_name: meta.parent_area_name || "",
+    });
+    if (explicitSeasonId) qs.set("season_id", String(explicitSeasonId));
+
+    const res = await apiGet(`/api/live/schedule?${qs.toString()}`);
+    if (!state.liveOpen || String(state.liveRoomId) !== String(roomId)) return;
+    if (res.code !== 0 || !res.data) return;
+
+    const seasons = res.data.seasons || [];
+    state.liveSeasons = seasons;
+
+    // Show manual toggle button whenever there are active esports seasons available
+    if (toggleBtn) {
+      toggleBtn.classList.toggle("hidden", seasons.length === 0);
+    }
+
+    if (seasonSel && seasons.length > 1) {
+      seasonSel.innerHTML = seasons
+        .map(
+          (s) =>
+            `<option value="${s.id}" ${Number(s.id) === Number(res.data.season_id) ? "selected" : ""}>${s.has_live ? "● " : ""}${escapeHtml(s.title)}</option>`
+        )
+        .join("");
+      seasonSel.classList.remove("hidden");
+    } else if (seasonSel) {
+      seasonSel.classList.add("hidden");
+    }
+
+    const matches = res.data.matches || [];
+    if (!matches.length) {
+      sec.classList.add("hidden");
+      toggleBtn?.classList.remove("active");
+      track.innerHTML = "";
+      return;
+    }
+
+    $("liveScheduleTitle").textContent = res.data.season_title || "赛事赛程";
+    $("liveScheduleSub").textContent = `共 ${matches.length} 场`;
+
+    const renderTeam = (name, logo) => {
+      const safeName = escapeHtml(name || "待定");
+      const imgHtml = logo
+        ? `<img class="sch-team-logo" src="${proxyImg(logo)}" alt="" loading="lazy" />`
+        : `<div class="sch-team-logo-fallback">${safeName.slice(0, 2)}</div>`;
+      return `<div class="sch-team">${imgHtml}<div class="sch-team-name" title="${safeName}">${safeName}</div></div>`;
+    };
+
+    track.innerHTML = matches
+      .map((m, idx) => {
+        const isLive = m.status === "live";
+        const isEnded = m.status === "ended";
+        const showScore = isLive || isEnded;
+        const centerScore = showScore
+          ? `<div class="sch-score-row"><span class="sch-score-box">${m.home_score}</span><span>:</span><span class="sch-score-box">${m.away_score}</span></div>`
+          : `<div class="sch-vs-text">VS</div>`;
+
+        let btnHtml = "";
+        if (isLive) {
+          btnHtml = `<button class="sch-action-btn live" data-idx="${idx}"><span class="sch-live-bars"><i></i><i></i><i></i></span>看直播</button>`;
+        } else if (isEnded) {
+          if (m.bvid || m.aid) {
+            btnHtml = `<button class="sch-action-btn replay" data-idx="${idx}">回放</button>`;
+          } else {
+            btnHtml = `<button class="sch-action-btn" disabled>已结束</button>`;
+          }
+        } else {
+          btnHtml = `<button class="sch-action-btn" disabled>未开始</button>`;
+        }
+
+        return `
+          <div class="schedule-card ${isLive ? "is-live" : ""}" data-idx="${idx}">
+            <div class="sch-stage">${escapeHtml(m.stage || "赛事")}</div>
+            <div class="sch-body">
+              <div class="sch-teams-row">
+                ${renderTeam(m.home_name, m.home_logo)}
+                <div class="sch-center">
+                  ${centerScore}
+                  <div class="sch-time">${escapeHtml(m.time_text || "")}</div>
+                </div>
+                ${renderTeam(m.away_name, m.away_logo)}
+              </div>
+              ${btnHtml}
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    track.querySelectorAll(".sch-action-btn").forEach((btn) => {
+      if (btn.disabled) return;
+      btn.addEventListener("click", () => {
+        const m = matches[Number(btn.dataset.idx)];
+        if (!m) return;
+        if (m.status === "live") {
+          if (m.live_room && String(m.live_room) !== String(state.liveRoomId)) {
+            openLivePlayer(m.live_room);
+          } else {
+            toast("正在观看当前赛事直播");
+          }
+        } else if (m.bvid || m.aid) {
+          closeLivePlayer();
+          openPlayer(m.aid || "", m.bvid || "", "");
+        }
+      });
+    });
+
+    sec.classList.remove("hidden");
+    toggleBtn?.classList.add("active");
+
+    // Auto-scroll to the live match or the match closest to current time
+    const nowSec = Date.now() / 1000;
+    let targetIdx = matches.findIndex((m) => m.status === "live");
+    if (targetIdx < 0) {
+      let bestDiff = Infinity;
+      matches.forEach((m, i) => {
+        const diff = Math.abs((m.stime || 0) - nowSec);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          targetIdx = i;
+        }
+      });
+    }
+    if (targetIdx > 0) {
+      requestAnimationFrame(() => {
+        const card = track.querySelector(`.schedule-card[data-idx="${targetIdx}"]`);
+        if (card) {
+          const left = card.offsetLeft - (track.clientWidth - card.clientWidth) / 2;
+          track.scrollTo({ left: Math.max(0, left), behavior: "smooth" });
+        }
+      });
+    }
+  }
+
   function closeLivePlayer() {
     state.liveOpen = false;
     stopLivePlayback();
     $("liveOverlay").classList.add("hidden");
+    $("liveScheduleSection")?.classList.add("hidden");
     syncUpscalerUI();
   }
 
@@ -1346,12 +1591,34 @@
     if (state.loadingGrid) return;
     state.loadingGrid = true;
     $("loadMoreWrap").classList.remove("hidden");
+
+    const bar = $("subBar");
+    bar.classList.remove("hidden");
+    const searchTabs = [
+      { id: "all", name: "综合" },
+      { id: "live", name: "直播" },
+      { id: "video", name: "视频" },
+    ];
+    bar.innerHTML = searchTabs
+      .map(
+        (t) =>
+          `<button class="sub-pill ${t.id === state.searchType ? "active" : ""}" data-stype="${t.id}">${t.name}</button>`
+      )
+      .join("");
+    bar.querySelectorAll(".sub-pill").forEach((btn) => {
+      btn.onclick = () => {
+        if (state.searchType === btn.dataset.stype) return;
+        state.searchType = btn.dataset.stype;
+        loadSearch(true);
+      };
+    });
+
     if (reset) {
       state.searchPage = 1;
       $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">正在搜索...</div>`;
     }
     const res = await apiGet(
-      `/api/search?keyword=${encodeURIComponent(state.searchKeyword)}&page=${state.searchPage}`
+      `/api/search?keyword=${encodeURIComponent(state.searchKeyword)}&page=${state.searchPage}&type=${encodeURIComponent(state.searchType)}`
     );
     state.loadingGrid = false;
     if (res.code !== 0) {
@@ -1886,6 +2153,9 @@
       return;
     }
     state.storyIndex = next;
+    const slideCls = delta > 0 ? "story-slide-up" : "story-slide-down";
+    triggerAnim(document.querySelector(".dy-video-wrap"), slideCls);
+    triggerAnim(document.querySelector(".dy-bottom-info"), "title-enter");
     playCurrentStory();
   }
 
@@ -2516,10 +2786,46 @@
       }
     });
 
-    $("searchForm").addEventListener("submit", (e) => {
-      e.preventDefault();
-      const q = $("searchInput").value.trim();
+    // Search History & Live Suggestions Dropdown
+    const SEARCH_HIST_KEY = "bili_search_history";
+    const loadSearchHistory = () => {
+      try {
+        const arr = JSON.parse(localStorage.getItem(SEARCH_HIST_KEY) || "[]");
+        return Array.isArray(arr) ? arr.filter((x) => typeof x === "string" && x.trim()) : [];
+      } catch {
+        return [];
+      }
+    };
+    const saveSearchHistory = (arr) => {
+      try {
+        localStorage.setItem(SEARCH_HIST_KEY, JSON.stringify(arr.slice(0, 15)));
+      } catch {}
+    };
+    const recordSearchTerm = (term) => {
+      const t = (term || "").trim();
+      if (!t) return;
+      const list = [t, ...loadSearchHistory().filter((x) => x !== t)].slice(0, 15);
+      saveSearchHistory(list);
+    };
+
+    const searchInputEl = $("searchInput");
+    const searchDropEl = $("searchDropdown");
+    let suggestTimer = null;
+    let suggestSeq = 0;
+    let suggestItems = [];
+    let suggestActiveIdx = -1;
+
+    const closeSearchDropdown = () => {
+      searchDropEl?.classList.add("hidden");
+      suggestActiveIdx = -1;
+    };
+
+    const executeSearch = (rawQuery) => {
+      const q = (rawQuery || "").trim();
       if (!q) return;
+      searchInputEl.value = q;
+      closeSearchDropdown();
+      searchInputEl.blur();
       const bvMatch = q.match(/BV[0-9A-Za-z]{10}/i);
       if (bvMatch) {
         openPlayer("", bvMatch[0], "");
@@ -2530,8 +2836,155 @@
         openPlayer(avMatch[1], "", "");
         return;
       }
+      recordSearchTerm(q);
       state.searchKeyword = q;
       switchView("search");
+    };
+
+    const renderSearchHistoryDropdown = () => {
+      const list = loadSearchHistory();
+      suggestItems = [];
+      suggestActiveIdx = -1;
+      if (!list.length) {
+        closeSearchDropdown();
+        return;
+      }
+      searchDropEl.innerHTML = `
+        <div class="sd-head">
+          <span>搜索历史</span>
+          <button type="button" class="sd-clear-btn" id="sdClearAllBtn">清空</button>
+        </div>
+        <div class="sd-history-chips">
+          ${list
+            .map(
+              (item) => `
+            <span class="sd-chip" data-term="${escapeHtml(item)}">
+              <span class="sd-chip-text">${escapeHtml(item)}</span>
+              <span class="sd-chip-del" data-del="${escapeHtml(item)}" title="删除">×</span>
+            </span>`
+            )
+            .join("")}
+        </div>
+      `;
+      searchDropEl.classList.remove("hidden");
+
+      $("sdClearAllBtn")?.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        saveSearchHistory([]);
+        closeSearchDropdown();
+      });
+      searchDropEl.querySelectorAll(".sd-chip-del").forEach((delBtn) => {
+        delBtn.addEventListener("mousedown", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const target = delBtn.dataset.del;
+          saveSearchHistory(loadSearchHistory().filter((x) => x !== target));
+          renderSearchHistoryDropdown();
+        });
+      });
+      searchDropEl.querySelectorAll(".sd-chip").forEach((chip) => {
+        chip.addEventListener("mousedown", (e) => {
+          if (e.target.closest(".sd-chip-del")) return;
+          e.preventDefault();
+          executeSearch(chip.dataset.term);
+        });
+      });
+    };
+
+    const highlightSuggest = (text, kw) => {
+      const safe = escapeHtml(text);
+      const q = (kw || "").trim();
+      if (!q) return safe;
+      const escReg = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return safe.replace(new RegExp(escReg, "ig"), (m) => `<span class="sd-hl">${m}</span>`);
+    };
+
+    const updateSuggestHighlight = () => {
+      const rows = searchDropEl.querySelectorAll(".sd-suggest-item");
+      rows.forEach((row, idx) => row.classList.toggle("active", idx === suggestActiveIdx));
+    };
+
+    const fetchAndRenderSuggestions = async (kw) => {
+      const mySeq = ++suggestSeq;
+      const res = await apiGet(`/api/search/suggest?term=${encodeURIComponent(kw)}`);
+      if (mySeq !== suggestSeq) return;
+      if (document.activeElement !== searchInputEl) return;
+      const items = (res.code === 0 && res.data?.items) ? res.data.items : [];
+      suggestItems = items.map((x) => x.value).filter(Boolean);
+      suggestActiveIdx = -1;
+      if (!suggestItems.length) {
+        closeSearchDropdown();
+        return;
+      }
+      searchDropEl.innerHTML = `
+        <div class="sd-suggest-list">
+          ${suggestItems
+            .map(
+              (val, idx) => `
+            <div class="sd-suggest-item" data-idx="${idx}" data-term="${escapeHtml(val)}">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.65" y2="16.65"/></svg>
+              <span>${highlightSuggest(val, kw)}</span>
+            </div>`
+            )
+            .join("")}
+        </div>
+      `;
+      searchDropEl.classList.remove("hidden");
+      searchDropEl.querySelectorAll(".sd-suggest-item").forEach((row) => {
+        row.addEventListener("mousedown", (e) => {
+          e.preventDefault();
+          executeSearch(row.dataset.term);
+        });
+      });
+    };
+
+    searchInputEl.addEventListener("focus", () => {
+      const val = searchInputEl.value.trim();
+      if (!val) renderSearchHistoryDropdown();
+      else fetchAndRenderSuggestions(val);
+    });
+
+    searchInputEl.addEventListener("input", () => {
+      const val = searchInputEl.value.trim();
+      if (suggestTimer) clearTimeout(suggestTimer);
+      if (!val) {
+        suggestSeq++;
+        renderSearchHistoryDropdown();
+        return;
+      }
+      suggestTimer = setTimeout(() => fetchAndRenderSuggestions(val), 150);
+    });
+
+    searchInputEl.addEventListener("keydown", (e) => {
+      if (searchDropEl.classList.contains("hidden")) return;
+      if (e.key === "Escape") {
+        closeSearchDropdown();
+        return;
+      }
+      if (!suggestItems.length) return;
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        suggestActiveIdx = (suggestActiveIdx + 1) % suggestItems.length;
+        updateSuggestHighlight();
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        suggestActiveIdx = (suggestActiveIdx - 1 + suggestItems.length) % suggestItems.length;
+        updateSuggestHighlight();
+      } else if (e.key === "Enter" && suggestActiveIdx >= 0 && suggestItems[suggestActiveIdx]) {
+        e.preventDefault();
+        executeSearch(suggestItems[suggestActiveIdx]);
+      }
+    });
+
+    document.addEventListener("mousedown", (e) => {
+      if (!e.target.closest("#searchForm")) {
+        closeSearchDropdown();
+      }
+    });
+
+    $("searchForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      executeSearch(searchInputEl.value);
     });
 
     // Login modal
@@ -2752,6 +3205,7 @@
         const isComments = btn.dataset.ptab === "comments";
         $("playerCommentsWrap").classList.toggle("hidden", !isComments);
         $("playerRelatedPanel").classList.toggle("hidden", isComments);
+        triggerAnim(isComments ? $("playerCommentsWrap") : $("playerRelatedPanel"), "panel-fade-in");
       });
     });
 
@@ -3196,24 +3650,74 @@
       }
     };
 
+    const onStageDblClick = (stageEl) => (e) => {
+      // Ignore double-clicks on bottom native control bar (~52px) or stage buttons
+      if (e.target && e.target.closest && e.target.closest("button")) return;
+      const rect = stageEl.getBoundingClientRect();
+      if (rect.height > 120 && e.clientY > rect.bottom - 52) return;
+      e.preventDefault();
+      e.stopPropagation();
+      toggleStageFullscreen(stageEl);
+    };
+
     $("playerFullscreenBtn").addEventListener("click", () => toggleStageFullscreen($("mainVideoStage")));
     $("mainStageFsBtn").addEventListener("click", () => toggleStageFullscreen($("mainVideoStage")));
-    $("mainVideo").addEventListener("dblclick", () => toggleStageFullscreen($("mainVideoStage")));
+    $("mainVideoStage").addEventListener("dblclick", onStageDblClick($("mainVideoStage")), true);
     $("liveFullscreenBtn").addEventListener("click", () => toggleStageFullscreen($("liveVideoStage")));
     $("liveStageFsBtn").addEventListener("click", () => toggleStageFullscreen($("liveVideoStage")));
-    $("liveVideo").addEventListener("dblclick", () => toggleStageFullscreen($("liveVideoStage")));
+    $("liveVideoStage").addEventListener("dblclick", onStageDblClick($("liveVideoStage")), true);
+    $("schedulePrevBtn")?.addEventListener("click", () => {
+      $("liveScheduleTrack")?.scrollBy({ left: -520, behavior: "smooth" });
+    });
+    $("scheduleNextBtn")?.addEventListener("click", () => {
+      $("liveScheduleTrack")?.scrollBy({ left: 520, behavior: "smooth" });
+    });
+    $("liveScheduleToggleBtn")?.addEventListener("click", () => {
+      const sec = $("liveScheduleSection");
+      const btn = $("liveScheduleToggleBtn");
+      if (!sec) return;
+      if (sec.classList.contains("hidden")) {
+        if ($("liveScheduleTrack")?.children.length > 0) {
+          sec.classList.remove("hidden");
+          btn?.classList.add("active");
+        } else if (state.liveSeasons?.length) {
+          loadLiveSchedule(state.liveRoomId, state.liveSeasons[0].id);
+        }
+      } else {
+        sec.classList.add("hidden");
+        btn?.classList.remove("active");
+      }
+    });
+    $("liveScheduleSeasonSelect")?.addEventListener("change", (e) => {
+      const sid = Number(e.target.value || 0);
+      if (sid && state.liveRoomId) {
+        loadLiveSchedule(state.liveRoomId, sid);
+      }
+    });
+    $("liveScheduleTrack")?.addEventListener(
+      "wheel",
+      (e) => {
+        if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+          e.preventDefault();
+          $("liveScheduleTrack").scrollLeft += e.deltaY;
+        }
+      },
+      { passive: false }
+    );
     $("storyFullscreenBtn").addEventListener("click", () => toggleStageFullscreen($("storyView")));
 
     // Resize Danmaku & AI Super-Resolution canvases cleanly on fullscreen enter/exit
     document.addEventListener("fullscreenchange", () => {
-      setTimeout(() => {
+      const doResizeAll = () => {
         if (mainDanmaku) mainDanmaku.resize();
         if (storyDanmaku) storyDanmaku.resize();
         if (liveDanmaku) liveDanmaku.resize();
         if (mainUpscaler) mainUpscaler.resize();
         if (storyUpscaler) storyUpscaler.resize();
         if (liveUpscaler) liveUpscaler.resize();
-      }, 60);
+      };
+      setTimeout(doResizeAll, 60);
+      setTimeout(doResizeAll, 260);
     });
 
     // Keyboard shortcuts

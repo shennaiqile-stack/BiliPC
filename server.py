@@ -34,7 +34,7 @@ ROOT_DIR = DATA_DIR
 STATIC_DIR = BUNDLE_DIR / "static"
 CUSTOM_BG_GLOB = "custom_bg.*"
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 GITHUB_REPO = "shennaiqile-stack/BiliPC"
 ALLOWED_UPDATE_HOSTS = (
     "github.com",
@@ -740,6 +740,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"code": 0, "data": dict(UPDATE_STATE)})
             return
 
+
         if path == "/api/feed":
             idx = int(q("idx", "0") or 0)
             pull = q("pull", "true").lower() != "false"
@@ -764,13 +765,19 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             self._send_json(client.get_popular(pn=pn))
             return
 
+        if path == "/api/search/suggest":
+            term = q("term", "").strip()
+            self._send_json(client.get_search_suggest(term))
+            return
+
         if path == "/api/search":
             keyword = q("keyword", "").strip()
             page = int(q("page", "1") or 1)
+            stype = q("type", "all").strip().lower() or "all"
             if not keyword:
                 self._send_json({"code": 0, "data": {"items": []}})
                 return
-            self._send_json(client.search_videos(keyword=keyword, page=page))
+            self._send_json(client.search_videos(keyword=keyword, page=page, search_type=stype))
             return
 
         if path == "/api/video":
@@ -888,6 +895,18 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/live/chat":
             self._send_json(client.get_live_chat(room_id=q("room_id", "")))
+            return
+
+        if path == "/api/live/schedule":
+            self._send_json(
+                client.get_live_schedule(
+                    room_id=q("room_id", ""),
+                    title=q("title", ""),
+                    area_name=q("area_name", ""),
+                    parent_area_name=q("parent_area_name", ""),
+                    season_id=int(q("season_id", "0") or 0),
+                )
+            )
             return
 
         if path == "/api/bg/image":

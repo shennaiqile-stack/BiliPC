@@ -109,7 +109,7 @@
         <button class="sidebar-version-btn" id="checkUpdateBtn" title="检查 GitHub 新版本">
           <span class="ver-left">
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span id="appVersionLabel">v1.0.1</span>
+            <span id="appVersionLabel">v1.0.2</span>
           </span>
           <span class="ver-right">
             <span id="updateStatusText">检查更新</span>
@@ -134,10 +134,11 @@
           <input
             type="text"
             id="searchInput"
-            placeholder="搜索视频、UP主，或粘贴 BV / AV 号回车直达"
+            placeholder="搜索视频、直播、UP主，或粘贴 BV / AV 号回车直达"
             autocomplete="off"
           />
           <button type="submit" class="search-btn">搜索</button>
+          <div class="search-dropdown hidden" id="searchDropdown"></div>
         </form>
 
         <div class="topbar-right">
@@ -370,7 +371,7 @@
       <div class="player-body">
         <div class="player-left">
           <div class="video-stage" id="mainVideoStage">
-            <video id="mainVideo" controls autoplay playsinline></video>
+            <video id="mainVideo" controls controlsList="nofullscreen" autoplay playsinline></video>
             <audio id="mainAudio" preload="auto"></audio>
             <canvas class="upscale-canvas hidden" id="mainUpscaleCanvas"></canvas>
             <canvas class="danmaku-canvas" id="mainDanmakuCanvas"></canvas>
@@ -466,7 +467,7 @@
       <div class="player-body">
         <div class="player-left">
           <div class="video-stage" id="liveVideoStage">
-            <video id="liveVideo" controls autoplay playsinline></video>
+            <video id="liveVideo" controls controlsList="nofullscreen" autoplay playsinline></video>
             <canvas class="upscale-canvas hidden" id="liveUpscaleCanvas"></canvas>
             <canvas class="danmaku-canvas" id="liveDanmakuCanvas"></canvas>
             <button class="stage-fs-btn" id="liveStageFsBtn" title="全屏 (F)">
@@ -485,6 +486,33 @@
                 <div class="up-sub" id="liveStats">人气 · 分区</div>
               </div>
               <button class="follow-btn" id="liveFollowBtn">+ 关注</button>
+            </div>
+            <button class="ghost-btn live-schedule-toggle-btn hidden" id="liveScheduleToggleBtn" title="展开/收起赛事赛程">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 21h8M12 17v4"/><path d="M7 4h10v6a5 5 0 0 1-10 0V4z"/><path d="M7 6H4v2a3 3 0 0 0 3 3M17 6h3v2a3 3 0 0 1-3 3"/></svg>
+              <span>赛程</span>
+            </button>
+          </div>
+
+          <!-- 赛事直播下方赛程条（官方主台与二路解说自动匹配，也可手动展开/切换赛事） -->
+          <div class="live-schedule-section hidden" id="liveScheduleSection">
+            <div class="live-schedule-head">
+              <div class="live-schedule-title-wrap">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 21h8M12 17v4"/><path d="M7 4h10v6a5 5 0 0 1-10 0V4z"/><path d="M7 6H4v2a3 3 0 0 0 3 3M17 6h3v2a3 3 0 0 1-3 3"/></svg>
+                <span class="live-schedule-title" id="liveScheduleTitle">赛事赛程</span>
+              </div>
+              <div class="live-schedule-head-right">
+                <select class="ctrl-select live-season-select hidden" id="liveScheduleSeasonSelect" title="切换其他赛事赛程"></select>
+                <span class="live-schedule-sub" id="liveScheduleSub"></span>
+              </div>
+            </div>
+            <div class="live-schedule-wrap">
+              <button class="schedule-nav-btn left" id="schedulePrevBtn" title="查看前面赛程" aria-label="向左滚动">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+              </button>
+              <div class="live-schedule-track" id="liveScheduleTrack"></div>
+              <button class="schedule-nav-btn right" id="scheduleNextBtn" title="查看后续赛程" aria-label="向右滚动">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+              </button>
             </div>
           </div>
         </div>

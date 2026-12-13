@@ -6,6 +6,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -913,7 +914,180 @@ class BiliClient:
             )
         return {"code": 0, "data": {"items": items}}
 
-    def search_videos(self, keyword: str, page: int = 1) -> dict[str, Any]:
+    def get_search_suggest(self, term: str) -> dict[str, Any]:
+        kw = (term or "").strip()
+        if not kw:
+            return {"code": 0, "data": {"items": []}}
+        res = self._request_json(
+            "https://s.search.bilibili.com/main/suggest",
+            params={"term": kw, "main_ver": "v1", "highlight": ""},
+            use_web_ua=True,
+            timeout=6,
+        )
+        if res.get("code") != 0:
+            return {"code": 0, "data": {"items": []}}
+        tags = (res.get("result") or {}).get("tag") or []
+        items = []
+        seen: set[str] = set()
+        for t in tags:
+            val = str(t.get("value") or t.get("term") or "").strip()
+            if not val or val in seen:
+                continue
+            seen.add(val)
+            items.append({"value": val})
+            if len(items) >= 10:
+                break
+        return {"code": 0, "data": {"items": items}}
+
+    @staticmethod
+    def _parse_app_live_search_item(it: dict[str, Any]) -> dict[str, Any] | None:
+        room_id = str(it.get("roomid") or it.get("param") or "").strip()
+        if not room_id:
+            return None
+        cover = str(it.get("cover") or it.get("user_cover") or "")
+        if cover.startswith("//"):
+            cover = "https:" + cover
+        title = (
+            str(it.get("title") or "")
+            .replace('<em class="keyword">', "")
+            .replace("</em>", "")
+        )
+        uname = str(it.get("name") or it.get("uname") or it.get("author") or "主播")
+        watched = it.get("watched_show") or {}
+        online_num = int(it.get("online") or watched.get("num") or 0)
+        online_text = str(watched.get("text_small") or _fmt_num(online_num) or "")
+        area = str(
+            it.get("area_v2_name")
+            or it.get("area_name")
+            or str(it.get("show_card_desc_2") or "").lstrip(" ·")
+            or "直播"
+        )
+        return {
+            "goto": "live",
+            "room_id": room_id,
+            "aid": room_id,
+            "title": title,
+            "cover": cover,
+            "uname": uname,
+            "up_name": uname,
+            "uid": it.get("mid") or it.get("uid") or 0,
+            "up_id": it.get("mid") or it.get("uid") or 0,
+            "face": str(it.get("uface") or ""),
+            "online": online_num,
+            "online_text": online_text,
+            "area_name": area,
+            "live_status": int(it.get("live_status", 1)),
+        }
+
+    def search_videos(
+        self, keyword: str, page: int = 1, search_type: str = "all"
+    ) -> dict[str, Any]:
+        stype = (search_type or "all").strip().lower()
+
+        # Dedicated App Live Search (type=4)
+        if stype == "live":
+            live_params: dict[str, Any] = {
+                "build": "7780300",
+                "mobi_app": "android",
+                "platform": "android",
+                "keyword": keyword,
+                "type": "4",
+                "pn": str(page),
+                "ps": "24",
+                "highlight": "0",
+            }
+            if self.access_key:
+                live_params["access_key"] = self.access_key
+            lres = self._request_json(
+                "https://app.bilibili.com/x/v2/search/type",
+                params=live_params,
+                signed=True,
+                appkey=TV_APP_KEY,
+                appsec=TV_APP_SEC,
+            )
+            if lres.get("code") != 0:
+                return lres
+            d = lres.get("data") or {}
+            raw_list = d.get("items") or (d.get("live_room") or {}).get("items") or []
+            items: list[dict[str, Any]] = []
+            seen_rooms: set[str] = set()
+            for it in raw_list:
+                parsed = self._parse_app_live_search_item(it)
+                if not parsed or parsed["room_id"] in seen_rooms:
+                    continue
+                seen_rooms.add(parsed["room_id"])
+                items.append(parsed)
+            return {"code": 0, "data": {"items": items}}
+
+        # Primary: Bilibili Mobile App signed general search API (immune to Web HTTP 412)
+        app_params: dict[str, Any] = {
+            "build": "7780300",
+            "mobi_app": "android",
+            "platform": "android",
+            "keyword": keyword,
+            "pn": str(page),
+            "ps": "24",
+            "highlight": "0",
+        }
+        if self.access_key:
+            app_params["access_key"] = self.access_key
+
+        app_res = self._request_json(
+            "https://app.bilibili.com/x/v2/search",
+            params=app_params,
+            signed=True,
+            appkey=TV_APP_KEY,
+            appsec=TV_APP_SEC,
+        )
+        if app_res.get("code") == 0:
+            items = []
+            seen_ids: set[str] = set()
+            for it in (app_res.get("data") or {}).get("item") or []:
+                goto = str(it.get("goto") or "")
+                if goto in ("live", "live_room", "live_master"):
+                    if stype == "video":
+                        continue
+                    parsed_live = self._parse_app_live_search_item(it)
+                    if parsed_live and f"live:{parsed_live['room_id']}" not in seen_ids:
+                        seen_ids.add(f"live:{parsed_live['room_id']}")
+                        items.append(parsed_live)
+                    continue
+                if goto not in ("av", "ugc"):
+                    continue
+                aid = str(it.get("param") or it.get("aid") or "").strip()
+                if not aid or f"av:{aid}" in seen_ids:
+                    continue
+                seen_ids.add(f"av:{aid}")
+                cover = str(it.get("cover") or "")
+                if cover.startswith("//"):
+                    cover = "https:" + cover
+                title = (
+                    str(it.get("title") or "")
+                    .replace('<em class="keyword">', "")
+                    .replace("</em>", "")
+                )
+                items.append(
+                    {
+                        "aid": aid,
+                        "bvid": str(it.get("bvid") or ""),
+                        "cid": str(it.get("cid") or ""),
+                        "goto": "av",
+                        "title": title,
+                        "cover": cover,
+                        "views": _fmt_num(it.get("play", 0)),
+                        "danmaku": _fmt_num(it.get("danmaku", 0)),
+                        "duration": str(it.get("duration") or ""),
+                        "up_id": it.get("mid", 0),
+                        "up_name": str(it.get("author") or ""),
+                        "tname": str(it.get("tname") or ""),
+                        "rcmd_reason": str(it.get("rec_reason") or ""),
+                        "dislike_reasons": [],
+                        "feedback_reasons": [],
+                    }
+                )
+            return {"code": 0, "data": {"items": items}}
+
+        # Fallback: Web search API
         res = self._request_json(
             "https://api.bilibili.com/x/web-interface/search/type",
             params={
@@ -1868,6 +2042,7 @@ class BiliClient:
                 "face": anchor_face,
                 "title": id_data.get("title", "直播间"),
                 "area_name": id_data.get("area_name", ""),
+                "parent_area_name": id_data.get("parent_area_name", ""),
                 "online": id_data.get("online", 0),
                 "live_status": pdata.get("live_status", id_data.get("live_status", 1)),
                 "hls_url": hls_url,
@@ -1917,6 +2092,303 @@ class BiliClient:
             use_cookie=True,
         )
 
+
+    def get_live_schedule(
+        self,
+        room_id: str,
+        title: str = "",
+        area_name: str = "",
+        parent_area_name: str = "",
+        season_id: int = 0,
+    ) -> dict[str, Any]:
+        """Fetch esports/tournament schedule for official AND co-stream/unofficial tournament rooms."""
+        rid = str(room_id or "").strip()
+
+        now = time.time()
+        cache = getattr(self, "_esports_cache", None)
+        all_matches: list[dict[str, Any]] = []
+        if cache and (now - cache[0] < 60.0):
+            all_matches = cache[1]
+        else:
+            s_day = time.strftime("%Y-%m-%d", time.localtime(now - 86400 * 10))
+            e_day = time.strftime("%Y-%m-%d", time.localtime(now + 86400 * 14))
+            for pn in (1, 2):
+                res = self._request_json(
+                    "https://api.bilibili.com/x/esports/matchs/list",
+                    params={
+                        "pn": str(pn),
+                        "ps": "50",
+                        "stime": s_day,
+                        "etime": e_day,
+                    },
+                    use_web_ua=True,
+                )
+                if res.get("code") != 0:
+                    break
+                data = res.get("data") or {}
+                lst = data.get("list") or []
+                all_matches.extend(lst)
+                total = int((data.get("page") or {}).get("total") or 0)
+                if len(all_matches) >= total or len(lst) < 50:
+                    break
+            self._esports_cache = (now, all_matches)
+
+        if not all_matches:
+            return {
+                "code": 0,
+                "data": {"matched": False, "season_id": 0, "season_title": "", "seasons": [], "matches": []},
+            }
+
+        # Group all recent matches by season_id
+        by_season: dict[int, list[dict[str, Any]]] = {}
+        for m in all_matches:
+            sid = int(m.get("sid") or (m.get("season") or {}).get("id") or 0)
+            if sid:
+                by_season.setdefault(sid, []).append(m)
+
+        def _season_rank(items: list[dict[str, Any]]) -> tuple[int, float]:
+            has_live = any(int(x.get("contest_status") or 0) == 2 for x in items)
+            nearest = min(abs(float(x.get("stime") or 0) - now) for x in items)
+            return (0 if has_live else 1, nearest)
+
+        sorted_sids = sorted(by_season.keys(), key=lambda s: _season_rank(by_season[s]))
+        seasons_summary = []
+        for s in sorted_sids:
+            items = by_season[s]
+            stitle = str((items[0].get("season") or {}).get("title") or f"赛事 {s}").strip()
+            has_live = any(int(x.get("contest_status") or 0) == 2 for x in items)
+            seasons_summary.append({"id": s, "title": stitle, "has_live": has_live})
+
+        # Game category detector for matching co-streams/unofficial casters accurately
+        GAME_KEYWORDS: dict[str, tuple[str, ...]] = {
+            "cs": ("cs2", "csgo", "cs:go", "反恐精英", "major", "pgl", "blast", "iem", "esl", "cac", "完美世界"),
+            "lol": ("英雄联盟", "lol", "lpl", "lck", "lec", "lcs", "msi", "德玛西亚杯", "德杯", "解说主持杯", "主持杯", "全球总决赛"),
+            "val": ("无畏契约", "valorant", "vct", "瓦罗兰特", "源能"),
+            "idv": ("第五人格", "ivl", "coa", "深渊的呼唤"),
+            "dota": ("dota2", "dota", "刀塔", "ti", "梦幻联赛"),
+            "kog": ("王者荣耀", "kpl", "挑杯", "挑战者杯"),
+            "ow": ("守望先锋", "owcs", "overwatch"),
+            "pubg": ("绝地求生", "pubg", "pcl", "pgc", "pgs"),
+            "naraka": ("永劫无间", "nbpl", "劫杯"),
+            "cf": ("穿越火线", "cfpl", "cfml"),
+            "apex": ("apex", "algs"),
+            "delta": ("三角洲",),
+        }
+
+        def _detect_game(text: str) -> str:
+            low = (text or "").lower()
+            for gkey, kws in GAME_KEYWORDS.items():
+                for kw in kws:
+                    if kw.isascii():
+                        if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", low):
+                            return gkey
+                    elif kw in low:
+                        return gkey
+            return ""
+
+        def _team_in_title(team_name: str, title_low: str) -> bool:
+            t = (team_name or "").strip().lower()
+            if len(t) < 2 or t in ("待定", "tbd", "none", "the", "one", "pro", "win", "all"):
+                return False
+            if t.isascii():
+                if len(t) <= 2:
+                    # Short 2-char tags like G2, TE, AG require strict token boundary
+                    return bool(re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", title_low))
+                return bool(re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", title_low))
+            return t in title_low
+
+        best_sid = 0
+        matched = False
+
+        # 0. Explicit season_id selected by user
+        if season_id and season_id in by_season:
+            best_sid = season_id
+            matched = True
+        else:
+            # 1. Exact official live_room match
+            room_matches = [m for m in all_matches if rid and str(m.get("live_room") or "") == rid]
+            if room_matches:
+                rm_sids = {int(m.get("sid") or (m.get("season") or {}).get("id") or 0) for m in room_matches}
+                rm_sids = {s for s in rm_sids if s in by_season}
+                if rm_sids:
+                    best_sid = min(rm_sids, key=lambda s: _season_rank(by_season[s]))
+                    matched = True
+
+            # 2. Smart match for co-streamers / unofficial esports broadcasters
+            if not matched and (title or area_name or parent_area_name):
+                title_low = (title or "").lower()
+                area_text = f"{area_name} {parent_area_name}"
+                room_game = _detect_game(f"{area_text} {title}")
+                is_esports_area = ("赛事" in parent_area_name) or ("赛事" in area_name)
+
+                EVENT_HINTS = (
+                    "赛事", "二路", "解说", "ob", "比赛", "对阵", "淘汰赛", "半决赛",
+                    "总决赛", "决赛", "小组赛", "冒泡赛", "循环赛", "季后赛", "入围赛",
+                    "瑞士轮", "major", "大师赛", "邀请赛", "主持杯", "德杯", "秋季赛",
+                    "春季赛", "夏季赛", "世界赛", "晋级", "bo3", "bo5", "vs",
+                )
+                has_event_hint = any(
+                    (
+                        bool(re.search(rf"(?<![a-z0-9]){re.escape(h)}(?![a-z0-9])", title_low))
+                        if h.isascii()
+                        else (h in title_low)
+                    )
+                    for h in EVENT_HINTS
+                )
+
+                best_score = 0
+                for sid, items in by_season.items():
+                    stitle = str((items[0].get("season") or {}).get("title") or "")
+                    stitle_low = stitle.lower()
+                    season_game = _detect_game(stitle)
+
+                    score = 0
+                    # Game compatibility
+                    if room_game and season_game:
+                        if room_game == season_game:
+                            score += 4
+                        else:
+                            score -= 10
+
+                    # Season title distinctive tokens (e.g. major, pgl, 新加坡, 主持杯, 源能, 电竞大师赛)
+                    season_tokens = re.findall(r"[a-z]{3,}|[\u4e00-\u9fff]{2,}", stitle_low)
+                    stop_tokens = {"2024", "2025", "2026", "2027", "英雄联盟", "无畏契约", "第五人格", "王者荣耀", "电竞"}
+                    for tok in season_tokens:
+                        if tok in stop_tokens:
+                            continue
+                        if tok.isascii():
+                            if re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", title_low):
+                                score += 7
+                                break
+                        elif tok in title_low:
+                            score += 7
+                            break
+
+                    # Team names playing near today (±48h) or live in this season
+                    near_teams: set[str] = set()
+                    for m in items:
+                        st = int(m.get("stime") or 0)
+                        if int(m.get("contest_status") or 0) == 2 or abs(st - now) <= 86400 * 2:
+                            near_teams.add(str((m.get("home_team") or {}).get("title") or "").strip())
+                            near_teams.add(str((m.get("away_team") or {}).get("title") or "").strip())
+                    team_hits = sum(1 for tn in near_teams if _team_in_title(tn, title_low))
+                    if team_hits >= 2:
+                        score += 14
+                    elif team_hits == 1:
+                        score += 6
+
+                    if has_event_hint:
+                        score += 3
+                    if is_esports_area:
+                        score += 5
+                    if any(int(x.get("contest_status") or 0) == 2 for x in items):
+                        score += 1
+
+                    if score > best_score:
+                        best_score = score
+                        best_sid = sid
+
+                # Require sufficient confidence so ordinary ranked streams aren't cluttered
+                if best_score >= 7:
+                    matched = True
+                else:
+                    best_sid = 0
+
+        if not matched or not best_sid:
+            return {
+                "code": 0,
+                "data": {
+                    "matched": False,
+                    "season_id": 0,
+                    "season_title": "",
+                    "seasons": seasons_summary,
+                    "matches": [],
+                },
+            }
+
+        chosen = sorted(by_season[best_sid], key=lambda x: int(x.get("stime") or 0))
+        season_obj = (chosen[0].get("season") or {}) if chosen else {}
+        season_title = str(season_obj.get("title") or "").strip()
+
+        def _abs_logo(logo: str) -> str:
+            u = str(logo or "").strip()
+            if not u:
+                return ""
+            if u.startswith("//"):
+                return "https:" + u
+            if u.startswith("/"):
+                return "https://i0.hdslb.com" + u
+            return u
+
+        def _extract_bvid(m: dict[str, Any]) -> str:
+            for cand in (
+                m.get("bvid"),
+                m.get("collection_bvid"),
+                m.get("playback"),
+                m.get("play_back"),
+                m.get("collection_url"),
+            ):
+                s = str(cand or "")
+                mm = re.search(r"(BV[0-9A-Za-z]{10})", s)
+                if mm:
+                    return mm.group(1)
+            return ""
+
+        out: list[dict[str, Any]] = []
+        for m in chosen:
+            ht = m.get("home_team") or {}
+            at = m.get("away_team") or {}
+            stime = int(m.get("stime") or 0)
+            etime = int(m.get("etime") or 0)
+            c_status = int(m.get("contest_status") or 0)
+            if c_status == 2:
+                status = "live"
+            elif c_status == 3:
+                status = "ended"
+            elif c_status == 1:
+                status = "upcoming"
+            else:
+                if stime <= now <= etime:
+                    status = "live"
+                elif now > etime and etime > 0:
+                    status = "ended"
+                else:
+                    status = "upcoming"
+
+            bvid = _extract_bvid(m)
+            aid = str(m.get("aid") or "")
+            if aid == "0":
+                aid = ""
+
+            out.append(
+                {
+                    "id": m.get("id", 0),
+                    "stage": str(m.get("game_stage") or "赛事").strip(),
+                    "stime": stime,
+                    "time_text": time.strftime("%m-%d %H:%M", time.localtime(stime)) if stime else "",
+                    "status": status,
+                    "home_name": str(ht.get("title") or "待定").strip(),
+                    "home_logo": _abs_logo(ht.get("logo") or ""),
+                    "home_score": int(m.get("home_score") or 0),
+                    "away_name": str(at.get("title") or "待定").strip(),
+                    "away_logo": _abs_logo(at.get("logo") or ""),
+                    "away_score": int(m.get("away_score") or 0),
+                    "live_room": str(m.get("live_room") or rid),
+                    "bvid": bvid,
+                    "aid": aid,
+                }
+            )
+
+        return {
+            "code": 0,
+            "data": {
+                "matched": True,
+                "season_id": best_sid,
+                "season_title": season_title,
+                "seasons": seasons_summary,
+                "matches": out,
+            },
+        }
 
     def get_mpd(self, key: str) -> str:
         cache = getattr(self, "_mpd_cache", {})
