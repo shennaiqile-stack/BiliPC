@@ -83,7 +83,7 @@
     prevView: "feed",
     loggedIn: false,
     user: null,
-    appVersion: "1.0.6",
+    appVersion: "1.0.7",
     imgOrigin: "",
     updateInfo: null,
     updatePollTimer: null,
@@ -576,17 +576,25 @@
   }
 
   async function apiGet(path) {
-    const res = await fetch(path);
-    return await res.json();
+    try {
+      const res = await fetch(path);
+      return await res.json();
+    } catch (e) {
+      return { code: -999, message: "本地服务连接异常，请稍后重试" };
+    }
   }
 
   async function apiPost(path, body) {
-    const res = await fetch(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body || {}),
-    });
-    return await res.json();
+    try {
+      const res = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {}),
+      });
+      return await res.json();
+    } catch (e) {
+      return { code: -999, message: "本地服务连接异常，请稍后重试" };
+    }
   }
 
   function reportHistoryNow(aid, cid, progress = 0) {
@@ -2956,10 +2964,14 @@
     }
 
     state.storyFetching = true;
-    const res = await apiGet(
-      `/api/story?aid=${encodeURIComponent(seedAid)}&display_id=${state.storyDisplayId}&pull=1`
-    );
-    state.storyFetching = false;
+    let res;
+    try {
+      res = await apiGet(
+        `/api/story?aid=${encodeURIComponent(seedAid)}&display_id=${state.storyDisplayId}&pull=1`
+      );
+    } finally {
+      state.storyFetching = false;
+    }
     if (myBatchSeq !== storyBatchSeq) return;
     state.storyDisplayId += 1;
 
@@ -6409,7 +6421,12 @@
   // ------------------------------------------------------------------
   async function boot() {
     // Keep backend alive reliably across Edge process handoffs, and exit cleanly on window close
-    setInterval(() => fetch("/api/ping").catch(() => {}), 5000);
+    const pingAlive = () => fetch("/api/ping").catch(() => {});
+    setInterval(pingAlive, 5000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) pingAlive();
+    });
+    window.addEventListener("focus", pingAlive);
     window.addEventListener("beforeunload", () => {
       if (navigator.sendBeacon) navigator.sendBeacon("/api/bye");
     });

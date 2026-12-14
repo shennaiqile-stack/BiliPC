@@ -37,7 +37,7 @@ ROOT_DIR = DATA_DIR
 STATIC_DIR = BUNDLE_DIR / "static"
 CUSTOM_BG_GLOB = "custom_bg.*"
 
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.7"
 GITHUB_REPO = "shennaiqile-stack/BiliPC"
 ALLOWED_UPDATE_HOSTS = (
     "github.com",
@@ -146,7 +146,7 @@ WIN_PHONE_STATE: dict[str, Any] = {
 }
 
 
-def _find_bilipc_hwnd() -> int:
+def _find_bilipc_hwnd(include_minimized: bool = False) -> int:
     if sys.platform != "win32":
         return 0
     import ctypes
@@ -157,7 +157,7 @@ def _find_bilipc_hwnd() -> int:
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def _cb(hwnd: int, _lp: int) -> bool:
-        if not user32.IsWindowVisible(hwnd):
+        if not user32.IsWindowVisible(hwnd) and not (include_minimized and user32.IsIconic(hwnd)):
             return True
         ln = user32.GetWindowTextLengthW(hwnd)
         if ln <= 0:
@@ -176,6 +176,10 @@ def _find_bilipc_hwnd() -> int:
     except Exception:
         pass
     return found[0] if found else 0
+
+
+def _has_bilipc_window() -> bool:
+    return bool(_find_bilipc_hwnd(include_minimized=True))
 
 
 def set_native_window_fullscreen(enabled: bool) -> dict[str, Any]:
@@ -1838,6 +1842,9 @@ def main() -> None:
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-background-mode",
+                "--disable-background-timer-throttling",
+                "--disable-renderer-backgrounding",
+                "--disable-backgrounding-occluded-windows",
                 "--disable-features=msEdgeSidebarV2,msEdgeVideoSuperResolution,msEdgePictureInPictureControl,msEdgeVideoOverlay,EdgeVideoSuperResolution,PictureInPictureOverlay",
                 "--new-window",
             ]
@@ -1846,20 +1853,21 @@ def main() -> None:
         try:
             while True:
                 if CLIENT_CLOSED_EVENT.wait(timeout=1.0):
-                    # Give a brief moment in case of page reload; if no new ping arrives, exit cleanly
-                    time.sleep(1.2)
-                    if time.time() - LAST_ACTIVITY_TS >= 1.1:
+                    # Give a brief moment in case of page reload; only exit if no BiliPC window remains & no new activity
+                    time.sleep(1.4)
+                    if (time.time() - LAST_ACTIVITY_TS >= 1.2) and (not _has_bilipc_window()):
                         break
                     CLIENT_CLOSED_EVENT.clear()
                 now = time.time()
                 proc_alive = proc.poll() is None
+                win_alive = _has_bilipc_window()
                 if CLIENT_CONNECTED:
-                    # Exit if both Edge stub exited AND no heartbeat for 18 seconds
-                    if (not proc_alive) and (now - LAST_ACTIVITY_TS > 18.0):
+                    # NEVER kill backend while the BiliPC window is still open (even if minimized/occluded & JS timers throttled!)
+                    if (not proc_alive) and (not win_alive) and (now - LAST_ACTIVITY_TS > 45.0):
                         break
                 else:
-                    # Never connected after 25s and Edge process already exited
-                    if (not proc_alive) and (now - start_ts > 25.0):
+                    # Never connected after 30s and no Edge process/window remains
+                    if (not proc_alive) and (not win_alive) and (now - start_ts > 30.0):
                         break
         except KeyboardInterrupt:
             pass
