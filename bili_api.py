@@ -18,6 +18,9 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+import requests
+from requests.adapters import HTTPAdapter
+
 # Android App credentials (for app.bilibili.com feed / story / dislike)
 APP_KEY = "1d8b6e7d45233436"
 APP_SEC = "560c52ccd288fed045859ed18bffd973"
@@ -67,6 +70,16 @@ class BiliClient:
         self.mid: int = 0
         self.cookies: dict[str, str] = {}
         self.user_info: dict[str, Any] = {}
+        self._http = requests.Session()
+        self._http.trust_env = True  # Respect user's system network/proxy with persistent Keep-Alive pool
+        _adapter = HTTPAdapter(pool_connections=24, pool_maxsize=48)
+        self._http.mount("https://", _adapter)
+        self._http.mount("http://", _adapter)
+        self._http_direct = requests.Session()
+        self._http_direct.trust_env = False
+        _direct_adapter = HTTPAdapter(pool_connections=12, pool_maxsize=24)
+        self._http_direct.mount("https://", _direct_adapter)
+        self._http_direct.mount("http://", _direct_adapter)
         self._load_session()
 
     def _load_session(self) -> None:
@@ -145,34 +158,51 @@ class BiliClient:
 
         if method.upper() == "POST":
             headers["Content-Type"] = "application/x-www-form-urlencoded"
-            req = urllib.request.Request(
-                url, data=query_str.encode("utf-8"), headers=headers, method="POST"
-            )
+            full_url = url
+            post_data: bytes | None = query_str.encode("utf-8")
         else:
             full_url = f"{url}?{query_str}" if query_str else url
-            req = urllib.request.Request(full_url, headers=headers, method="GET")
+            post_data = None
 
         last_err: dict[str, Any] = {"code": -1, "message": "请求失败"}
+        req_timeout = (min(4.0, float(timeout)), float(timeout))
         for attempt in range(2):
+            sess = self._http if attempt == 0 else self._http
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    raw = resp.read().decode("utf-8", errors="replace")
-                    data = json.loads(raw)
-                    if data.get("code") in (-509, -500) and attempt == 0:
-                        time.sleep(0.35)
+                if method.upper() == "POST":
+                    resp = sess.post(full_url, data=post_data, headers=headers, timeout=req_timeout)
+                else:
+                    resp = sess.get(full_url, headers=headers, timeout=req_timeout)
+                if resp.status_code >= 400:
+                    last_err = {"code": resp.status_code, "message": f"HTTP {resp.status_code}: {resp.text[:200]}"}
+                    if resp.status_code >= 500 and attempt == 0:
+                        time.sleep(0.25)
                         continue
-                    return data
-            except urllib.error.HTTPError as e:
-                body = e.read().decode("utf-8", errors="replace") if e.fp else ""
-                last_err = {"code": e.code, "message": f"HTTP {e.code}: {body[:200]}"}
-                if e.code >= 500 and attempt == 0:
-                    time.sleep(0.3)
+                    return last_err
+                data = resp.json()
+                if data.get("code") in (-509, -500) and attempt == 0:
+                    time.sleep(0.35)
                     continue
-                return last_err
+                return data
+            except (requests.exceptions.ProxyError, requests.exceptions.ConnectionError) as e:
+                last_err = {"code": -1, "message": str(e)}
+                if attempt == 0:
+                    # Fallback once direct if local proxy is unavailable
+                    try:
+                        if method.upper() == "POST":
+                            resp2 = self._http_direct.post(full_url, data=post_data, headers=headers, timeout=req_timeout)
+                        else:
+                            resp2 = self._http_direct.get(full_url, headers=headers, timeout=req_timeout)
+                        if resp2.status_code < 400:
+                            return resp2.json()
+                    except Exception:
+                        pass
+                    time.sleep(0.2)
+                    continue
             except Exception as e:
                 last_err = {"code": -1, "message": str(e)}
                 if attempt == 0:
-                    time.sleep(0.25)
+                    time.sleep(0.2)
                     continue
         return last_err
 
@@ -537,27 +567,32 @@ class BiliClient:
             return res
 
         d = res["data"]
-        rel_res = self._request_json(
-            "https://api.bilibili.com/x/web-interface/archive/related",
-            params={"aid": str(d.get("aid"))},
-            use_web_ua=True,
-            use_cookie=True,
+        dim = d.get("dimension") or {}
+        is_vertical_dim = bool(
+            dim.get("height") and dim.get("width") and int(dim.get("height", 0)) > int(dim.get("width", 0))
         )
         related = []
-        for r in (rel_res.get("data") or [])[:16]:
-            related.append(
-                {
-                    "aid": str(r.get("aid", "")),
-                    "bvid": r.get("bvid", ""),
-                    "cid": str(r.get("cid", "")),
-                    "title": r.get("title", ""),
-                    "cover": r.get("pic", ""),
-                    "duration_sec": r.get("duration", 0),
-                    "up_name": (r.get("owner") or {}).get("name", ""),
-                    "views": (r.get("stat") or {}).get("view", 0),
-                    "danmaku": (r.get("stat") or {}).get("danmaku", 0),
-                }
+        if not is_vertical_dim:
+            rel_res = self._request_json(
+                "https://api.bilibili.com/x/web-interface/archive/related",
+                params={"aid": str(d.get("aid"))},
+                use_web_ua=True,
+                use_cookie=True,
             )
+            for r in (rel_res.get("data") or [])[:16]:
+                related.append(
+                    {
+                        "aid": str(r.get("aid", "")),
+                        "bvid": r.get("bvid", ""),
+                        "cid": str(r.get("cid", "")),
+                        "title": r.get("title", ""),
+                        "cover": r.get("pic", ""),
+                        "duration_sec": r.get("duration", 0),
+                        "up_name": (r.get("owner") or {}).get("name", ""),
+                        "views": (r.get("stat") or {}).get("view", 0),
+                        "danmaku": (r.get("stat") or {}).get("danmaku", 0),
+                    }
+                )
 
         pages = [
             {
@@ -657,7 +692,13 @@ class BiliClient:
         }
 
     def get_play_url(
-        self, aid: str, cid: str = "", qn: int = 80, force_mp4: bool = False
+        self,
+        aid: str,
+        cid: str = "",
+        qn: int = 80,
+        force_mp4: bool = False,
+        prefer_codecs: str = "",
+        exclude_codecs: str = "",
     ) -> dict[str, Any]:
         if not cid:
             detail = self._request_json(
@@ -726,6 +767,32 @@ class BiliClient:
         dash_audio_url = ""
         dash_actual_qn = 0
         available_qns: list[int] = []
+        quality_fps: dict[str, int] = {}
+        chosen_v: dict[str, Any] | None = None
+        chosen_a: dict[str, Any] | None = None
+
+        prefer_list = [int(x) for x in str(prefer_codecs or "").split(",") if x.strip().isdigit()]
+        exclude_set = {int(x) for x in str(exclude_codecs or "").split(",") if x.strip().isdigit()}
+
+        def _parse_fps_num(raw_fps: Any) -> float:
+            s = str(raw_fps or "").strip()
+            if "/" in s:
+                try:
+                    n, d = s.split("/", 1)
+                    return float(n) / max(float(d), 1.0)
+                except Exception:
+                    return 0.0
+            try:
+                return float(s)
+            except Exception:
+                return 0.0
+
+        def _fps_bucket(fps_val: float) -> int:
+            if fps_val >= 90.0:
+                return 120
+            if fps_val >= 48.0:
+                return 60
+            return 30
 
         if dash_res.get("code") == 0 and dash_res.get("data"):
             dd = dash_res["data"]
@@ -736,14 +803,46 @@ class BiliClient:
             auds = dash.get("audio") or []
             available_qns = sorted({int(v.get("id", 0)) for v in vids if v.get("id")}, reverse=True)
 
+            # Record highest FPS available per quality tier (so UI can label 4K 120帧 / 4K 60帧 / HDR 120帧)
+            for v in vids:
+                vid_id = int(v.get("id", 0) or 0)
+                if not vid_id:
+                    continue
+                bkt = _fps_bucket(_parse_fps_num(v.get("frameRate") or v.get("frame_rate")))
+                k = str(vid_id)
+                if bkt > quality_fps.get(k, 0):
+                    quality_fps[k] = bkt
+
             if vids:
-                # Pick matching quality (prefer AVC codecid=7 for universal Chromium playback, fallback HEVC/AV1)
+                # Pick matching quality:
+                # - Always prioritize highest FPS tier (120fps > 60fps > 30fps)
+                # - For 4K/8K/HDR/120fps, follow browser's HW-accelerated codec order (e.g. AV1/HEVC before AVC)
+                # - For <=1080P60, prefer universal HW-decoded AVC (7) unless excluded
                 def pick_video(target_qn: int) -> dict[str, Any] | None:
                     exact = [v for v in vids if int(v.get("id", 0)) == target_qn]
-                    if exact:
-                        exact.sort(key=lambda v: (0 if v.get("codecid") == 7 else 1, -int(v.get("bandwidth", 0))))
-                        return exact[0]
-                    return None
+                    if not exact:
+                        return None
+                    filtered = [v for v in exact if int(v.get("codecid", 0) or 0) not in exclude_set]
+                    pool = filtered if filtered else exact
+                    max_fps = max((_parse_fps_num(v.get("frameRate") or v.get("frame_rate")) for v in pool), default=30.0)
+                    max_w = max((int(v.get("width", 0) or 0) for v in pool), default=0)
+                    is_hi_spec = target_qn >= 120 or max_fps >= 90.0 or max_w >= 2560
+                    codec_order = prefer_list if (is_hi_spec and prefer_list) else [7, 13, 12]
+
+                    def codec_rank(cid_val: int) -> int:
+                        try:
+                            return codec_order.index(cid_val)
+                        except ValueError:
+                            return len(codec_order) + 1
+
+                    pool.sort(
+                        key=lambda v: (
+                            -_fps_bucket(_parse_fps_num(v.get("frameRate") or v.get("frame_rate"))),
+                            codec_rank(int(v.get("codecid", 0) or 0)),
+                            -int(v.get("bandwidth", 0)),
+                        )
+                    )
+                    return pool[0]
 
                 chosen_v = pick_video(qn)
                 if not chosen_v:
@@ -759,37 +858,31 @@ class BiliClient:
 
             if auds:
                 auds_sorted = sorted(auds, key=lambda a: -int(a.get("bandwidth", 0)))
-                dash_audio_urls = _pick_fast_cdn_urls(auds_sorted[0])
+                chosen_a = auds_sorted[0]
+                dash_audio_urls = _pick_fast_cdn_urls(chosen_a)
                 dash_audio_url = dash_audio_urls[0] if dash_audio_urls else ""
 
         # Cache DASH manifest XML in memory if DASH is selected
         mpd_url = ""
         mpd_key = ""
-        if dash_video_url and dash_res.get("code") == 0 and dash_res.get("data"):
+        chosen_codecid = int((chosen_v or {}).get("codecid", 0) or 0)
+        if chosen_v and chosen_a and dash_video_url and dash_res.get("code") == 0 and dash_res.get("data"):
             dd = dash_res["data"]
             dash = dd.get("dash") or {}
-            vids = dash.get("video") or []
-            auds = dash.get("audio") or []
-            if vids and auds:
-                v_match = [v for v in vids if _pick_fast_cdn_url(v) == dash_video_url]
-                a_match = [a for a in auds if _pick_fast_cdn_url(a) == dash_audio_url]
-                if v_match and a_match:
-                    v_obj = v_match[0]
-                    a_obj = a_match[0]
-                    dur = float(dash.get("duration") or (dd.get("timelength", 0) / 1000.0) or 60)
-                    mpd_key = f"{aid}_{cid}_{dash_actual_qn}"
-                    self._mpd_cache = getattr(self, "_mpd_cache", {})
-                    self._dash_tracks = getattr(self, "_dash_tracks", {})
-                    self._dash_tracks[mpd_key] = (
-                        _pick_fast_cdn_urls(v_obj),
-                        _pick_fast_cdn_urls(a_obj),
-                    )
-                    self._mpd_cache[mpd_key] = _build_mpd_xml(dur, v_obj, a_obj, mpd_key)
-                    if len(self._mpd_cache) > 50:
-                        old_k = next(iter(self._mpd_cache))
-                        self._mpd_cache.pop(old_k, None)
-                        self._dash_tracks.pop(old_k, None)
-                    mpd_url = f"/api/mpd?key={urllib.parse.quote(mpd_key)}"
+            dur = float(dash.get("duration") or (dd.get("timelength", 0) / 1000.0) or 60)
+            mpd_key = f"{aid}_{cid}_{dash_actual_qn}_{chosen_codecid}"
+            self._mpd_cache = getattr(self, "_mpd_cache", {})
+            self._dash_tracks = getattr(self, "_dash_tracks", {})
+            self._dash_tracks[mpd_key] = (
+                _pick_fast_cdn_urls(chosen_v),
+                _pick_fast_cdn_urls(chosen_a),
+            )
+            self._mpd_cache[mpd_key] = _build_mpd_xml(dur, chosen_v, chosen_a, mpd_key)
+            if len(self._mpd_cache) > 50:
+                old_k = next(iter(self._mpd_cache))
+                self._mpd_cache.pop(old_k, None)
+                self._dash_tracks.pop(old_k, None)
+            mpd_url = f"/api/mpd?key={urllib.parse.quote(mpd_key)}"
 
         # 2. If guest mode caused DASH to cap at <= 32 while user wants >= 64, try HTML5 progressive MP4 (often gives 720P)
         if (not self.cookie_header) and qn >= 64 and dash_actual_qn < 64:
@@ -826,6 +919,7 @@ class BiliClient:
                 }
 
         if dash_video_url:
+            v_fps = round(_parse_fps_num((chosen_v or {}).get("frameRate") or (chosen_v or {}).get("frame_rate")), 2) if chosen_v else 0
             return {
                 "code": 0,
                 "data": {
@@ -835,11 +929,17 @@ class BiliClient:
                     "accept_quality": accept_q,
                     "accept_description": accept_desc,
                     "available_qualities": available_qns,
+                    "quality_fps": quality_fps,
                     "mode": "dash" if mpd_url else "mp4",
                     "mpd_url": mpd_url,
                     "mpd_key": mpd_key,
                     "url": dash_video_url,
                     "audio_url": dash_audio_url,
+                    "codecid": chosen_codecid,
+                    "fps": v_fps,
+                    "width": int((chosen_v or {}).get("width") or 0),
+                    "height": int((chosen_v or {}).get("height") or 0),
+                    "codecs": str((chosen_v or {}).get("codecs") or ""),
                 },
             }
 
@@ -1349,25 +1449,25 @@ class BiliClient:
         if not cid:
             return {"code": -400, "message": "缺少 cid"}
         url = f"https://comment.bilibili.com/{cid}.xml"
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": WEB_UA,
-                "Referer": "https://www.bilibili.com/",
-                "Accept-Encoding": "gzip, deflate",
-            },
-        )
         try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                raw = resp.read()
-                enc = (resp.headers.get("Content-Encoding") or "").lower()
-                if "deflate" in enc:
+            resp = self._http.get(
+                url,
+                headers={
+                    "User-Agent": WEB_UA,
+                    "Referer": "https://www.bilibili.com/",
+                    "Accept-Encoding": "gzip, deflate",
+                },
+                timeout=(4.0, 10.0),
+            )
+            raw = resp.content
+            if raw and not raw.lstrip().startswith(b"<"):
+                try:
+                    raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+                except Exception:
                     try:
-                        raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+                        raw = zlib.decompress(raw, 16 + zlib.MAX_WBITS)
                     except Exception:
-                        raw = zlib.decompress(raw)
-                elif "gzip" in enc:
-                    raw = zlib.decompress(raw, 16 + zlib.MAX_WBITS)
+                        pass
             root = ET.fromstring(raw.decode("utf-8", errors="ignore"))
             items = []
             for d in root.findall("d"):
@@ -1798,6 +1898,69 @@ class BiliClient:
     # ------------------------------------------------------------------
     # UP Space (via App API - no Web WBI 412 issues!)
     # ------------------------------------------------------------------
+    def get_up_videos(
+        self, mid: str, aid: str = "", order: str = "pubdate", up_name: str = ""
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "vmid": str(mid),
+            "build": "7800300",
+            "mobi_app": "android",
+            "platform": "android",
+            "ps": "20",
+            "order": order or "pubdate",
+        }
+        if aid:
+            params["aid"] = str(aid)
+        if self.access_key:
+            params["access_key"] = self.access_key
+        ak, asec = self._app_keys()
+        res = self._request_json(
+            "https://app.bilibili.com/x/v2/space/archive/cursor",
+            params=params,
+            signed=True,
+            appkey=ak,
+            appsec=asec,
+        )
+        if res.get("code") != 0:
+            return res
+        data = res.get("data") or {}
+        items = []
+        last_aid = ""
+        for it in data.get("item") or []:
+            item_aid = str(it.get("param") or "")
+            if not item_aid.isdigit():
+                continue
+            last_aid = item_aid
+            items.append(
+                {
+                    "aid": item_aid,
+                    "bvid": it.get("bvid", ""),
+                    "cid": "",
+                    "goto": "av",
+                    "title": it.get("title", ""),
+                    "cover": it.get("cover", ""),
+                    "views": _fmt_num(it.get("play", 0)),
+                    "danmaku": _fmt_num(it.get("danmaku", 0)),
+                    "duration": _fmt_dur(it.get("duration", 0)),
+                    "up_id": mid,
+                    "up_name": it.get("author") or up_name or "",
+                    "tname": it.get("tname", ""),
+                    "rcmd_reason": "",
+                    "dislike_reasons": [],
+                    "feedback_reasons": [],
+                }
+            )
+        has_more = bool(data.get("has_next")) and len(items) > 0
+        return {
+            "code": 0,
+            "data": {
+                "items": items,
+                "total": int(data.get("count") or len(items)),
+                "has_more": has_more,
+                "next_aid": last_aid,
+            },
+        }
+
     def get_up_space(self, mid: str) -> dict[str, Any]:
         params: dict[str, Any] = {
             "vmid": str(mid),
@@ -1809,48 +1972,79 @@ class BiliClient:
         if self.access_key:
             params["access_key"] = self.access_key
         ak, asec = self._app_keys()
-        res = self._request_json(
-            "https://app.bilibili.com/x/v2/space",
-            params=params,
-            signed=True,
-            appkey=ak,
-            appsec=asec,
-        )
+
+        def _fetch_card() -> dict[str, Any]:
+            return self._request_json(
+                "https://app.bilibili.com/x/v2/space",
+                params=params,
+                signed=True,
+                appkey=ak,
+                appsec=asec,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_card = pool.submit(_fetch_card)
+            f_vids = pool.submit(self.get_up_videos, mid, "", "pubdate", "")
+            res = f_card.result()
+            vids_res = f_vids.result()
+
         if res.get("code") != 0:
             return res
         data = res.get("data") or {}
         card = data.get("card") or {}
         archive = data.get("archive") or {}
-        items = []
-        for it in archive.get("item") or []:
-            aid = str(it.get("param", ""))
-            if not aid.isdigit():
-                continue
-            items.append(
-                {
-                    "aid": aid,
-                    "bvid": it.get("bvid", ""),
-                    "cid": "",
-                    "goto": "av",
-                    "title": it.get("title", ""),
-                    "cover": it.get("cover", ""),
-                    "views": _fmt_num(it.get("play", 0)),
-                    "danmaku": _fmt_num(it.get("danmaku", 0)),
-                    "duration": _fmt_dur(it.get("duration", 0)),
-                    "up_id": card.get("mid", mid),
-                    "up_name": card.get("name", ""),
-                    "tname": it.get("tname", ""),
-                    "rcmd_reason": "",
-                    "dislike_reasons": [],
-                    "feedback_reasons": [],
-                }
-            )
+        card_mid = card.get("mid", mid)
+        card_name = card.get("name", "UP主")
+
+        items: list[dict[str, Any]] = []
+        total = int(archive.get("count") or 0)
+        has_more = False
+        next_aid = ""
+
+        if vids_res.get("code") == 0 and (vids_res.get("data") or {}).get("items"):
+            vd = vids_res["data"]
+            items = vd["items"]
+            for it in items:
+                it["up_id"] = card_mid
+                if not it.get("up_name"):
+                    it["up_name"] = card_name
+            total = max(total, int(vd.get("total") or 0))
+            has_more = bool(vd.get("has_more"))
+            next_aid = str(vd.get("next_aid") or "")
+        else:
+            for it in archive.get("item") or []:
+                aid = str(it.get("param", ""))
+                if not aid.isdigit():
+                    continue
+                next_aid = aid
+                items.append(
+                    {
+                        "aid": aid,
+                        "bvid": it.get("bvid", ""),
+                        "cid": "",
+                        "goto": "av",
+                        "title": it.get("title", ""),
+                        "cover": it.get("cover", ""),
+                        "views": _fmt_num(it.get("play", 0)),
+                        "danmaku": _fmt_num(it.get("danmaku", 0)),
+                        "duration": _fmt_dur(it.get("duration", 0)),
+                        "up_id": card_mid,
+                        "up_name": card_name,
+                        "tname": it.get("tname", ""),
+                        "rcmd_reason": "",
+                        "dislike_reasons": [],
+                        "feedback_reasons": [],
+                    }
+                )
+            total = max(total, len(items))
+            has_more = len(items) > 0 and len(items) < total
+
         return {
             "code": 0,
             "data": {
                 "card": {
-                    "mid": card.get("mid", mid),
-                    "name": card.get("name", "UP主"),
+                    "mid": card_mid,
+                    "name": card_name,
                     "face": card.get("face", ""),
                     "sign": card.get("sign", ""),
                     "fans": card.get("fans", 0),
@@ -1860,7 +2054,9 @@ class BiliClient:
                     "following": bool(card.get("relation", {}).get("is_follow")),
                 },
                 "items": items,
-                "total": archive.get("count", len(items)),
+                "total": total,
+                "has_more": has_more,
+                "next_aid": next_aid,
             },
         }
 
@@ -3019,10 +3215,10 @@ def _pick_fast_cdn_urls(track: dict[str, Any]) -> list[str]:
         host = (urllib.parse.urlparse(u).hostname or "").lower()
         if "mirrorcos" in host or "mirrorbd" in host or "mirrorali" in host or "estg" in host:
             return 0
-        if "upos-" in host and "hwo" not in host and "bilivideo.com" in host:
-            return 1
-        if "hwo" in host:
+        if "mirrorhw" in host or "hwo" in host:
             return 3
+        if "upos-" in host and "bilivideo.com" in host:
+            return 1
         if "mcdn" in host or "szbdyd" in host or "xycdn" in host:
             return 4
         return 2
@@ -3060,7 +3256,26 @@ def _build_mpd_xml(
     a_bw = int(a.get("bandwidth") or 128000)
     v_w = int(v.get("width") or 1920)
     v_h = int(v.get("height") or 1080)
-    v_fps = str(v.get("frameRate") or v.get("frame_rate") or "30")
+    raw_fps = str(v.get("frameRate") or v.get("frame_rate") or "30").strip()
+    if "/" in raw_fps:
+        v_fps = raw_fps
+    else:
+        try:
+            fval = float(raw_fps)
+            if abs(fval - 119.88) < 0.25:
+                v_fps = "120000/1001"
+            elif 110.0 <= fval <= 126.0:
+                v_fps = "120"
+            elif abs(fval - 59.94) < 0.15:
+                v_fps = "60000/1001"
+            elif abs(fval - 29.97) < 0.15:
+                v_fps = "30000/1001"
+            elif abs(fval - 23.976) < 0.15:
+                v_fps = "24000/1001"
+            else:
+                v_fps = str(max(1, int(round(fval))))
+        except Exception:
+            v_fps = "30"
 
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT{duration:.3f}S" minBufferTime="PT1.5S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">

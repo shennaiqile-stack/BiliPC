@@ -21,6 +21,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import requests
+from requests.adapters import HTTPAdapter
+
 from bili_api import BiliClient, WEB_UA, get_data_dir
 
 if getattr(sys, "frozen", False):
@@ -34,7 +37,7 @@ ROOT_DIR = DATA_DIR
 STATIC_DIR = BUNDLE_DIR / "static"
 CUSTOM_BG_GLOB = "custom_bg.*"
 
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 GITHUB_REPO = "shennaiqile-stack/BiliPC"
 ALLOWED_UPDATE_HOSTS = (
     "github.com",
@@ -62,6 +65,34 @@ client = BiliClient()
 MEDIA_SSL_CTX = ssl.create_default_context()
 MEDIA_SSL_CTX.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0x80000000)
 
+# Persistent Keep-Alive connection pool for Bilibili images & DASH video/audio CDNs (respects system proxy)
+MEDIA_SESSION = requests.Session()
+MEDIA_SESSION.trust_env = True
+_MEDIA_ADAPTER = HTTPAdapter(pool_connections=32, pool_maxsize=64)
+MEDIA_SESSION.mount("https://", _MEDIA_ADAPTER)
+MEDIA_SESSION.mount("http://", _MEDIA_ADAPTER)
+
+MEDIA_SESSION_DIRECT = requests.Session()
+MEDIA_SESSION_DIRECT.trust_env = False
+_MEDIA_DIRECT_ADAPTER = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+MEDIA_SESSION_DIRECT.mount("https://", _MEDIA_DIRECT_ADAPTER)
+MEDIA_SESSION_DIRECT.mount("http://", _MEDIA_DIRECT_ADAPTER)
+
+
+def media_http_get(
+    url: str,
+    headers: dict[str, str],
+    timeout: tuple[float, float] | float,
+    stream: bool = False,
+) -> requests.Response:
+    """GET via persistent pool respecting system proxy, falling back to direct if proxy is unreachable."""
+    try:
+        return MEDIA_SESSION.get(url, headers=headers, timeout=timeout, stream=stream)
+    except requests.exceptions.ProxyError:
+        return MEDIA_SESSION_DIRECT.get(url, headers=headers, timeout=timeout, stream=stream)
+
+IMG_ORIGIN: str = ""
+
 IMG_CACHE: OrderedDict[str, tuple[str, bytes]] = OrderedDict()
 IMG_CACHE_LOCK = threading.Lock()
 IMG_CACHE_MAX = 180
@@ -70,6 +101,10 @@ IMG_CACHE_MAX = 180
 SEG_PREFIX_CACHE: OrderedDict[str, tuple[int, str, bytes]] = OrderedDict()
 SEG_CACHE_LOCK = threading.Lock()
 SEG_CACHE_MAX = 36
+PREFETCH_SEM = threading.Semaphore(1)
+PREFETCH_INFLIGHT: set[str] = set()
+ACTIVE_VIDEO_STREAMS = 0
+ACTIVE_VIDEO_LOCK = threading.Lock()
 
 # Dynamic circuit-breaker for slow/dead CDN hosts: host -> expire_ts
 BAD_CDN_HOSTS: dict[str, float] = {}
@@ -91,6 +126,152 @@ UPDATE_STATE: dict[str, Any] = {
     "file_path": "",
     "error": "",
 }
+
+# Native Win32 borderless fullscreen state (replaces Chromium Fullscreen API so no browser X bubble ever appears)
+WIN_FS_LOCK = threading.Lock()
+WIN_FS_STATE: dict[str, Any] = {
+    "active": False,
+    "hwnd": 0,
+    "style": 0,
+    "exstyle": 0,
+    "was_maximized": False,
+    "rect": (0, 0, 0, 0),
+}
+
+
+def _find_bilipc_hwnd() -> int:
+    if sys.platform != "win32":
+        return 0
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    found: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _cb(hwnd: int, _lp: int) -> bool:
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        ln = user32.GetWindowTextLengthW(hwnd)
+        if ln <= 0:
+            return True
+        title_buf = ctypes.create_unicode_buffer(ln + 1)
+        user32.GetWindowTextW(hwnd, title_buf, ln + 1)
+        cls_buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, cls_buf, 256)
+        if cls_buf.value == "Chrome_WidgetWin_1" and "BiliPC" in title_buf.value:
+            found.append(int(hwnd))
+            return False
+        return True
+
+    try:
+        user32.EnumWindows(_cb, 0)
+    except Exception:
+        pass
+    return found[0] if found else 0
+
+
+def set_native_window_fullscreen(enabled: bool) -> dict[str, Any]:
+    if sys.platform != "win32":
+        return {"code": 0, "data": {"active": False, "supported": False}}
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    GWL_STYLE = -16
+    GWL_EXSTYLE = -20
+    WS_CAPTION = 0x00C00000
+    WS_THICKFRAME = 0x00040000
+    WS_MINIMIZEBOX = 0x00020000
+    WS_MAXIMIZEBOX = 0x00010000
+    WS_SYSMENU = 0x00080000
+    WS_EX_DLGMODALFRAME = 0x00000001
+    WS_EX_WINDOWEDGE = 0x00000100
+    WS_EX_CLIENTEDGE = 0x00000200
+    WS_EX_STATICEDGE = 0x00020000
+    SWP_NOOWNERZORDER = 0x0200
+    SWP_FRAMECHANGED = 0x0020
+    SWP_SHOWWINDOW = 0x0040
+    HWND_TOP = 0
+    MONITOR_DEFAULTTONEAREST = 2
+    SW_MAXIMIZE = 3
+    SW_RESTORE = 9
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    with WIN_FS_LOCK:
+        if enabled:
+            if WIN_FS_STATE["active"]:
+                return {"code": 0, "data": {"active": True, "supported": True}}
+            hwnd = _find_bilipc_hwnd()
+            if not hwnd:
+                return {"code": -1, "message": "未找到主窗口"}
+            was_max = bool(user32.IsZoomed(hwnd))
+            if was_max:
+                user32.ShowWindow(hwnd, SW_RESTORE)
+            rect = wintypes.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+            exstyle = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+
+            hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                return {"code": -1, "message": "无法获取显示器信息"}
+
+            WIN_FS_STATE.update(
+                {
+                    "active": True,
+                    "hwnd": hwnd,
+                    "style": style,
+                    "exstyle": exstyle,
+                    "was_maximized": was_max,
+                    "rect": (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top),
+                }
+            )
+            new_style = style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
+            new_exstyle = exstyle & ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE)
+            user32.SetWindowLongW(hwnd, GWL_STYLE, new_style)
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_exstyle)
+            mr = mi.rcMonitor
+            user32.SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                mr.left,
+                mr.top,
+                mr.right - mr.left,
+                mr.bottom - mr.top,
+                SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            )
+            return {"code": 0, "data": {"active": True, "supported": True}}
+        else:
+            if not WIN_FS_STATE["active"]:
+                return {"code": 0, "data": {"active": False, "supported": True}}
+            hwnd = WIN_FS_STATE["hwnd"] or _find_bilipc_hwnd()
+            if hwnd and user32.IsWindow(hwnd):
+                user32.SetWindowLongW(hwnd, GWL_STYLE, WIN_FS_STATE["style"])
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, WIN_FS_STATE["exstyle"])
+                x, y, w, h = WIN_FS_STATE["rect"]
+                user32.SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    x,
+                    y,
+                    max(640, w),
+                    max(480, h),
+                    SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                )
+                if WIN_FS_STATE["was_maximized"]:
+                    user32.ShowWindow(hwnd, SW_MAXIMIZE)
+            WIN_FS_STATE["active"] = False
+            return {"code": 0, "data": {"active": False, "supported": True}}
 
 
 def _parse_version(tag: str) -> tuple[int, ...]:
@@ -425,25 +606,49 @@ def prefetch_media_prefix(url_or_urls: str | list[str], max_bytes: int = 3145728
     urls = [u for u in raw_urls if u and is_allowed_media_url(u)]
     if not urls:
         return False
+    key = urls[0]
     with SEG_CACHE_LOCK:
         for u in urls:
             if u in SEG_PREFIX_CACHE:
                 SEG_PREFIX_CACHE.move_to_end(u)
                 return True
-    ordered = sort_by_health(urls)
-    for cand in ordered[:4]:
-        req = urllib.request.Request(
-            cand,
-            headers={
-                "User-Agent": WEB_UA,
-                "Referer": "https://www.bilibili.com/",
-                "Origin": "https://www.bilibili.com",
-                "Range": f"bytes=0-{max_bytes - 1}",
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=5.5, context=MEDIA_SSL_CTX) as resp:
-                data = resp.read()
+        if key in PREFETCH_INFLIGHT:
+            return False
+        PREFETCH_INFLIGHT.add(key)
+
+    acquired = PREFETCH_SEM.acquire(timeout=0.1)
+    if not acquired:
+        with SEG_CACHE_LOCK:
+            PREFETCH_INFLIGHT.discard(key)
+        return False
+
+    try:
+        # Yield briefly while an active foreground video stream is pulling uncached data
+        for _ in range(15):
+            with ACTIVE_VIDEO_LOCK:
+                busy = ACTIVE_VIDEO_STREAMS > 0
+            if not busy:
+                break
+            time.sleep(0.1)
+
+        ordered = sort_by_health(urls)
+        for cand in ordered[:3]:
+            try:
+                resp = media_http_get(
+                    cand,
+                    headers={
+                        "User-Agent": WEB_UA,
+                        "Referer": "https://www.bilibili.com/",
+                        "Origin": "https://www.bilibili.com",
+                        "Accept-Encoding": "identity",
+                        "Range": f"bytes=0-{max_bytes - 1}",
+                    },
+                    timeout=(2.5, 5.0),
+                )
+                if resp.status_code >= 400:
+                    mark_bad_host(cand, ttl=300.0)
+                    continue
+                data = resp.content
                 if not data:
                     mark_bad_host(cand, ttl=300.0)
                     continue
@@ -456,17 +661,20 @@ def prefetch_media_prefix(url_or_urls: str | list[str], max_bytes: int = 3145728
                     except Exception:
                         pass
                 with SEG_CACHE_LOCK:
-                    # Index under primary URL (and fetched cand) so _proxy_media hits immediately
                     SEG_PREFIX_CACHE[urls[0]] = (total, ctype, data)
                     if cand != urls[0]:
                         SEG_PREFIX_CACHE[cand] = (total, ctype, data)
                     while len(SEG_PREFIX_CACHE) > SEG_CACHE_MAX:
                         SEG_PREFIX_CACHE.popitem(last=False)
                 return True
-        except Exception:
-            mark_bad_host(cand, ttl=300.0)
-            continue
-    return False
+            except Exception:
+                mark_bad_host(cand, ttl=300.0)
+                continue
+        return False
+    finally:
+        PREFETCH_SEM.release()
+        with SEG_CACHE_LOCK:
+            PREFETCH_INFLIGHT.discard(key)
 
 
 def is_allowed_media_url(url: str) -> bool:
@@ -484,6 +692,7 @@ def is_allowed_media_url(url: str) -> bool:
 
 class BiliRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
 
     def log_message(self, format: str, *args: Any) -> None:
         # Keep console quiet unless DEBUG=1
@@ -572,7 +781,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                         try:
                             self.wfile.write(slice_data)
                         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                            pass
+                            self.close_connection = True
                         return
 
         if not is_video:
@@ -585,6 +794,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(data)))
+                self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Cache-Control", "public, max-age=86400")
                 self.end_headers()
                 try:
@@ -598,89 +808,115 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             "Referer": "https://www.bilibili.com/",
             "Origin": "https://www.bilibili.com",
             "Accept": "*/*",
+            "Accept-Encoding": "identity" if is_video else "gzip, deflate",
         }
         range_hdr = self.headers.get("Range")
         if range_hdr:
             headers["Range"] = range_hdr
 
-        resp = None
+        resp: requests.Response | None = None
         first_chunk = b""
         last_err: Exception | None = None
         ordered_urls = sort_by_health(urls) if is_video else urls
 
-        # Auto-failover: verify connection AND first data chunk BEFORE sending headers to client!
-        for idx, cand_url in enumerate(ordered_urls):
-            req = urllib.request.Request(cand_url, headers=headers)
-            per_timeout = 2.8 if (is_video and idx < len(ordered_urls) - 1) else 10.0
-            try:
-                cand_resp = urllib.request.urlopen(req, timeout=per_timeout, context=MEDIA_SSL_CTX)
-                if is_video:
-                    chunk0 = cand_resp.read(65536)
-                    if not chunk0:
-                        try:
-                            cand_resp.close()
-                        except Exception:
-                            pass
-                        mark_bad_host(cand_url)
-                        last_err = RuntimeError("Empty first chunk from CDN")
-                        continue
-                    first_chunk = chunk0
-                resp = cand_resp
-                break
-            except Exception as e:
-                last_err = e
-                if is_video:
-                    mark_bad_host(cand_url)
-                continue
-
-        if resp is None:
-            self.send_error(HTTPStatus.BAD_GATEWAY, str(last_err))
-            return
+        global ACTIVE_VIDEO_STREAMS
+        if is_video:
+            with ACTIVE_VIDEO_LOCK:
+                ACTIVE_VIDEO_STREAMS += 1
 
         try:
-            if not is_video:
-                data = resp.read()
-                ctype = resp.headers.get("Content-Type") or "image/jpeg"
-                if len(data) <= 2 * 1024 * 1024:
-                    with IMG_CACHE_LOCK:
-                        IMG_CACHE[primary_url] = (ctype, data)
-                        if len(IMG_CACHE) > IMG_CACHE_MAX:
-                            IMG_CACHE.popitem(last=False)
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Cache-Control", "public, max-age=86400")
-                self.end_headers()
-                self.wfile.write(data)
+            # Auto-failover with persistent Keep-Alive pool + slow-CDN detection
+            for idx, cand_url in enumerate(ordered_urls):
+                is_last = idx >= len(ordered_urls) - 1
+                per_timeout = (1.8, 3.0) if (is_video and not is_last) else (4.0, 10.0)
+                t_start = time.perf_counter()
+                try:
+                    cand_resp = media_http_get(
+                        cand_url, headers=headers, stream=True, timeout=per_timeout
+                    )
+                    if cand_resp.status_code >= 400:
+                        code = cand_resp.status_code
+                        cand_resp.close()
+                        if is_video:
+                            mark_bad_host(cand_url)
+                        last_err = RuntimeError(f"HTTP {code}")
+                        continue
+                    if is_video:
+                        chunk0 = cand_resp.raw.read(65536)
+                        if not chunk0:
+                            cand_resp.close()
+                            mark_bad_host(cand_url)
+                            last_err = RuntimeError("Empty first chunk from CDN")
+                            continue
+                        if (time.perf_counter() - t_start) > 1.8 and len(ordered_urls) > 1:
+                            # Mark sluggish CDN node so subsequent DASH segments switch to faster mirror
+                            mark_bad_host(cand_url, ttl=180.0)
+                        first_chunk = chunk0
+                    resp = cand_resp
+                    break
+                except Exception as e:
+                    last_err = e
+                    if is_video:
+                        mark_bad_host(cand_url)
+                    continue
+
+            if resp is None:
+                self.send_error(HTTPStatus.BAD_GATEWAY, str(last_err))
                 return
 
-            status = getattr(resp, "status", 200)
-            self.send_response(status)
-            for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
-                val = resp.headers.get(h)
-                if val:
-                    self.send_header(h, val)
-            if not resp.headers.get("Accept-Ranges"):
-                self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-
-            if first_chunk:
-                self.wfile.write(first_chunk)
-
-            chunk_size = 262144
-            while True:
-                chunk = resp.read(chunk_size)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
-        finally:
             try:
-                resp.close()
-            except Exception:
-                pass
+                if not is_video:
+                    data = resp.content
+                    ctype = resp.headers.get("Content-Type") or "image/jpeg"
+                    if len(data) <= 2 * 1024 * 1024:
+                        with IMG_CACHE_LOCK:
+                            IMG_CACHE[primary_url] = (ctype, data)
+                            if len(IMG_CACHE) > IMG_CACHE_MAX:
+                                IMG_CACHE.popitem(last=False)
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
+                self.send_response(resp.status_code)
+                for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+                    val = resp.headers.get(h)
+                    if val:
+                        self.send_header(h, val)
+                if not resp.headers.get("Accept-Ranges"):
+                    self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+
+                if first_chunk:
+                    self.wfile.write(first_chunk)
+
+                chunk_size = 65536
+                while True:
+                    chunk = resp.raw.read(chunk_size)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # Never reuse an HTTP/1.1 Keep-Alive connection after a partial/aborted stream!
+                self.close_connection = True
+                try:
+                    resp.raw.close()
+                except Exception:
+                    pass
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+        finally:
+            if is_video:
+                with ACTIVE_VIDEO_LOCK:
+                    ACTIVE_VIDEO_STREAMS = max(0, ACTIVE_VIDEO_STREAMS - 1)
 
     def _proxy_hls(self, url: str) -> None:
         if not url or not is_allowed_media_url(url):
@@ -691,10 +927,10 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             "Referer": "https://live.bilibili.com/",
             "Origin": "https://live.bilibili.com",
         }
-        req = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=15, context=MEDIA_SSL_CTX) as resp:
-                text = resp.read().decode("utf-8", errors="replace")
+            r_hls = media_http_get(url, headers=headers, timeout=(4.0, 12.0))
+            r_hls.raise_for_status()
+            text = r_hls.text
         except Exception as e:
             self.send_error(HTTPStatus.BAD_GATEWAY, str(e))
             return
@@ -757,6 +993,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                         "user": client.user_info,
                         "version": APP_VERSION,
                         "repo": GITHUB_REPO,
+                        "img_origin": IMG_ORIGIN,
                     },
                 }
             )
@@ -854,7 +1091,18 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             cid = q("cid", "")
             qn = int(q("qn", "80") or 80)
             force_mp4 = q("force_mp4", "0") == "1"
-            self._send_json(client.get_play_url(aid=aid, cid=cid, qn=qn, force_mp4=force_mp4))
+            prefer_codecs = q("codecs", "")
+            exclude_codecs = q("exclude_codecs", "")
+            self._send_json(
+                client.get_play_url(
+                    aid=aid,
+                    cid=cid,
+                    qn=qn,
+                    force_mp4=force_mp4,
+                    prefer_codecs=prefer_codecs,
+                    exclude_codecs=exclude_codecs,
+                )
+            )
             return
 
         if path == "/api/mpd":
@@ -931,6 +1179,17 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/space":
             self._send_json(client.get_up_space(mid=q("mid", "")))
+            return
+
+        if path == "/api/space/videos":
+            self._send_json(
+                client.get_up_videos(
+                    mid=q("mid", ""),
+                    aid=q("aid", ""),
+                    order=q("order", "pubdate"),
+                    up_name=q("up_name", ""),
+                )
+            )
             return
 
         if path == "/api/space/dynamic":
@@ -1083,14 +1342,14 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                 v_urls = [v_url]
             if not a_urls and a_url:
                 a_urls = [a_url]
-            if v_urls:
-                threading.Thread(
-                    target=prefetch_media_prefix, args=(v_urls, 3145728), daemon=True
-                ).start()
-            if a_urls:
-                threading.Thread(
-                    target=prefetch_media_prefix, args=(a_urls, 524288), daemon=True
-                ).start()
+            def _run_prefetch() -> None:
+                if v_urls:
+                    prefetch_media_prefix(v_urls, 3145728)
+                if a_urls:
+                    prefetch_media_prefix(a_urls, 524288)
+
+            if v_urls or a_urls:
+                threading.Thread(target=_run_prefetch, daemon=True).start()
             self._send_json({"code": 0})
             return
 
@@ -1222,7 +1481,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/image/save":
             raw_url = str(body.get("url") or "").strip()
-            if raw_url.startswith("/proxy/img"):
+            if "/proxy/img?" in raw_url:
                 qs_img = urllib.parse.parse_qs(urllib.parse.urlparse(raw_url).query)
                 raw_url = (qs_img.get("url") or [""])[0]
             if raw_url.startswith("//"):
@@ -1281,6 +1540,11 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"code": -1, "message": f"保存图片失败: {e}"})
             return
 
+        if path == "/api/window/fullscreen":
+            enabled = bool(body.get("enabled"))
+            self._send_json(set_native_window_fullscreen(enabled))
+            return
+
         if path == "/api/file/reveal":
             fpath = str(body.get("path") or "").strip()
             action = str(body.get("action") or "reveal").strip().lower()
@@ -1326,11 +1590,20 @@ def find_edge_exe() -> str | None:
 
 
 def main() -> None:
+    global IMG_ORIGIN
     no_window = "--no-window" in sys.argv
     port = find_free_port(22330)
     server = ThreadingHTTPServer(("127.0.0.1", port), BiliRequestHandler)
+
+    # Dedicated loopback port for /proxy/img so thumbnails/avatars get their own 6 HTTP/1.1 connections
+    # and never starve API calls or DASH video/audio streams on the main origin.
+    img_port = find_free_port(port + 10)
+    img_server = ThreadingHTTPServer(("127.0.0.1", img_port), BiliRequestHandler)
+    IMG_ORIGIN = f"http://127.0.0.1:{img_port}"
+    threading.Thread(target=img_server.serve_forever, daemon=True).start()
+
     url = f"http://127.0.0.1:{port}"
-    print(f"[BiliPC] 服务已启动: {url}", flush=True)
+    print(f"[BiliPC] 服务已启动: {url} (img: {IMG_ORIGIN})", flush=True)
 
     if no_window:
         try:
@@ -1355,7 +1628,17 @@ def main() -> None:
     edge = find_edge_exe()
     if edge:
         profile_dir = ROOT_DIR / ".edge_profile"
-        profile_dir.mkdir(exist_ok=True)
+        default_dir = profile_dir / "Default"
+        default_dir.mkdir(parents=True, exist_ok=True)
+        prefs_file = default_dir / "Preferences"
+        try:
+            prefs = json.loads(prefs_file.read_text(encoding="utf-8")) if prefs_file.exists() else {}
+            if not isinstance(prefs, dict):
+                prefs = {}
+            prefs["video_enhancement"] = {"enabled": False}
+            prefs_file.write_text(json.dumps(prefs, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
         proc = subprocess.Popen(
             [
                 edge,
@@ -1365,7 +1648,7 @@ def main() -> None:
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-background-mode",
-                "--disable-features=msEdgeSidebarV2",
+                "--disable-features=msEdgeSidebarV2,msEdgeVideoSuperResolution,msEdgePictureInPictureControl,msEdgeVideoOverlay,EdgeVideoSuperResolution,PictureInPictureOverlay",
                 "--new-window",
             ]
         )

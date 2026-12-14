@@ -117,7 +117,7 @@
         <button class="sidebar-version-btn" id="checkUpdateBtn" title="检查 GitHub 新版本">
           <span class="ver-left">
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span id="appVersionLabel">v1.0.4</span>
+            <span id="appVersionLabel">v1.0.5</span>
           </span>
           <span class="ver-right">
             <span id="updateStatusText">检查更新</span>
@@ -159,8 +159,10 @@
 
       <!-- 视图 A：多列 PC 网格 -->
       <main class="content-scroll" id="gridView">
-        <div class="subbar hidden" id="subBar"></div>
-        <div class="space-banner hidden" id="spaceBanner"></div>
+        <div class="space-header-dock" id="spaceHeaderDock">
+          <div class="subbar hidden" id="subBar"></div>
+          <div class="space-banner hidden" id="spaceBanner"></div>
+        </div>
 
         <div class="video-grid" id="videoGrid"></div>
         <div class="load-more-wrap" id="loadMoreWrap">
@@ -226,6 +228,8 @@
                 autoplay
                 loop
                 preload="auto"
+                disablepictureinpicture
+                controlsList="nodownload nofullscreen noremoteplayback"
               ></video>
               <video
                 id="storyVideoAlt"
@@ -234,6 +238,8 @@
                 loop
                 preload="auto"
                 muted
+                disablepictureinpicture
+                controlsList="nodownload nofullscreen noremoteplayback"
               ></video>
               <audio id="storyAudio" preload="auto"></audio>
               <canvas class="upscale-canvas hidden" id="storyUpscaleCanvas"></canvas>
@@ -430,7 +436,7 @@
       <div class="player-body">
         <div class="player-left">
           <div class="video-stage" id="mainVideoStage">
-            <video id="mainVideo" autoplay playsinline></video>
+            <video id="mainVideo" autoplay playsinline disablepictureinpicture controlsList="nodownload nofullscreen noremoteplayback"></video>
             <audio id="mainAudio" preload="auto"></audio>
             <canvas class="upscale-canvas hidden" id="mainUpscaleCanvas"></canvas>
             <canvas class="danmaku-canvas" id="mainDanmakuCanvas"></canvas>
@@ -570,7 +576,7 @@
       <div class="player-body">
         <div class="player-left">
           <div class="video-stage" id="liveVideoStage">
-            <video id="liveVideo" controls controlsList="nofullscreen" autoplay playsinline></video>
+            <video id="liveVideo" controls controlsList="nodownload nofullscreen noremoteplayback" disablepictureinpicture autoplay playsinline></video>
             <canvas class="upscale-canvas hidden" id="liveUpscaleCanvas"></canvas>
             <canvas class="danmaku-canvas" id="liveDanmakuCanvas"></canvas>
             <button class="stage-fs-btn" id="liveStageFsBtn" title="全屏 (F)">
@@ -640,7 +646,7 @@
   <!-- 高清大图预览与复制弹窗 -->
   <div class="modal-backdrop hidden img-viewer-backdrop" id="imageViewerModal">
     <div class="img-viewer-box">
-      <img id="imageViewerImg" src="" alt="" />
+      <img id="imageViewerImg" src="" crossorigin="anonymous" alt="" />
       <div class="img-viewer-bar">
         <button class="primary-btn" id="copyViewerImgBtn">复制图片</button>
         <button type="button" class="ghost-btn" id="saveViewerImgBtn">保存图片</button>

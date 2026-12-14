@@ -1,9 +1,11 @@
-// Smooth 60fps HTML5 Canvas Danmaku Engine for BiliPC (Full Mobile-style Settings)
+// High-Performance 60fps HTML5 Canvas Danmaku Engine for BiliPC
+// Uses offscreen text sprites + on-demand rAF + automatic canvas hiding so
+// Chromium preserves Hardware DirectComposition Video Overlay (true locked 60fps).
 (function (global) {
   class DanmakuEngine {
     constructor(canvas, video) {
       this.canvas = canvas;
-      this.ctx = canvas.getContext("2d");
+      this.ctx = canvas.getContext("2d", { alpha: true });
       this.video = video;
       this.items = [];
       this.active = [];
@@ -23,60 +25,160 @@
 
       this.rafId = null;
       this.lastFrame = 0;
+      this.lastVideoTime = 0;
+      this.hasDrawn = false;
+      this.dpr = 1;
+      this.w = 0;
+      this.h = 0;
 
-      this._onSeeked = () => this.resync();
+      this._onSeeked = () => {
+        this.resync();
+        this._ensureRunning();
+      };
+      this._onPlay = () => {
+        this.resize();
+        this._ensureRunning();
+      };
+      this._onTimeUpdate = () => {
+        if (this.rafId === null && this._shouldRun()) {
+          this.resize();
+          this.start();
+        }
+      };
       this._onResize = () => this.resize();
-      video.addEventListener("seeked", this._onSeeked);
+
+      this._attachVideo(video);
       window.addEventListener("resize", this._onResize);
+      if (typeof ResizeObserver !== "undefined") {
+        this._ro = new ResizeObserver(() => this.resize());
+        this._ro.observe(this.canvas);
+      }
+      this.canvas.style.visibility = "hidden";
       this.resize();
-      this.start();
+    }
+
+    _attachVideo(video) {
+      if (!video) return;
+      video.addEventListener("seeked", this._onSeeked);
+      video.addEventListener("play", this._onPlay);
+      video.addEventListener("playing", this._onPlay);
+      video.addEventListener("timeupdate", this._onTimeUpdate);
+    }
+
+    _detachVideo(video) {
+      if (!video) return;
+      video.removeEventListener("seeked", this._onSeeked);
+      video.removeEventListener("play", this._onPlay);
+      video.removeEventListener("playing", this._onPlay);
+      video.removeEventListener("timeupdate", this._onTimeUpdate);
     }
 
     setVideo(newVideo) {
       if (!newVideo || newVideo === this.video) return;
-      if (this.video) this.video.removeEventListener("seeked", this._onSeeked);
+      this._detachVideo(this.video);
       this.video = newVideo;
-      this.video.addEventListener("seeked", this._onSeeked);
+      this.lastVideoTime = newVideo.currentTime || 0;
+      this._attachVideo(newVideo);
+      this.resize();
       this.resync();
+      this._ensureRunning();
     }
 
     resize() {
       const rect = this.canvas.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const changed =
+        Math.abs(this.w - rect.width) > 0.5 ||
+        Math.abs(this.h - rect.height) > 0.5 ||
+        this.dpr !== dpr;
+      this.dpr = dpr;
       this.w = rect.width;
       this.h = rect.height;
-      this.canvas.width = Math.floor(rect.width * dpr);
-      this.canvas.height = Math.floor(rect.height * dpr);
+      const tw = Math.max(1, Math.floor(rect.width * dpr));
+      const th = Math.max(1, Math.floor(rect.height * dpr));
+      if (this.canvas.width !== tw || this.canvas.height !== th) {
+        this.canvas.width = tw;
+        this.canvas.height = th;
+      }
       this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (changed && this.active.length > 0) {
+        for (const a of this.active) {
+          a.sprite = this._makeSprite(a.text, a.color, a.fontSize, a.isSelf);
+          a.width = a.sprite.logicalW;
+        }
+      }
+    }
+
+    _clearAndHide() {
+      if (this.hasDrawn && this.w && this.h) {
+        this.ctx.clearRect(0, 0, this.w, this.h);
+        this.hasDrawn = false;
+      }
+      if (this.canvas.style.visibility !== "hidden") {
+        this.canvas.style.visibility = "hidden";
+      }
+    }
+
+    _stopLoop() {
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+      this.lastFrame = 0;
+    }
+
+    _shouldRun() {
+      if (!this.enabled) return false;
+      if (this.active.length > 0) return true;
+      if (!this.video || this.video.paused || this.video.ended) return false;
+      return this.items.length > 0;
+    }
+
+    _ensureRunning() {
+      if (this._shouldRun()) {
+        if (this.rafId === null) this.start();
+      } else {
+        this._stopLoop();
+        if (this.active.length === 0) this._clearAndHide();
+      }
     }
 
     load(items) {
       this.items = Array.isArray(items) ? items : [];
       this.resync();
+      this._ensureRunning();
     }
 
     clear() {
       this.items = [];
       this.active = [];
       this.cursor = 0;
-      if (this.w && this.h) this.ctx.clearRect(0, 0, this.w, this.h);
+      this._stopLoop();
+      this._clearAndHide();
     }
 
     setEnabled(flag) {
       this.enabled = Boolean(flag);
       if (!this.enabled) {
         this.active = [];
-        if (this.w && this.h) this.ctx.clearRect(0, 0, this.w, this.h);
+        this._stopLoop();
+        this._clearAndHide();
       } else {
         this.resync();
+        this._ensureRunning();
       }
     }
 
     setConfig(cfg = {}) {
+      let needSpriteRebuild = false;
       if (cfg.enabled !== undefined) this.setEnabled(cfg.enabled);
       if (cfg.opacity !== undefined) this.opacity = Math.min(1, Math.max(0.1, Number(cfg.opacity)));
-      if (cfg.fontScale !== undefined) this.fontScale = Math.min(1.6, Math.max(0.55, Number(cfg.fontScale)));
+      if (cfg.fontScale !== undefined) {
+        const next = Math.min(1.6, Math.max(0.55, Number(cfg.fontScale)));
+        if (next !== this.fontScale) needSpriteRebuild = true;
+        this.fontScale = next;
+      }
       if (cfg.areaRatio !== undefined) this.areaRatio = Math.min(1, Math.max(0.2, Number(cfg.areaRatio)));
       if (cfg.speedScale !== undefined) this.speedScale = Math.min(2.0, Math.max(0.5, Number(cfg.speedScale)));
       if (cfg.maxActive !== undefined) this.maxActive = Number(cfg.maxActive) || 65;
@@ -85,8 +187,14 @@
       if (cfg.blockBottom !== undefined) this.blockBottom = Boolean(cfg.blockBottom);
       if (cfg.blockColor !== undefined) this.blockColor = Boolean(cfg.blockColor);
 
-      // Immediately filter currently visible danmaku according to shield toggles
       this.active = this.active.filter((a) => !this._isBlocked(a.mode, a.color, a.isSelf));
+      if (needSpriteRebuild) {
+        for (const a of this.active) {
+          a.sprite = this._makeSprite(a.text, a.color, a.fontSize, a.isSelf);
+          a.width = a.sprite.logicalW;
+        }
+      }
+      this._ensureRunning();
     }
 
     _isBlocked(mode, color, isSelf) {
@@ -100,7 +208,8 @@
 
     resync() {
       this.active = [];
-      const t = this.video.currentTime || 0;
+      this._clearAndHide();
+      const t = this.video ? (this.video.currentTime || 0) : 0;
       let lo = 0, hi = this.items.length;
       while (lo < hi) {
         const mid = (lo + hi) >> 1;
@@ -112,7 +221,7 @@
 
     pushLocal(text, color = "#ffffff", mode = 1, isSelf = true) {
       const dm = {
-        time: this.video.currentTime || 0,
+        time: this.video ? (this.video.currentTime || 0) : 0,
         mode,
         size: 25,
         color,
@@ -120,6 +229,40 @@
         isSelf: Boolean(isSelf),
       };
       this._spawn(dm);
+      this._ensureRunning();
+    }
+
+    _makeSprite(text, color, fontSize, isSelf) {
+      const dpr = this.dpr || 1;
+      const font = `600 ${fontSize}px "Microsoft YaHei", "PingFang SC", sans-serif`;
+      this.ctx.font = font;
+      const textW = Math.ceil(this.ctx.measureText(text).width);
+      const padX = isSelf ? 8 : 4;
+      const padY = 5;
+      const logicalW = textW + padX * 2;
+      const logicalH = fontSize + padY * 2;
+
+      const off = document.createElement("canvas");
+      off.width = Math.max(1, Math.ceil(logicalW * dpr));
+      off.height = Math.max(1, Math.ceil(logicalH * dpr));
+      const octx = off.getContext("2d");
+      octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      octx.font = font;
+      octx.textBaseline = "top";
+      octx.lineJoin = "round";
+      octx.lineWidth = 3;
+      octx.strokeStyle = "rgba(0, 0, 0, 0.78)";
+      octx.strokeText(text, padX, padY);
+      octx.fillStyle = color;
+      octx.fillText(text, padX, padY);
+      if (isSelf) {
+        octx.strokeStyle = "#ff5d8f";
+        octx.lineWidth = 1.5;
+        octx.strokeRect(2, 2, logicalW - 4, logicalH - 4);
+      }
+      off.logicalW = logicalW;
+      off.logicalH = logicalH;
+      return off;
     }
 
     _spawn(dm) {
@@ -136,8 +279,8 @@
       const usableH = Math.max(lineH * 2, this.h * this.areaRatio);
       const maxTracks = Math.max(2, Math.floor(usableH / lineH));
 
-      this.ctx.font = `600 ${fontSize}px "Microsoft YaHei", "PingFang SC", sans-serif`;
-      const textW = this.ctx.measureText(dm.text).width;
+      const sprite = this._makeSprite(dm.text, color, fontSize, Boolean(dm.isSelf));
+      const textW = sprite.logicalW;
 
       let chosenTrack = -1;
       if (mode === 1) {
@@ -169,8 +312,9 @@
           mode: 1,
           fontSize,
           width: textW,
+          sprite,
           x: this.w + 8,
-          y: 12 + chosenTrack * lineH + fontSize,
+          y: 8 + chosenTrack * lineH,
           baseSpeed,
           track: chosenTrack,
           isSelf: Boolean(dm.isSelf),
@@ -186,14 +330,15 @@
         if (chosenTrack === -1) return;
         const y =
           mode === 5
-            ? 14 + chosenTrack * lineH + fontSize
-            : this.h - 48 - chosenTrack * lineH;
+            ? 10 + chosenTrack * lineH
+            : this.h - 48 - chosenTrack * lineH - fontSize;
         this.active.push({
           text: dm.text,
           color,
           mode,
           fontSize,
           width: textW,
+          sprite,
           x: (this.w - textW) / 2,
           y,
           ttl: 3.6,
@@ -204,35 +349,59 @@
     }
 
     start() {
+      if (this.rafId !== null) return;
       const tick = (ts) => {
-        this.rafId = requestAnimationFrame(tick);
+        if (!this.enabled) {
+          this.rafId = null;
+          this._clearAndHide();
+          return;
+        }
+
         const dt = this.lastFrame ? Math.min(0.08, (ts - this.lastFrame) / 1000) : 0.016;
         this.lastFrame = ts;
 
-        if (!this.w || !this.h) this.resize();
-        if (!this.w || !this.h) return;
+        const playing = Boolean(this.video && !this.video.paused && !this.video.ended);
+        const nowT = this.video ? (this.video.currentTime || 0) : 0;
 
-        this.ctx.clearRect(0, 0, this.w, this.h);
-        if (!this.enabled) return;
+        // Auto-resync when looping short video restarts from 0
+        if (playing && nowT + 0.6 < this.lastVideoTime) {
+          this.resync();
+        }
+        this.lastVideoTime = nowT;
 
-        const playing = !this.video.paused && !this.video.ended;
-        const nowT = this.video.currentTime || 0;
-
-        if (playing) {
-          let spawnedThisFrame = 0;
-          while (this.cursor < this.items.length && this.items[this.cursor].time <= nowT) {
-            const dm = this.items[this.cursor++];
-            if (nowT - dm.time <= 1.2 && spawnedThisFrame < 6) {
-              this._spawn(dm);
-              spawnedThisFrame++;
+        if (playing && this.items.length > 0) {
+          if (!this.w || !this.h) this.resize();
+          if (this.w && this.h) {
+            let spawnedThisFrame = 0;
+            while (this.cursor < this.items.length && this.items[this.cursor].time <= nowT) {
+              const dm = this.items[this.cursor++];
+              if (nowT - dm.time <= 1.2 && spawnedThisFrame < 6) {
+                this._spawn(dm);
+                spawnedThisFrame++;
+              }
             }
           }
         }
 
+        if (this.active.length === 0) {
+          this._clearAndHide();
+          if (!playing || this.items.length === 0) {
+            this.rafId = null;
+            this.lastFrame = 0;
+            return;
+          }
+          this.rafId = requestAnimationFrame(tick);
+          return;
+        }
+
+        if (this.canvas.style.visibility !== "visible") {
+          this.canvas.style.visibility = "visible";
+        }
+
         const ctx = this.ctx;
+        ctx.clearRect(0, 0, this.w, this.h);
         ctx.save();
         ctx.globalAlpha = this.opacity;
-        ctx.textBaseline = "alphabetic";
 
         const nextActive = [];
         for (const a of this.active) {
@@ -245,24 +414,22 @@
               if (a.ttl <= 0) continue;
             }
           }
-
-          ctx.font = `600 ${a.fontSize}px "Microsoft YaHei", "PingFang SC", sans-serif`;
-          ctx.lineWidth = 3;
-          ctx.strokeStyle = "rgba(0, 0, 0, 0.75)";
-          ctx.strokeText(a.text, a.x, a.y);
-          ctx.fillStyle = a.color;
-          ctx.fillText(a.text, a.x, a.y);
-
-          if (a.isSelf) {
-            ctx.strokeStyle = "#ff5d8f";
-            ctx.lineWidth = 1.5;
-            ctx.strokeRect(a.x - 4, a.y - a.fontSize + 2, a.width + 8, a.fontSize + 4);
-          }
-
+          ctx.drawImage(a.sprite, Math.round(a.x), Math.round(a.y), a.sprite.logicalW, a.sprite.logicalH);
           nextActive.push(a);
         }
         this.active = nextActive;
         ctx.restore();
+        this.hasDrawn = nextActive.length > 0;
+
+        if (nextActive.length === 0) {
+          this._clearAndHide();
+        }
+        if (!playing && nextActive.length === 0) {
+          this.rafId = null;
+          this.lastFrame = 0;
+          return;
+        }
+        this.rafId = requestAnimationFrame(tick);
       };
       this.rafId = requestAnimationFrame(tick);
     }

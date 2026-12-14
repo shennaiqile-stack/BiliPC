@@ -83,11 +83,13 @@
     prevView: "feed",
     loggedIn: false,
     user: null,
-    appVersion: "1.0.4",
+    appVersion: "1.0.5",
+    imgOrigin: "",
     updateInfo: null,
     updatePollTimer: null,
     updateBusy: false,
     quality: Number(localStorage.getItem("bili_qn") || 80),
+    hiResCodecOrder: "13,12,7", // auto-calibrated via MediaCapabilities at startup for 4K 120fps HW decode
     theme: localStorage.getItem("bili_theme") || "dark",
     upscaleMode: localStorage.getItem("bili_upscale") || "off",
     upscaleSplit: false,
@@ -114,6 +116,9 @@
     spaceDynOffset: "",
     spaceDynHasMore: false,
     spaceVideoItems: [],
+    spaceVideoCursor: "",
+    spaceVideoHasMore: false,
+    spaceCardName: "",
     searchKeyword: "",
     searchPage: 1,
     searchType: "all",
@@ -256,13 +261,83 @@
     const dp = dashPlayers.get(videoEl);
     if (dp) {
       try {
+        dp.attachSource(null);
+      } catch {}
+      try {
         dp.reset();
       } catch {}
       dashPlayers.delete(videoEl);
     }
   }
 
-  function setMediaSource(videoEl, audioEl, playData, resumeTime = 0, autoplay = true) {
+  async function detectHardware4k120Codecs() {
+    const mseOk = (mime) => {
+      try {
+        return typeof MediaSource !== "undefined" && MediaSource.isTypeSupported(mime);
+      } catch {
+        return false;
+      }
+    };
+    const probe = async (mime) => {
+      if (!mseOk(mime)) return { supported: false, powerEfficient: false };
+      if (!navigator.mediaCapabilities?.decodingInfo) {
+        return { supported: true, powerEfficient: false };
+      }
+      try {
+        const res = await navigator.mediaCapabilities.decodingInfo({
+          type: "media-source",
+          video: {
+            contentType: mime,
+            width: 3840,
+            height: 2160,
+            bitrate: 15000000,
+            framerate: 120,
+          },
+        });
+        return { supported: Boolean(res.supported), powerEfficient: Boolean(res.powerEfficient) };
+      } catch {
+        return { supported: true, powerEfficient: false };
+      }
+    };
+
+    const [av1, hevc1, hevc2, avc] = await Promise.all([
+      probe('video/mp4; codecs="av01.0.14M.08.0.110.01.01.01.0"'),
+      probe('video/mp4; codecs="hev1.1.6.L156.90"'),
+      probe('video/mp4; codecs="hvc1.1.6.L156.90"'),
+      probe('video/mp4; codecs="avc1.640034"'),
+    ]);
+    const hevc = {
+      supported: hevc1.supported || hevc2.supported,
+      powerEfficient: hevc1.powerEfficient || hevc2.powerEfficient,
+    };
+
+    // Prioritize hardware-accelerated 4K 120fps codecs (HEVC/AV1 use half the bitrate of AVC & avoid H.264 Level 6.0 limits)
+    const cands = [
+      { id: 12, ...hevc, prio: 0 },
+      { id: 13, ...av1, prio: 1 },
+      { id: 7, ...avc, prio: 2 },
+    ].filter((c) => c.supported);
+
+    cands.sort((a, b) => {
+      if (a.powerEfficient !== b.powerEfficient) return a.powerEfficient ? -1 : 1;
+      return a.prio - b.prio;
+    });
+    const order = cands.map((c) => c.id);
+    if (!order.includes(7)) order.push(7);
+    state.hiResCodecOrder = order.join(",");
+  }
+
+  function buildPlayUrl(aid, cid, qn, extra = "") {
+    const codecsParam = state.hiResCodecOrder ? `&codecs=${encodeURIComponent(state.hiResCodecOrder)}` : "";
+    return `/api/playurl?aid=${encodeURIComponent(aid)}&cid=${encodeURIComponent(cid || "")}&qn=${encodeURIComponent(qn)}${codecsParam}${extra}`;
+  }
+
+  let mediaGenSeq = 0;
+
+  function setMediaSource(videoEl, audioEl, playData, resumeTime = 0, autoplay = true, isStandby = false, excludedCodecs = []) {
+    const myGen = String(++mediaGenSeq);
+    videoEl.dataset.mediaGen = myGen;
+    videoEl._playMeta = playData || null;
     destroyDashPlayer(videoEl);
     if (audioEl) {
       delete audioEl.dataset.active;
@@ -276,20 +351,56 @@
 
     if (playData?.mode === "dash" && mpdUrl && window.dashjs) {
       const player = window.dashjs.MediaPlayer().create();
+      const isHiSpec = Number(playData.quality || 0) >= 120 || Number(playData.fps || 0) >= 90;
       player.updateSettings({
         debug: { logLevel: 0 },
         streaming: {
-          buffer: { fastSwitchEnabled: true, bufferTimeAtTopQuality: 15 },
+          buffer: isStandby
+            ? { fastSwitchEnabled: true, bufferTimeAtTopQuality: 4, stableBufferTime: 4, bufferToKeep: 4 }
+            : isHiSpec
+              ? { fastSwitchEnabled: true, bufferTimeAtTopQuality: 20, stableBufferTime: 16 }
+              : { fastSwitchEnabled: true, bufferTimeAtTopQuality: 14, stableBufferTime: 12 },
         },
       });
       let fellBack = false;
       player.on(window.dashjs.MediaPlayer.events.ERROR, async () => {
-        if (fellBack || !playData.aid) return;
+        if (fellBack || !playData.aid || videoEl.dataset.mediaGen !== myGen) return;
         fellBack = true;
+        if (isStandby) {
+          // Don't burn connections retrying standby errors; discard cleanly
+          destroyDashPlayer(videoEl);
+          if (videoEl === standbyStoryVideo) {
+            standbyStoryAid = "";
+            standbyStoryQn = 0;
+          }
+          return;
+        }
+        const curPos = Math.max(resumeTime, videoEl.currentTime || 0);
         destroyDashPlayer(videoEl);
+        // Smart codec/CDN failover: try alternate codecs (e.g. AV1 -> HEVC -> AVC) at the SAME 4K 120fps quality before downgrading!
+        const nextExcluded = Array.isArray(excludedCodecs) ? [...excludedCodecs] : [];
+        if (playData.codecid && !nextExcluded.includes(playData.codecid)) {
+          nextExcluded.push(playData.codecid);
+        }
+        if (nextExcluded.length <= 2) {
+          const exParam = nextExcluded.length ? `&exclude_codecs=${encodeURIComponent(nextExcluded.join(","))}` : "";
+          const retryRes = await apiGet(buildPlayUrl(playData.aid, playData.cid, state.quality, exParam));
+          if (videoEl.dataset.mediaGen !== myGen) return;
+          if (retryRes.code === 0 && retryRes.data?.mode === "dash" && retryRes.data?.mpd_url) {
+            if (retryRes.data.mpd_key !== playData.mpd_key || nextExcluded.length === 1) {
+              if (videoEl === $("mainVideo")) populateQualitySelect($("playerQualitySelect"), retryRes.data);
+              else if (videoEl === activeStoryVideo) populateQualitySelect($("storyQualitySelect"), retryRes.data);
+              setMediaSource(videoEl, audioEl, retryRes.data, curPos, autoplay, false, nextExcluded);
+              return;
+            }
+          }
+        }
         const fb = await apiGet(`/api/playurl?aid=${playData.aid}&cid=${playData.cid || ""}&qn=80&force_mp4=1`);
+        if (videoEl.dataset.mediaGen !== myGen) return;
         if (fb.code === 0 && fb.data?.url) {
-          setMediaSource(videoEl, audioEl, fb.data, resumeTime, autoplay);
+          if (videoEl === $("mainVideo")) populateQualitySelect($("playerQualitySelect"), fb.data);
+          else if (videoEl === activeStoryVideo) populateQualitySelect($("storyQualitySelect"), fb.data);
+          setMediaSource(videoEl, audioEl, fb.data, curPos, autoplay, false, [7, 12, 13]);
         }
       });
       const srcWithTime = resumeTime > 0.3 ? `${mpdUrl}#t=${Math.floor(resumeTime)}` : mpdUrl;
@@ -303,6 +414,7 @@
     if (resumeTime > 0.3) {
       const onMeta = () => {
         videoEl.removeEventListener("loadedmetadata", onMeta);
+        if (videoEl.dataset.mediaGen !== myGen) return;
         try {
           videoEl.currentTime = Math.min(resumeTime, Math.max(0, (videoEl.duration || resumeTime) - 0.5));
         } catch {}
@@ -345,6 +457,7 @@
     const acceptQ = playData.accept_quality || [];
     const acceptD = playData.accept_description || [];
     const availSet = new Set((playData.available_qualities || []).map(Number));
+    const qFpsMap = playData.quality_fps || {};
     const currentQ = Number(playData.quality || state.quality);
 
     if (acceptQ.length === 0) {
@@ -355,7 +468,13 @@
     selectEl.innerHTML = acceptQ
       .map((q, idx) => {
         const qNum = Number(q);
-        const label = acceptD[idx] || QN_LABELS[qNum] || `${qNum}P`;
+        let label = acceptD[idx] || QN_LABELS[qNum] || `${qNum}P`;
+        const tierFps = Number(qFpsMap[String(qNum)] || 0);
+        if (tierFps >= 120 && !label.includes("120")) {
+          label = `${label} 120帧`;
+        } else if (tierFps >= 60 && qNum >= 120 && !label.includes("60")) {
+          label = `${label} 60帧`;
+        }
         const unlocked = availSet.size === 0 || availSet.has(qNum);
         const suffix = unlocked ? "" : (state.loggedIn ? " (大会员)" : " (需登录)");
         return `<option value="${qNum}" ${qNum === currentQ ? "selected" : ""}>${escapeHtml(label + suffix)}</option>`;
@@ -373,7 +492,7 @@
     if (thumb && fixed.includes("hdslb.com") && !fixed.includes("@")) {
       fixed += thumb;
     }
-    return `/proxy/img?url=${encodeURIComponent(fixed)}`;
+    return `${state.imgOrigin || ""}/proxy/img?url=${encodeURIComponent(fixed)}`;
   }
 
   function proxyVideo(url) {
@@ -431,6 +550,65 @@
     "toastContainer",
   ];
 
+  let appFullscreenEl = null;
+
+  function notifyAppFullscreenChange() {
+    syncFullscreenOverlays();
+    document.dispatchEvent(new CustomEvent("appfullscreenchange"));
+    const doResizeAll = () => {
+      if (mainDanmaku) mainDanmaku.resize();
+      if (storyDanmaku) storyDanmaku.resize();
+      if (liveDanmaku) liveDanmaku.resize();
+      if (mainUpscaler) mainUpscaler.resize();
+      if (storyUpscaler) storyUpscaler.resize();
+      if (liveUpscaler) liveUpscaler.resize();
+    };
+    setTimeout(doResizeAll, 60);
+    setTimeout(doResizeAll, 260);
+  }
+
+  async function enterAppFullscreen(el) {
+    if (!el) return;
+    if (appFullscreenEl && appFullscreenEl !== el) {
+      appFullscreenEl.classList.remove("app-fullscreen");
+    }
+    appFullscreenEl = el;
+    el.classList.add("app-fullscreen");
+    document.body.classList.add("is-app-fullscreen");
+    notifyAppFullscreenChange();
+    const res = await apiPost("/api/window/fullscreen", { enabled: true }).catch(() => null);
+    if (!res || res.code !== 0 || !res.data?.supported) {
+      // Fallback only if not on Windows native host
+      el.requestFullscreen?.().catch(() => {});
+    }
+    notifyAppFullscreenChange();
+  }
+
+  async function exitAppFullscreen() {
+    const hadAppFs = Boolean(appFullscreenEl);
+    if (appFullscreenEl) {
+      appFullscreenEl.classList.remove("app-fullscreen");
+      appFullscreenEl = null;
+    }
+    document.body.classList.remove("is-app-fullscreen");
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    }
+    if (hadAppFs) {
+      await apiPost("/api/window/fullscreen", { enabled: false }).catch(() => {});
+      notifyAppFullscreenChange();
+    }
+  }
+
+  function toggleStageFullscreen(el) {
+    if (!el) return;
+    if (appFullscreenEl || document.fullscreenElement) {
+      exitAppFullscreen();
+    } else {
+      enterAppFullscreen(el);
+    }
+  }
+
   function syncFullscreenOverlays() {
     const host = document.fullscreenElement || document.body;
     for (const id of FULLSCREEN_OVERLAY_IDS) {
@@ -448,8 +626,7 @@
     el.textContent = msg;
     $("toastContainer").appendChild(el);
     setTimeout(() => {
-      el.style.opacity = "0";
-      el.style.transition = "opacity 0.25s";
+      el.classList.add("leaving");
       setTimeout(() => el.remove(), 260);
     }, 2400);
   }
@@ -614,6 +791,7 @@
     if (res.code !== 0) return;
     state.loggedIn = Boolean(res.data.logged_in);
     state.user = res.data.user || null;
+    if (res.data.img_origin) state.imgOrigin = res.data.img_origin;
     if (res.data.version) {
       state.appVersion = res.data.version;
       const verEl = $("appVersionLabel");
@@ -661,6 +839,9 @@
   }
 
   function switchView(view, opts = {}) {
+    if (appFullscreenEl || document.fullscreenElement) {
+      exitAppFullscreen();
+    }
     if (state.view === "feed" && view !== "feed") {
       state.feedScrollTop = $("gridView").scrollTop || 0;
     }
@@ -675,24 +856,39 @@
 
     const isStory = view === "story";
     const isMessages = view === "messages";
+    document.querySelector(".topbar")?.classList.toggle("hidden", isStory);
     $("gridView").classList.toggle("hidden", isStory || isMessages);
     $("storyView").classList.toggle("hidden", !isStory);
     $("messagesView").classList.toggle("hidden", !isMessages);
     $("subBar").classList.add("hidden");
     $("spaceBanner").classList.add("hidden");
-    triggerAnim(isStory ? $("storyView") : (isMessages ? $("messagesView") : $("gridView")), "view-enter");
+    if (view !== "space") resetSpaceHeaderDock(false);
+    if (!isStory) {
+      triggerAnim(isMessages ? $("messagesView") : $("gridView"), "view-enter");
+    }
     if (view !== "feed") $("gridView").scrollTop = 0;
 
     if (isStory) {
       if (state.storyList.length === 0 || opts.forceReload) {
+        clearStandbyStoryVideo();
+        clearMediaSource(getStoryVideo(), $("storyAudio"));
         state.storyList = [];
         state.storyIndex = 0;
         state.storyDisplayId = 1;
         loadStoryBatch(opts.seedAid || "0", true, opts.seedItem || null);
       } else {
         const sv = getStoryVideo();
-        if (sv && (sv.src || dashPlayers.has(sv))) sv.play().catch(() => {});
-        else playCurrentStory();
+        if (sv && (sv.src || dashPlayers.has(sv))) {
+          sv.play().catch(() => {});
+          if (storyDanmaku) {
+            requestAnimationFrame(() => {
+              storyDanmaku.resize();
+              storyDanmaku._ensureRunning?.();
+            });
+          }
+        } else {
+          playCurrentStory();
+        }
       }
       syncUpscalerUI();
     } else if (isMessages) {
@@ -729,6 +925,7 @@
 
   function openUpSpace(mid) {
     if (!mid) return;
+    if (appFullscreenEl || document.fullscreenElement) exitAppFullscreen();
     if (state.view !== "space") state.prevView = state.view;
     if (state.playerOpen) closePlayer();
     if (state.liveOpen) closeLivePlayer();
@@ -1371,6 +1568,7 @@
   }
 
   function closeLivePlayer() {
+    if (appFullscreenEl === $("liveVideoStage") || document.fullscreenElement) exitAppFullscreen();
     state.liveOpen = false;
     stopLivePlayback();
     $("liveOverlay").classList.add("hidden");
@@ -1435,7 +1633,66 @@
     state.favPage += 1;
   }
 
+  let spaceCollapsed = false;
+  let spaceLastScrollTop = 0;
+  let spaceToggleLockUntil = 0;
+
+  function setSpaceCollapsed(collapsed) {
+    const dock = $("spaceHeaderDock");
+    if (!dock) return;
+    const next = Boolean(collapsed);
+    if (spaceCollapsed === next && dock.classList.contains("is-collapsed") === next) return;
+    spaceCollapsed = next;
+    spaceToggleLockUntil = performance.now() + 420;
+    dock.classList.toggle("is-collapsed", next);
+  }
+
+  function measureSpaceHeaderDock() {
+    const dock = $("spaceHeaderDock");
+    const sub = $("subBar");
+    const banner = $("spaceBanner");
+    if (!dock || !dock.classList.contains("is-space-dock")) return;
+    const fullW = Math.max(240, dock.clientWidth || 0);
+    const backBtn = $("spaceBackBtn");
+    const backW = backBtn ? backBtn.offsetWidth : 74;
+    // Compact capsule holds ONLY: left pad (12) + backBtn + gap (10) + 38px avatar + right pad (12) + borders (4)
+    const minW = Math.ceil(12 + backW + 10 + 38 + 12 + 4);
+    dock.style.setProperty("--banner-full-w", `${fullW}px`);
+    dock.style.setProperty("--banner-min-w", `${minW}px`);
+
+    let subTotal = 0;
+    if (sub && !sub.classList.contains("hidden")) {
+      const subStyle = getComputedStyle(sub);
+      subTotal = (sub.offsetHeight || 36) + (parseFloat(subStyle.marginBottom) || 20);
+      dock.style.setProperty("--subbar-shift", `${-Math.round(subTotal)}px`);
+    }
+    // Lock dock explicit height at true expanded height (including bottom spacing) so cards never tuck underneath
+    if (!spaceCollapsed && banner && !banner.classList.contains("hidden")) {
+      dock.classList.add("no-anim");
+      dock.style.removeProperty("--dock-h");
+      void dock.offsetHeight;
+      const bannerStyle = getComputedStyle(banner);
+      const bannerTotal = (banner.offsetHeight || 110) + (parseFloat(bannerStyle.marginBottom) || 24);
+      const dockPadTop = parseFloat(getComputedStyle(dock).paddingTop) || 10;
+      const exactH = Math.ceil(Math.max(dock.offsetHeight, dockPadTop + subTotal + bannerTotal));
+      if (exactH > 0) dock.style.setProperty("--dock-h", `${exactH}px`);
+      requestAnimationFrame(() => dock.classList.remove("no-anim"));
+    }
+  }
+
+  function resetSpaceHeaderDock(active) {
+    const dock = $("spaceHeaderDock");
+    if (!dock) return;
+    spaceCollapsed = false;
+    spaceLastScrollTop = 0;
+    spaceToggleLockUntil = 0;
+    dock.style.removeProperty("--dock-h");
+    dock.classList.toggle("is-space-dock", Boolean(active));
+    dock.classList.remove("is-collapsed");
+  }
+
   async function loadUpSpace(mid) {
+    resetSpaceHeaderDock(false);
     $("loadMoreWrap").classList.add("hidden");
     $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">正在加载 UP 主空间...</div>`;
     const res = await apiGet(`/api/space?mid=${encodeURIComponent(mid)}`);
@@ -1448,8 +1705,11 @@
     const banner = $("spaceBanner");
     banner.classList.remove("hidden");
     banner.innerHTML = `
-      <button class="ghost-btn" id="spaceBackBtn" title="返回上一页">← 返回</button>
-      <img class="space-avatar" src="${proxyImg(c.face)}" alt="" />
+      <button class="ghost-btn space-back-btn" id="spaceBackBtn" title="返回上一页">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+        <span>返回</span>
+      </button>
+      <img class="space-avatar" id="spaceAvatarBtn" src="${proxyImg(c.face)}" alt="" title="点击回到顶部" />
       <div class="space-info">
         <div class="space-name-row">
           <span class="space-name">${escapeHtml(c.name)}</span>
@@ -1468,6 +1728,12 @@
       </button>
     `;
     $("spaceBackBtn").onclick = () => switchView(state.prevView || "feed");
+    $("spaceAvatarBtn").onclick = () => {
+      if (spaceCollapsed || $("gridView").scrollTop > 10) {
+        $("gridView").scrollTo({ top: 0, behavior: "smooth" });
+        setSpaceCollapsed(false);
+      }
+    };
     let isFollowing = Boolean(c.following);
     $("spaceFollowBtn").onclick = async () => {
       const act = isFollowing ? 2 : 1;
@@ -1482,6 +1748,9 @@
       }
     };
     state.spaceVideoItems = res.data.items || [];
+    state.spaceVideoCursor = res.data.next_aid || "";
+    state.spaceVideoHasMore = Boolean(res.data.has_more);
+    state.spaceCardName = c.name || "UP主";
     state.spaceTab = "videos";
     state.spaceDynOffset = "";
     state.spaceDynHasMore = false;
@@ -1500,15 +1769,57 @@
         bar.querySelectorAll(".sub-pill").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         if (tab === "videos") {
-          $("loadMoreWrap").classList.add("hidden");
+          $("loadMoreWrap").classList.toggle("hidden", !state.spaceVideoHasMore);
+          $("loadMoreBtn").textContent = "加载更多投稿";
           renderCards(state.spaceVideoItems, false);
         } else {
           loadSpaceDynamics(true);
         }
+        $("gridView").scrollTop = 0;
+        spaceLastScrollTop = 0;
+        setSpaceCollapsed(false);
       };
     });
 
+    resetSpaceHeaderDock(true);
+    requestAnimationFrame(() => measureSpaceHeaderDock());
+    setTimeout(() => {
+      if (state.view === "space") measureSpaceHeaderDock();
+    }, 180);
+    $("loadMoreWrap").classList.toggle("hidden", !state.spaceVideoHasMore);
+    $("loadMoreBtn").textContent = "加载更多投稿";
     renderCards(state.spaceVideoItems, false);
+  }
+
+  async function loadMoreSpaceVideos() {
+    if (state.loadingGrid || !state.spaceVideoHasMore || !state.spaceMid) return;
+    state.loadingGrid = true;
+    $("loadMoreWrap").classList.remove("hidden");
+    $("loadMoreBtn").textContent = "加载中...";
+
+    const res = await apiGet(
+      `/api/space/videos?mid=${encodeURIComponent(state.spaceMid)}&aid=${encodeURIComponent(state.spaceVideoCursor)}&up_name=${encodeURIComponent(state.spaceCardName || "")}`
+    );
+    state.loadingGrid = false;
+    if (state.view !== "space" || state.spaceTab !== "videos") return;
+
+    if (res.code !== 0 || !res.data) {
+      $("loadMoreBtn").textContent = "加载更多投稿";
+      return;
+    }
+
+    const existing = new Set(state.spaceVideoItems.map((v) => String(v.aid)));
+    const incoming = (res.data.items || []).filter((v) => !existing.has(String(v.aid)));
+    if (incoming.length > 0) {
+      state.spaceVideoItems.push(...incoming);
+      renderCards(incoming, true);
+    }
+    const nextCursor = res.data.next_aid || "";
+    const stuck = !nextCursor || nextCursor === state.spaceVideoCursor;
+    state.spaceVideoCursor = nextCursor;
+    state.spaceVideoHasMore = Boolean(res.data.has_more) && !stuck;
+    $("loadMoreWrap").classList.toggle("hidden", !state.spaceVideoHasMore);
+    $("loadMoreBtn").textContent = "加载更多投稿";
   }
 
   function renderDynBodyHtml(d) {
@@ -1711,7 +2022,20 @@
     openStoryBtn.textContent = "📱 在短视频模式打开";
     openStoryBtn.onclick = () => {
       hidePopover();
-      switchView("story", { forceReload: true, seedAid: item.aid });
+      switchView("story", {
+        forceReload: true,
+        seedAid: item.aid,
+        seedItem: {
+          aid: item.aid,
+          cid: item.cid || "",
+          goto: "vertical_av",
+          title: item.title,
+          desc: "",
+          cover: item.cover,
+          owner: { mid: item.up_id || 0, name: item.up_name || "UP主", face: "" },
+          stat: { view: item.views || 0, like: 0, reply: 0, favorite: 0, share: 0 },
+        },
+      });
     };
     pop.appendChild(openStoryBtn);
 
@@ -1900,9 +2224,8 @@
     });
     host.appendChild(card);
     setTimeout(() => {
-      card.style.opacity = "0";
-      card.style.transition = "opacity 0.25s ease";
-      setTimeout(() => card.remove(), 260);
+      card.classList.add("leaving");
+      setTimeout(() => card.remove(), 270);
     }, 5500);
   }
 
@@ -1977,13 +2300,15 @@
     if (!item || !item.aid || !playData || state.view !== "story") return;
     getStoryVideo();
     if (!standbyStoryVideo) return;
+    // Never contend with active video until it has buffered ahead and is playing smoothly
+    if (activeStoryVideo && (activeStoryVideo.readyState < 3 || activeStoryVideo.paused)) return;
     if (standbyStoryAid === item.aid && standbyStoryQn === state.quality) return;
     standbyStoryAid = item.aid;
     standbyStoryQn = state.quality;
     standbyStoryVideo.muted = true;
     standbyStoryVideo.loop = !state.storyAutoNext;
-    standbyStoryVideo.poster = item.cover ? proxyImg(item.cover) : "";
-    setMediaSource(standbyStoryVideo, null, playData, 0, false);
+    standbyStoryVideo.poster = item.cover ? proxyImg(item.cover, "@540w_960h_1c.webp") : "";
+    setMediaSource(standbyStoryVideo, null, playData, 0, false, true);
   }
 
   function cleanupOldPreloads() {
@@ -2020,20 +2345,18 @@
       };
       storyPreloadCache.set(item.aid, entry);
 
-      // Preload cover & avatar images
+      // Preload cover & avatar thumbnails (exact URLs used by stage & previews)
       if (item.cover) {
         const img = new Image();
-        img.src = proxyImg(item.cover);
+        img.src = proxyImg(item.cover, "@540w_960h_1c.webp");
       }
       if (item.owner?.face) {
         const img2 = new Image();
-        img2.src = proxyImg(item.owner.face);
+        img2.src = proxyImg(item.owner.face, "@96w_96h_1c.webp");
       }
 
       entry.promise = (async () => {
-        const playRes = await apiGet(
-          `/api/playurl?aid=${item.aid}&cid=${item.cid || ""}&qn=${state.quality}`
-        );
+        const playRes = await apiGet(buildPlayUrl(item.aid, item.cid, state.quality));
         if (playRes.code === 0 && playRes.data?.url) {
           entry.playData = playRes.data;
           entry.playUrl = proxyVideo(playRes.data.url);
@@ -2083,12 +2406,12 @@
     preloadTimers.forEach((t) => clearTimeout(t));
     preloadTimers = [];
 
-    // Stagger preloading the next 3 vertical videos (0ms / 350ms / 700ms) to avoid Bilibili rate-limits
+    // Stagger preloading the next 3 vertical videos (0ms / 900ms / 1800ms) so active playback stays silky smooth
     for (let offset = 1; offset <= 3; offset++) {
       const idx = state.storyIndex + offset;
       if (idx < state.storyList.length) {
         const targetItem = state.storyList[idx];
-        const delay = (offset - 1) * 350;
+        const delay = (offset - 1) * 900;
         if (delay === 0) {
           preloadStoryItem(targetItem, true);
         } else {
@@ -2107,41 +2430,94 @@
     }
   }
 
-  async function loadStoryBatch(seedAid = "0", playFirst = false, seedItem = null) {
-    if (state.storyFetching) return;
-    state.storyFetching = true;
-    if (playFirst) $("storyLoading").classList.remove("hidden");
+  let storyBatchSeq = 0;
 
+  async function loadStoryBatch(seedAid = "0", playFirst = false, seedItem = null) {
+    if (state.storyFetching && !playFirst) return;
+    const myBatchSeq = ++storyBatchSeq;
+    const immediateSeed = Boolean(playFirst && seedItem && seedItem.aid);
+
+    if (immediateSeed) {
+      // Play the clicked Home-feed short video IMMEDIATELY instead of blocking on /api/story!
+      state.storyList = [seedItem];
+      state.storyIndex = 0;
+      updateStoryCounter();
+      playCurrentStory();
+      // Give /api/playurl a 140ms head start on HTTP/1.1 connections before fetching the rest of the queue
+      await new Promise((r) => setTimeout(r, 140));
+      if (myBatchSeq !== storyBatchSeq || state.view !== "story") return;
+    } else if (playFirst) {
+      $("storyLoading").classList.remove("hidden");
+    }
+
+    state.storyFetching = true;
     const res = await apiGet(
       `/api/story?aid=${encodeURIComponent(seedAid)}&display_id=${state.storyDisplayId}&pull=1`
     );
     state.storyFetching = false;
+    if (myBatchSeq !== storyBatchSeq) return;
     state.storyDisplayId += 1;
 
     if (res.code !== 0) {
-      $("storyLoading").classList.add("hidden");
-      toast(`短视频流加载失败: ${res.message || res.code}`);
+      if (!immediateSeed) {
+        $("storyLoading").classList.add("hidden");
+        toast(`短视频流加载失败: ${res.message || res.code}`);
+      }
       return;
     }
 
+    const rawIncoming = res.data.items || [];
+    if (immediateSeed && state.storyList[0]?.aid === seedItem.aid) {
+      // Enrich seedItem with full metadata (avatar, fans, desc, like/reply/fav/share) if returned by Story API
+      const matched = rawIncoming.find((s) => s.aid === seedItem.aid);
+      if (matched) {
+        const cur0 = state.storyList[0];
+        cur0.desc = matched.desc || cur0.desc;
+        cur0.cid = cur0.cid || matched.cid || "";
+        if (matched.owner) {
+          cur0.owner = {
+            mid: matched.owner.mid || cur0.owner?.mid || 0,
+            name: matched.owner.name || cur0.owner?.name || "UP主",
+            face: matched.owner.face || cur0.owner?.face || "",
+            fans: matched.owner.fans || cur0.owner?.fans || 0,
+          };
+        }
+        if (matched.stat) cur0.stat = matched.stat;
+        if (state.view === "story" && state.storyIndex === 0) {
+          if (cur0.owner?.face) $("storyUpAvatar").src = proxyImg(cur0.owner.face, "@96w_96h_1c.webp");
+          $("storyUpName").textContent = `@${cur0.owner?.name || "UP主"}`;
+          $("storyUpSub").textContent = cur0.owner?.fans
+            ? `粉丝 ${fmtNum(cur0.owner.fans)} · 播放 ${fmtNum(cur0.stat?.view)}`
+            : `播放 ${fmtNum(cur0.stat?.view)}`;
+          const cleanDesc = (cur0.desc || "").trim();
+          $("storyDesc").textContent = cleanDesc === "-" ? "" : cleanDesc;
+          $("storyLikeNum").textContent = fmtNum(cur0.stat?.like || 0);
+          $("storyReplyNum").textContent = fmtNum(cur0.stat?.reply || 0);
+          $("storyFavNum").textContent = cur0.stat?.favorite ? fmtNum(cur0.stat.favorite) : "收藏";
+          $("storyShareNum").textContent = cur0.stat?.share ? fmtNum(cur0.stat.share) : "分享";
+        }
+      }
+    }
+
     const existingAids = new Set(state.storyList.map((s) => s.aid));
-    const incoming = (res.data.items || []).filter((s) => !existingAids.has(s.aid));
-    if (playFirst && seedItem && seedItem.aid && (!incoming.length || incoming[0].aid !== seedItem.aid)) {
+    const incoming = rawIncoming.filter((s) => !existingAids.has(s.aid));
+    if (playFirst && !immediateSeed && seedItem && seedItem.aid && (!incoming.length || incoming[0].aid !== seedItem.aid)) {
       const filtered = incoming.filter((s) => s.aid !== seedItem.aid);
       state.storyList.push(seedItem, ...filtered);
     } else {
       state.storyList.push(...incoming);
     }
     updateStoryCounter();
+    updateStoryNeighborPreviews();
 
-    if (playFirst && state.storyList.length > 0) {
+    if (playFirst && !immediateSeed && state.storyList.length > 0) {
       state.storyIndex = 0;
       playCurrentStory();
     } else if (state.storyList.length === 0) {
       $("storyLoading").classList.add("hidden");
       $("storyTitle").textContent = "未能获取到短视频，请点击右上角换一换重试";
     } else if (state.view === "story") {
-      preloadUpcomingStories();
+      scheduleStoryPreload(false);
     }
   }
 
@@ -2157,15 +2533,89 @@
     if (a && !a.paused) a.pause();
   }
 
+  let storyPlaySeq = 0;
+  let storyWatchdogTimer = null;
+  let storyPreloadKickTimer = null;
+  let storyPreloadCleanup = null;
+  let storyStatusTimer = null;
+  let storyPendingCommentAid = "";
+
+  function scheduleStoryPreload(isPreDecodedHit = false) {
+    if (storyPreloadCleanup) {
+      storyPreloadCleanup();
+      storyPreloadCleanup = null;
+    }
+    if (storyPreloadKickTimer) {
+      clearTimeout(storyPreloadKickTimer);
+      storyPreloadKickTimer = null;
+    }
+    const curV = getStoryVideo();
+    const mySeq = storyPlaySeq;
+    const settleDelay = isPreDecodedHit ? 260 : 750;
+
+    const triggerAfterSettle = () => {
+      if (storyPreloadKickTimer) clearTimeout(storyPreloadKickTimer);
+      storyPreloadKickTimer = setTimeout(() => {
+        storyPreloadKickTimer = null;
+        if (state.view !== "story" || mySeq !== storyPlaySeq) return;
+        const vNow = getStoryVideo();
+        if (vNow && vNow.readyState >= 2) {
+          preloadUpcomingStories();
+        }
+      }, settleDelay);
+    };
+
+    if (curV && curV.readyState >= 3 && !curV.paused) {
+      triggerAfterSettle();
+      return;
+    }
+
+    // Wait until current video is genuinely playing smoothly before starting background prefetch & 2nd decoder
+    let kicked = false;
+    const onPlaying = () => {
+      if (kicked || state.view !== "story" || mySeq !== storyPlaySeq) return;
+      kicked = true;
+      if (curV) curV.removeEventListener("playing", onPlaying);
+      storyPreloadCleanup = null;
+      triggerAfterSettle();
+    };
+    if (curV) {
+      curV.addEventListener("playing", onPlaying, { once: true });
+      storyPreloadCleanup = () => curV.removeEventListener("playing", onPlaying);
+    }
+    storyPreloadKickTimer = setTimeout(() => {
+      if (kicked || state.view !== "story" || mySeq !== storyPlaySeq) return;
+      kicked = true;
+      if (curV) curV.removeEventListener("playing", onPlaying);
+      storyPreloadCleanup = null;
+      if (curV && curV.readyState >= 2) preloadUpcomingStories();
+    }, 4000);
+  }
+
   async function playCurrentStory() {
     const item = state.storyList[state.storyIndex];
     if (!item) return;
+    const mySeq = ++storyPlaySeq;
+    if (storyWatchdogTimer) {
+      clearTimeout(storyWatchdogTimer);
+      storyWatchdogTimer = null;
+    }
+    if (storyPreloadKickTimer) {
+      clearTimeout(storyPreloadKickTimer);
+      storyPreloadKickTimer = null;
+    }
+    if (storyStatusTimer) {
+      clearTimeout(storyStatusTimer);
+      storyStatusTimer = null;
+    }
+    preloadTimers.forEach((t) => clearTimeout(t));
+    preloadTimers = [];
 
     updateStoryCounter();
     updateStoryNeighborPreviews();
     if (storyDanmaku) storyDanmaku.clear();
-    $("storyBackdrop").style.backgroundImage = `url("${proxyImg(item.cover)}")`;
-    $("storyUpAvatar").src = proxyImg(item.owner?.face || item.cover);
+    $("storyBackdrop").style.backgroundImage = `url("${proxyImg(item.cover, "@200w_356h_1c.webp")}")`;
+    $("storyUpAvatar").src = proxyImg(item.owner?.face || item.cover, "@96w_96h_1c.webp");
     $("storyUpName").textContent = `@${item.owner?.name || "UP主"}`;
     $("storyUpSub").textContent = item.owner?.fans
       ? `粉丝 ${fmtNum(item.owner.fans)} · 播放 ${fmtNum(item.stat?.view)}`
@@ -2191,9 +2641,18 @@
     $("storyFollowBtn").classList.remove("following");
     $("storyFollowBtn").textContent = "+";
 
+    // Only promote standby video when it has genuinely decoded at least the first frame (readyState >= 2)
     const preDecodedHit = Boolean(
-      standbyStoryVideo && standbyStoryAid === item.aid && standbyStoryQn === state.quality
+      standbyStoryVideo &&
+      standbyStoryAid === item.aid &&
+      standbyStoryQn === state.quality &&
+      standbyStoryVideo.readyState >= 2
     );
+
+    // If standby is NOT ready for this video, immediately tear down standby to free all HTTP connections!
+    if (!preDecodedHit) {
+      clearStandbyStoryVideo();
+    }
 
     // Ensure current item metadata is loaded (instant if already in preload cache!)
     let entry = storyPreloadCache.get(item.aid);
@@ -2206,27 +2665,27 @@
     }
 
     if (entry.promise) await entry.promise;
-    if (state.view !== "story" || state.storyList[state.storyIndex]?.aid !== item.aid) return;
+    if (mySeq !== storyPlaySeq || state.view !== "story" || state.storyList[state.storyIndex]?.aid !== item.aid) return;
 
-    // Populate comments immediately from cache
+    // Defer fetching comments while drawer is closed so comment avatars/emotes never contend with video startup
+    const drawerHidden = $("storyCommentDrawer")?.classList.contains("hidden");
     if (entry.commentsRes && entry.commentsRes.code === 0) {
+      storyPendingCommentAid = "";
       $("storyCommentCount").textContent = `共 ${fmtNum(entry.commentsRes.data.total)} 条`;
       renderCommentsInto($("storyCommentList"), entry.commentsRes.data.replies || [], item.aid, "story");
-    } else {
+    } else if (!drawerHidden) {
+      storyPendingCommentAid = "";
       loadStoryComments(item.aid);
+    } else {
+      storyPendingCommentAid = item.aid;
+      $("storyCommentList").innerHTML = `<div class="empty-tip">打开评论区加载评论</div>`;
+      $("storyCommentCount").textContent = "";
     }
 
     if (!entry.playUrl) {
       $("storyLoading").classList.add("hidden");
       toast("视频流获取失败，请尝试切换下一条");
       return;
-    }
-
-    // Load danmaku immediately from cache (or fetch if still pending)
-    if (entry.danmakuItems) {
-      if (storyDanmaku) storyDanmaku.load(entry.danmakuItems);
-    } else if (entry.cid) {
-      loadDanmakuInto(entry.cid, storyDanmaku);
     }
 
     if (entry.playData) populateQualitySelect($("storyQualitySelect"), entry.playData);
@@ -2245,26 +2704,67 @@
       clearMediaSource(standbyStoryVideo, null);
 
       video = activeStoryVideo;
-      if (storyDanmaku) storyDanmaku.setVideo(video);
+      const promotedDp = dashPlayers.get(video);
+      if (promotedDp) {
+        try {
+          promotedDp.updateSettings({
+            streaming: { buffer: { bufferTimeAtTopQuality: 14, stableBufferTime: 12 } },
+          });
+        } catch {}
+      }
+      if (storyDanmaku) {
+        storyDanmaku.setVideo(video);
+        storyDanmaku.resize();
+      }
       if (storyUpscaler) storyUpscaler.setVideo(video);
       video.loop = !state.storyAutoNext;
       video.muted = state.storyMuted;
       video.playbackRate = state.storySpeeds[state.storySpeedIdx];
-      if (video.readyState >= 2) {
-        $("storyLoading").classList.add("hidden");
+      $("storyLoading").classList.add("hidden");
+      if (promotedDp) {
+        try { promotedDp.play(); } catch {}
       }
       video.play().catch(() => {});
     } else {
-      video.poster = item.cover ? proxyImg(item.cover) : "";
+      if (storyDanmaku) {
+        storyDanmaku.setVideo(video);
+        storyDanmaku.resize();
+      }
+      video.poster = item.cover ? proxyImg(item.cover, "@540w_960h_1c.webp") : "";
       video.loop = !state.storyAutoNext;
       video.muted = state.storyMuted;
       video.playbackRate = state.storySpeeds[state.storySpeedIdx];
-      setMediaSource(video, $("storyAudio"), entry.playData || { mode: "mp4", url: entry.playUrl }, 0, true);
+      setMediaSource(video, $("storyAudio"), entry.playData || { mode: "mp4", url: entry.playUrl }, 0, true, false);
     }
 
-    // Standby slot is now free: immediately preload & pre-decode next 3 videos
-    preloadUpcomingStories();
-    loadStoryUserStatus(item.aid, state.storyUpMid);
+    // Load danmaku AFTER binding storyDanmaku to the active video slot (with sequence guard against stale swipes)
+    if (entry.danmakuItems) {
+      if (storyDanmaku) storyDanmaku.load(entry.danmakuItems);
+    } else if (entry.cid) {
+      loadDanmakuInto(entry.cid, storyDanmaku, null, () => mySeq === storyPlaySeq && state.view === "story");
+    }
+
+    // Watchdog: if DASH stalls for >4.5s without rendering a frame, automatically fallback to MP4!
+    storyWatchdogTimer = setTimeout(async () => {
+      if (mySeq !== storyPlaySeq || state.view !== "story") return;
+      const curV = getStoryVideo();
+      if (curV && curV.readyState < 2 && entry.playData?.mode === "dash") {
+        const fb = await apiGet(`/api/playurl?aid=${item.aid}&cid=${entry.cid || item.cid || ""}&qn=80&force_mp4=1`);
+        if (mySeq !== storyPlaySeq || state.view !== "story") return;
+        if (fb.code === 0 && fb.data?.url) {
+          populateQualitySelect($("storyQualitySelect"), fb.data);
+          setMediaSource(getStoryVideo(), $("storyAudio"), fb.data, 0, true, false, true);
+        }
+      }
+    }, 4500);
+
+    // Preload next 3 videos ONLY after active video is smoothly playing (prevents HTTP & decoder contention)
+    scheduleStoryPreload(preDecodedHit);
+    storyStatusTimer = setTimeout(() => {
+      storyStatusTimer = null;
+      if (mySeq !== storyPlaySeq || state.view !== "story") return;
+      loadStoryUserStatus(item.aid, state.storyUpMid);
+    }, preDecodedHit ? 80 : 380);
 
     startHistoryHeartbeat(() => {
       const cur = state.storyList[state.storyIndex];
@@ -2315,7 +2815,7 @@
         return;
       }
       card.style.visibility = "visible";
-      if (img) img.src = item.cover ? proxyImg(item.cover) : "";
+      if (img) img.src = item.cover ? proxyImg(item.cover, "@540w_960h_1c.webp") : "";
       if (up) up.textContent = `@${item.owner?.name || item.up_name || "UP主"}`;
       if (title) title.textContent = item.title || "";
     };
@@ -2363,9 +2863,10 @@
     }, 270);
   }
 
-  async function loadDanmakuInto(cid, engine, countEl = null) {
+  async function loadDanmakuInto(cid, engine, countEl = null, isStillCurrent = null) {
     if (!cid || !engine) return;
     const res = await apiGet(`/api/danmaku?cid=${encodeURIComponent(cid)}`);
+    if (typeof isStillCurrent === "function" && !isStillCurrent()) return;
     if (res.code === 0 && res.data) {
       engine.load(res.data.items || []);
       if (countEl) countEl.textContent = `${res.data.total || 0} 条弹幕`;
@@ -3031,7 +3532,7 @@
       loadDanmakuInto(cid, mainDanmaku, $("mainDanmakuCount"));
     }
 
-    const res = await apiGet(`/api/playurl?aid=${aid}&cid=${cid}&qn=${state.quality}`);
+    const res = await apiGet(buildPlayUrl(aid, cid, state.quality));
     if (!state.playerOpen || state.playerAid !== aid) return;
     if (res.code !== 0 || !res.data?.url) {
       $("playerLoading").classList.add("hidden");
@@ -3081,6 +3582,7 @@
   }
 
   function closePlayer() {
+    if (appFullscreenEl === $("mainVideoStage") || document.fullscreenElement) exitAppFullscreen();
     resetSteinState();
     if (state.playerAid && state.playerCid) {
       reportHistoryNow(state.playerAid, state.playerCid, $("mainVideo").currentTime || 0);
@@ -3209,6 +3711,10 @@
       btn.addEventListener("click", () => switchView(btn.dataset.view));
     });
 
+    window.addEventListener("resize", () => {
+      if (state.view === "space") measureSpaceHeaderDock();
+    });
+
     $("userCard").addEventListener("click", (e) => {
       if (e.target.closest("#logoutBtn")) return;
       if (!state.loggedIn) openLoginModal();
@@ -3306,6 +3812,29 @@
       toast("背景外观已恢复默认");
     });
 
+    // Real-time stream & rendered FPS hover tooltip on quality selectors (zero UI clutter)
+    const fpsSnapshots = new WeakMap();
+    setInterval(() => {
+      const checkPair = (videoEl, selectEl) => {
+        if (!videoEl || !selectEl || videoEl.paused || videoEl.readyState < 2) return;
+        const q = typeof videoEl.getVideoPlaybackQuality === "function" ? videoEl.getVideoPlaybackQuality() : null;
+        if (!q) return;
+        const now = performance.now();
+        const prev = fpsSnapshots.get(videoEl);
+        fpsSnapshots.set(videoEl, { t: now, total: q.totalVideoFrames, dropped: q.droppedVideoFrames });
+        if (!prev || now - prev.t < 400 || q.totalVideoFrames < prev.total) return;
+        const dt = (now - prev.t) / 1000;
+        const liveFps = ((q.totalVideoFrames - prev.total) / dt).toFixed(1);
+        const meta = videoEl._playMeta || {};
+        const resStr = videoEl.videoWidth ? `${videoEl.videoWidth}×${videoEl.videoHeight}` : "";
+        const streamFps = meta.fps ? ` · 源 ${Math.round(meta.fps)}fps` : "";
+        const codecStr = meta.codecs ? ` · ${String(meta.codecs).split(".")[0]}` : "";
+        selectEl.title = `清晰度 (${resStr}${streamFps}${codecStr} | 实时渲染 ${liveFps} fps · 丢帧 ${q.droppedVideoFrames})`;
+      };
+      if (state.playerOpen) checkPair($("mainVideo"), $("playerQualitySelect"));
+      else if (state.view === "story") checkPair(getStoryVideo(), $("storyQualitySelect"));
+    }, 1000);
+
     // In-player quality selectors (Widescreen Player & Short Video)
     $("playerQualitySelect").addEventListener("change", (e) => {
       const qn = Number(e.target.value);
@@ -3327,7 +3856,7 @@
       const curTime = getStoryVideo().currentTime || 0;
       $("storyLoading").classList.remove("hidden");
       toast(`正在切换画质: ${e.target.selectedOptions[0].textContent}`);
-      const playRes = await apiGet(`/api/playurl?aid=${item.aid}&cid=${item.cid || ""}&qn=${qn}`);
+      const playRes = await apiGet(buildPlayUrl(item.aid, item.cid, qn));
       if (state.view !== "story" || state.storyList[state.storyIndex]?.aid !== item.aid) return;
       if (playRes.code !== 0 || !playRes.data?.url) {
         $("storyLoading").classList.add("hidden");
@@ -3363,11 +3892,27 @@
       else if (state.view === "popular") loadPopular(false);
       else if (state.view === "favorites") loadFavList(false);
       else if (state.view === "search") loadSearch(false);
+      else if (state.view === "space" && state.spaceTab === "videos") loadMoreSpaceVideos();
       else if (state.view === "space" && state.spaceTab === "dynamics") loadSpaceDynamics(false);
     });
 
     $("gridView").addEventListener("scroll", () => {
       const el = $("gridView");
+      if (state.view === "space") {
+        const st = el.scrollTop || 0;
+        const delta = st - spaceLastScrollTop;
+        spaceLastScrollTop = st;
+        const canScroll = (el.scrollHeight - el.clientHeight) > 120;
+        if (st <= 12 || !canScroll) {
+          setSpaceCollapsed(false);
+        } else if (performance.now() >= spaceToggleLockUntil) {
+          if (delta > 8 && st > 36) {
+            setSpaceCollapsed(true);
+          } else if (delta < -10) {
+            setSpaceCollapsed(false);
+          }
+        }
+      }
       if (el.scrollTop + el.clientHeight >= el.scrollHeight - 280) {
         if (state.view === "feed") loadFeed(false);
         else if (state.view === "live") loadLiveRooms(false);
@@ -3375,7 +3920,8 @@
         else if (state.view === "popular") loadPopular(false);
         else if (state.view === "favorites") loadFavList(false);
         else if (state.view === "search") loadSearch(false);
-        else if (state.view === "space" && state.spaceTab === "dynamics") loadSpaceDynamics(false);
+        else if (state.view === "space" && state.spaceTab === "videos") loadMoreSpaceVideos();
+      else if (state.view === "space" && state.spaceTab === "dynamics") loadSpaceDynamics(false);
       }
     });
 
@@ -3784,14 +4330,28 @@
       $("mainVideo").playbackRate = Number(e.target.value || 1);
     });
 
-    $("playerPipBtn").addEventListener("click", async () => {
+    const toggleCustomPip = async (videoEl) => {
       try {
-        if (document.pictureInPictureElement) await document.exitPictureInPicture();
-        else await $("mainVideo").requestPictureInPicture();
+        if (document.pictureInPictureElement) {
+          await document.exitPictureInPicture();
+        } else {
+          videoEl.disablePictureInPicture = false;
+          videoEl.addEventListener(
+            "leavepictureinpicture",
+            () => {
+              videoEl.disablePictureInPicture = true;
+            },
+            { once: true }
+          );
+          await videoEl.requestPictureInPicture();
+        }
       } catch {
+        videoEl.disablePictureInPicture = true;
         toast("当前无法开启画中画");
       }
-    });
+    };
+
+    $("playerPipBtn").addEventListener("click", () => toggleCustomPip($("mainVideo")));
 
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -3908,14 +4468,7 @@
     $("liveVideo").addEventListener("playing", () => $("liveLoading").classList.add("hidden"));
     $("liveVideo").addEventListener("waiting", () => $("liveLoading").classList.remove("hidden"));
     $("liveVideo").addEventListener("canplay", () => $("liveLoading").classList.add("hidden"));
-    $("livePipBtn").addEventListener("click", async () => {
-      try {
-        if (document.pictureInPictureElement) await document.exitPictureInPicture();
-        else await $("liveVideo").requestPictureInPicture();
-      } catch {
-        toast("当前无法开启画中画");
-      }
-    });
+    $("livePipBtn").addEventListener("click", () => toggleCustomPip($("liveVideo")));
     $("liveUpAvatar").addEventListener("click", () => openUpSpace(state.liveAnchorUid));
     $("liveUpInfo").addEventListener("click", () => openUpSpace(state.liveAnchorUid));
     $("liveFollowBtn").addEventListener("click", async () => {
@@ -3979,10 +4532,11 @@
       });
     }
 
-    // Long-press left mouse button for 2.0x speed (both Widescreen Player & Short Video)
-    function bindLongPress2x(videoEl, badgeEl, ignoreBottomPx = 0) {
+    // Long-press left mouse button for 2.0x speed (bound to stage wrappers so <video> stays pointer-events: none)
+    function bindLongPress2x(surfaceEl, getVideo, badgeEl, ignoreSelector = "") {
       let holdTimer = null;
       let isHolding2x = false;
+      let heldVideo = null;
       let prevRate = 1.0;
       let suppressClickUntil = 0;
 
@@ -3991,36 +4545,38 @@
           clearTimeout(holdTimer);
           holdTimer = null;
         }
-        if (isHolding2x) {
+        if (isHolding2x && heldVideo) {
           isHolding2x = false;
-          videoEl.playbackRate = prevRate;
+          heldVideo.playbackRate = prevRate;
+          heldVideo = null;
           badgeEl.classList.add("hidden");
           suppressClickUntil = Date.now() + 260;
         }
       };
 
-      videoEl.addEventListener("mousedown", (e) => {
-        if (e.button !== 0 || videoEl.paused) return;
-        if (ignoreBottomPx > 0) {
-          const rect = videoEl.getBoundingClientRect();
-          if (e.clientY > rect.bottom - ignoreBottomPx) return;
-        }
+      surfaceEl.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        if (ignoreSelector && e.target?.closest?.(ignoreSelector)) return;
+        const videoEl = getVideo();
+        if (!videoEl || videoEl.paused) return;
         holdTimer = setTimeout(() => {
           holdTimer = null;
-          if (videoEl.paused) return;
+          const vNow = getVideo();
+          if (!vNow || vNow.paused) return;
           isHolding2x = true;
-          prevRate = videoEl.playbackRate || 1.0;
-          videoEl.playbackRate = 2.0;
+          heldVideo = vNow;
+          prevRate = vNow.playbackRate || 1.0;
+          vNow.playbackRate = 2.0;
           badgeEl.classList.remove("hidden");
         }, 240);
       });
 
       window.addEventListener("mouseup", endHold);
       window.addEventListener("blur", endHold);
-      videoEl.addEventListener("mouseleave", endHold);
+      surfaceEl.addEventListener("mouseleave", endHold);
 
       // Capture-phase click suppressor so releasing a long-press doesn't pause the video
-      videoEl.addEventListener(
+      surfaceEl.addEventListener(
         "click",
         (e) => {
           if (Date.now() < suppressClickUntil) {
@@ -4033,13 +4589,18 @@
       return endHold;
     }
 
-    bindLongPress2x($("mainVideo"), $("mainSpeedBadge"), 64);
-    const cancelHoldA = bindLongPress2x($("storyVideo"), $("storySpeedBadge"), 0);
-    const cancelHoldB = bindLongPress2x($("storyVideoAlt"), $("storySpeedBadge"), 0);
-    const cancelStoryHold2x = () => {
-      if (typeof cancelHoldA === "function") cancelHoldA();
-      if (typeof cancelHoldB === "function") cancelHoldB();
-    };
+    bindLongPress2x(
+      $("mainVideoStage"),
+      () => $("mainVideo"),
+      $("mainSpeedBadge"),
+      ".vp-controls, .stein-overlay, .stage-fs-btn, button, input, select, a"
+    );
+    const cancelStoryHold2x = bindLongPress2x(
+      $("storyVideoWrap"),
+      () => getStoryVideo(),
+      $("storySpeedBadge"),
+      ".dy-bottom-controls, .dy-action-rail, .story-settings-popover, button, input, select, a"
+    );
 
     // Mobile-style interactive vertical drag/swipe on #storyStage (mouse drag + touch swipe)
     (() => {
@@ -4135,9 +4696,10 @@
       window.addEventListener("pointerup", finishSwipe);
       window.addEventListener("pointercancel", finishSwipe);
 
-      // Suppress click on story videos right after a vertical swipe
-      for (const vSlot of storySlots) {
-        vSlot.addEventListener(
+      // Suppress click on story video wrap right after a vertical swipe
+      const storyWrap = $("storyVideoWrap");
+      if (storyWrap) {
+        storyWrap.addEventListener(
           "click",
           (e) => {
             if (Date.now() < suppressNextClickUntil) {
@@ -4151,23 +4713,21 @@
     })();
 
     let clickTimer = null;
-    for (const vSlot of storySlots) {
-      vSlot.addEventListener("click", () => {
-        if (vSlot !== activeStoryVideo) return;
-        if (clickTimer) {
-          clearTimeout(clickTimer);
+    $("storyVideoWrap")?.addEventListener("click", (e) => {
+      if (e.target?.closest?.("button, input, select, a")) return;
+      if (clickTimer) {
+        clearTimeout(clickTimer);
+        clickTimer = null;
+        triggerStoryLike();
+      } else {
+        clickTimer = setTimeout(() => {
           clickTimer = null;
-          triggerStoryLike();
-        } else {
-          clickTimer = setTimeout(() => {
-            clickTimer = null;
-            const curV = getStoryVideo();
-            if (curV.paused) curV.play().catch(() => {});
-            else curV.pause();
-          }, 210);
-        }
-      });
-    }
+          const curV = getStoryVideo();
+          if (curV.paused) curV.play().catch(() => {});
+          else curV.pause();
+        }, 210);
+      }
+    });
 
     $("storyPlayPauseBtn").addEventListener("click", () => {
       const curV = getStoryVideo();
@@ -4240,6 +4800,13 @@
       const shouldOpen = typeof force === "boolean" ? force : drawer.classList.contains("hidden");
       drawer.classList.toggle("hidden", !shouldOpen);
       $("storyCommentToggleBtn").classList.toggle("active-drawer", shouldOpen);
+      if (shouldOpen) {
+        const curItem = state.storyList[state.storyIndex];
+        if (curItem && storyPendingCommentAid === curItem.aid) {
+          storyPendingCommentAid = "";
+          loadStoryComments(curItem.aid);
+        }
+      }
       if (storyDanmaku) setTimeout(() => storyDanmaku.resize(), 60);
     };
     $("storyCommentToggleBtn").addEventListener("click", () => toggleStoryDrawer());
@@ -4370,15 +4937,6 @@
       }
     });
 
-    const toggleStageFullscreen = (el) => {
-      if (!el) return;
-      if (document.fullscreenElement) {
-        document.exitFullscreen().catch(() => {});
-      } else {
-        el.requestFullscreen().catch(() => {});
-      }
-    };
-
     const onStageDblClick = (stageEl) => (e) => {
       // Ignore double-clicks on bottom control bar, interactive overlay, or buttons
       if (e.target && e.target.closest && e.target.closest("button, select, input, .vp-controls, .stein-overlay")) return;
@@ -4508,7 +5066,8 @@
 
       // Single-click video surface toggles play/pause (220ms delay so double-click fullscreen doesn't pause)
       let mainClickTimer = null;
-      mv.addEventListener("click", () => {
+      stage.addEventListener("click", (e) => {
+        if (e.target?.closest?.(".vp-controls, .stein-overlay, .stage-fs-btn, button, input, select, a")) return;
         showControls(true);
         if (mainClickTimer) {
           clearTimeout(mainClickTimer);
@@ -4542,13 +5101,15 @@
       mv.addEventListener("loadedmetadata", syncProgress);
       mv.addEventListener("volumechange", syncVolIcon);
 
-      document.addEventListener("fullscreenchange", () => {
+      const syncFsIco = () => {
         if (!fsIco) return;
-        const isFs = document.fullscreenElement === stage;
+        const isFs = appFullscreenEl === stage || document.fullscreenElement === stage;
         fsIco.innerHTML = isFs
           ? `<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>`
           : `<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>`;
-      });
+      };
+      document.addEventListener("fullscreenchange", syncFsIco);
+      document.addEventListener("appfullscreenchange", syncFsIco);
 
       syncPlayIcon();
       syncVolIcon();
@@ -4594,22 +5155,21 @@
     $("storyFullscreenBtn").addEventListener("click", () => toggleStageFullscreen($("storyView")));
 
     // Resize Danmaku & AI Super-Resolution canvases cleanly on fullscreen enter/exit
-    document.addEventListener("fullscreenchange", () => {
-      syncFullscreenOverlays();
-      const doResizeAll = () => {
-        if (mainDanmaku) mainDanmaku.resize();
-        if (storyDanmaku) storyDanmaku.resize();
-        if (liveDanmaku) liveDanmaku.resize();
-        if (mainUpscaler) mainUpscaler.resize();
-        if (storyUpscaler) storyUpscaler.resize();
-        if (liveUpscaler) liveUpscaler.resize();
-      };
-      setTimeout(doResizeAll, 60);
-      setTimeout(doResizeAll, 260);
-    });
+    document.addEventListener("fullscreenchange", notifyAppFullscreenChange);
 
-    // Keyboard shortcuts
+    // Keyboard shortcuts (suppress browser-chrome shortcuts like F11 / Ctrl+P / Ctrl+S / Ctrl+U / Ctrl+J)
     document.addEventListener("keydown", (e) => {
+      if (e.key === "F11") {
+        e.preventDefault();
+        if (state.playerOpen) toggleStageFullscreen($("mainVideoStage"));
+        else if (state.liveOpen) toggleStageFullscreen($("liveVideoStage"));
+        else if (state.view === "story") toggleStageFullscreen($("storyView"));
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && ["p", "s", "u", "j"].includes(e.key.toLowerCase())) {
+        e.preventDefault();
+        return;
+      }
       if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
 
       if (e.key === "Escape") {
@@ -4621,6 +5181,7 @@
         else if (!$("shareModal").classList.contains("hidden")) closeShareModal();
         else if (!$("bgSettingsModal").classList.contains("hidden")) $("bgSettingsModal").classList.add("hidden");
         else if (!$("favModal").classList.contains("hidden")) closeFavModal();
+        else if (appFullscreenEl || document.fullscreenElement) exitAppFullscreen();
         else if (state.liveOpen) closeLivePlayer();
         else if (state.playerOpen) closePlayer();
         if (!$("loginModal").classList.contains("hidden")) closeLoginModal();
@@ -5129,6 +5690,7 @@
         if (state.msgTab === btn.dataset.mtab) return;
         state.msgTab = btn.dataset.mtab;
         loadMessagesView();
+        triggerAnim(state.msgTab === "dm" ? $("msgDmLayout") : $("msgFeedList"), "panel-fade-in");
       });
     });
     $("msgPeerSpaceBtn")?.addEventListener("click", () => {
@@ -5172,7 +5734,7 @@
     initEvents();
     bindUpdateEvents();
     bindMessageEvents();
-    await refreshStatus();
+    await Promise.all([refreshStatus(), detectHardware4k120Codecs()]);
     refreshMsgUnread();
     setInterval(() => refreshMsgUnread(), 60000);
     loadFeed(true, state.loggedIn ? 1 : 2);

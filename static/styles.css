@@ -525,6 +525,8 @@ html, body {
   font-weight: 700;
   letter-spacing: -0.02em;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .search-box {
@@ -909,9 +911,16 @@ html, body {
   background: #050609;
 }
 
-.story-view:fullscreen {
-  width: 100vw;
-  height: 100vh;
+.story-view:fullscreen,
+.story-view.app-fullscreen {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  max-width: 100vw !important;
+  max-height: 100vh !important;
+  z-index: 65 !important;
+  margin: 0 !important;
 }
 
 .dy-stage {
@@ -927,13 +936,13 @@ html, body {
 
 .story-backdrop {
   position: absolute;
-  inset: -60px;
+  inset: -40px;
   background-size: cover;
   background-position: center;
-  filter: blur(56px) brightness(0.28) saturate(1.25);
-  transform: scale(1.15);
+  filter: blur(28px) brightness(0.28) saturate(1.25);
+  transform: scale(1.12) translateZ(0);
+  contain: strict;
   pointer-events: none;
-  transition: background-image 0.5s ease;
 }
 
 .dy-video-wrap {
@@ -945,6 +954,7 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: center;
+  cursor: pointer;
 }
 
 .dy-video-wrap video {
@@ -953,7 +963,7 @@ html, body {
   width: 100%;
   height: 100%;
   object-fit: contain;
-  cursor: pointer;
+  pointer-events: none;
 }
 
 .story-loading {
@@ -986,9 +996,8 @@ html, body {
   z-index: 4;
   max-width: min(360px, calc(100% - 120px));
   pointer-events: auto;
-  background: rgba(10, 12, 18, 0.32);
-  backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(10, 12, 18, 0.48);
+  border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 12px;
   padding: 9px 13px;
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
@@ -1125,9 +1134,8 @@ html, body {
   width: 44px;
   height: 44px;
   border-radius: 50%;
-  background: rgba(12, 14, 22, 0.66);
+  background: rgba(14, 16, 26, 0.78);
   border: 1px solid rgba(255, 255, 255, 0.20);
-  backdrop-filter: blur(16px);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
   display: grid;
   place-items: center;
@@ -1158,10 +1166,9 @@ html, body {
   font-size: 11px;
   font-weight: 600;
   color: #fff;
-  background: rgba(10, 12, 18, 0.62);
+  background: rgba(10, 12, 18, 0.72);
   padding: 1px 7px;
   border-radius: 999px;
-  backdrop-filter: blur(8px);
 }
 
 .dy-switcher {
@@ -1172,11 +1179,10 @@ html, body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  background: rgba(12, 14, 22, 0.68);
+  background: rgba(14, 16, 26, 0.78);
   border: 1px solid rgba(255, 255, 255, 0.2);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
   border-radius: 999px;
-  backdrop-filter: blur(16px);
   overflow: hidden;
 }
 
@@ -1241,9 +1247,8 @@ html, body {
 }
 
 .ctrl-btn {
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.09);
-  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(18, 20, 30, 0.72);
   color: rgba(255, 255, 255, 0.92);
   padding: 5px 10px;
   border-radius: 8px;
@@ -1262,9 +1267,8 @@ html, body {
 }
 
 .ctrl-select {
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.1);
-  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(18, 20, 30, 0.78);
   color: rgba(255, 255, 255, 0.94);
   padding: 4px 8px;
   border-radius: 8px;
@@ -1673,13 +1677,20 @@ html, body {
   box-shadow: var(--shadow);
 }
 
-.video-stage:fullscreen {
-  width: 100vw;
-  height: 100vh;
-  max-height: 100vh;
-  border-radius: 0;
-  border: none;
-  display: flex;
+.video-stage:fullscreen,
+.video-stage.app-fullscreen {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  max-width: 100vw !important;
+  max-height: 100vh !important;
+  z-index: 65 !important;
+  margin: 0 !important;
+  border-radius: 0 !important;
+  border: none !important;
+  background: #000 !important;
+  display: flex !important;
   align-items: center;
   justify-content: center;
 }
@@ -1688,6 +1699,14 @@ html, body {
   width: 100%;
   height: 100%;
   background: #000;
+}
+
+#mainVideoStage {
+  cursor: pointer;
+}
+
+#mainVideo {
+  pointer-events: none;
 }
 
 /* Hide Chromium's native video-only fullscreen button so our stage fullscreen button (with danmaku + AI SR) handles it */
@@ -1704,8 +1723,7 @@ html, body {
   height: 34px;
   border-radius: 9px;
   border: 1px solid rgba(255, 255, 255, 0.18);
-  background: rgba(14, 16, 23, 0.65);
-  backdrop-filter: blur(10px);
+  background: rgba(14, 16, 23, 0.74);
   color: rgba(255, 255, 255, 0.92);
   display: grid;
   place-items: center;
@@ -1730,8 +1748,7 @@ html, body {
   z-index: 6;
   padding: 6px 16px;
   border-radius: 999px;
-  background: rgba(12, 14, 22, 0.78);
-  backdrop-filter: blur(14px);
+  background: rgba(12, 14, 22, 0.86);
   border: 1px solid rgba(255, 93, 143, 0.45);
   color: #fff;
   font-size: 12.5px;
@@ -2119,6 +2136,42 @@ html, body {
   font-weight: 600;
 }
 
+.space-header-dock.is-space-dock {
+  display: flow-root;
+  position: sticky;
+  top: 0;
+  z-index: 22;
+  padding-top: 10px;
+  margin-top: -10px;
+  height: var(--dock-h, auto);
+  overflow: visible;
+  pointer-events: none;
+}
+
+.space-header-dock.no-anim,
+.space-header-dock.no-anim * {
+  transition: none !important;
+}
+
+.space-header-dock.is-space-dock .subbar {
+  pointer-events: auto;
+  transform-origin: left top;
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity 0.24s var(--ease-smooth) 0.06s,
+    transform 0.3s var(--ease-smooth) 0.04s;
+}
+
+.space-header-dock.is-space-dock.is-collapsed .subbar {
+  opacity: 0;
+  transform: translate3d(0, -24px, 0) scale(0.92);
+  pointer-events: none;
+  transition:
+    opacity 0.18s var(--ease-exit),
+    transform 0.24s var(--ease-exit);
+}
+
 .space-banner {
   display: flex;
   align-items: center;
@@ -2131,6 +2184,62 @@ html, body {
   box-shadow: var(--specular);
 }
 
+.space-header-dock.is-space-dock .space-banner {
+  pointer-events: auto;
+  overflow: hidden;
+  width: var(--banner-full-w, 100%);
+  max-width: 100%;
+  padding: 20px 22px;
+  gap: 18px;
+  border-radius: 16px;
+  transform: translate3d(0, 0, 0);
+  backdrop-filter: blur(22px) saturate(145%);
+  box-shadow: var(--specular), 0 6px 16px rgba(0, 0, 0, 0.14);
+  transition:
+    transform 0.34s var(--ease-smooth),
+    width 0.34s var(--ease-smooth),
+    padding 0.34s var(--ease-smooth),
+    gap 0.34s var(--ease-smooth),
+    border-radius 0.34s var(--ease-smooth),
+    background-color 0.28s ease,
+    border-color 0.28s ease,
+    box-shadow 0.34s var(--ease-smooth);
+}
+
+.space-header-dock.is-space-dock.is-collapsed .space-banner {
+  width: var(--banner-min-w, 150px);
+  padding: 8px 12px;
+  gap: 10px;
+  border-radius: 28px;
+  transform: translate3d(0, var(--subbar-shift, -52px), 0);
+  box-shadow: var(--specular), 0 14px 34px rgba(0, 0, 0, 0.45);
+}
+
+[data-theme="dark"] .space-header-dock.is-space-dock .space-banner {
+  background: rgba(20, 23, 33, 0.78);
+  border-color: rgba(255, 255, 255, 0.10);
+}
+[data-theme="dark"] .space-header-dock.is-space-dock.is-collapsed .space-banner {
+  background: rgba(16, 19, 28, 0.92);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+[data-theme="light"] .space-header-dock.is-space-dock .space-banner {
+  background: rgba(255, 255, 255, 0.86);
+  border-color: rgba(15, 23, 42, 0.08);
+}
+[data-theme="light"] .space-header-dock.is-space-dock.is-collapsed .space-banner {
+  background: rgba(255, 255, 255, 0.95);
+  border-color: rgba(15, 23, 42, 0.15);
+}
+
+.space-back-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 6px 11px 6px 8px;
+  border-radius: 999px;
+}
+
 .space-avatar {
   width: 66px;
   height: 66px;
@@ -2138,11 +2247,49 @@ html, body {
   object-fit: cover;
   border: 2px solid rgba(255, 93, 143, 0.7);
   flex-shrink: 0;
+  cursor: pointer;
+}
+
+.space-header-dock.is-space-dock .space-avatar {
+  transition: width 0.34s var(--ease-smooth), height 0.34s var(--ease-smooth);
+}
+
+.space-header-dock.is-space-dock.is-collapsed .space-avatar {
+  width: 38px;
+  height: 38px;
 }
 
 .space-info {
   flex: 1;
   min-width: 0;
+}
+
+.space-header-dock.is-space-dock .space-info,
+.space-header-dock.is-space-dock #spaceFollowBtn {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  white-space: nowrap;
+  transition:
+    opacity 0.22s var(--ease-smooth) 0.1s,
+    transform 0.28s var(--ease-smooth) 0.08s;
+}
+
+.space-header-dock.is-space-dock .space-sign,
+.space-header-dock.is-space-dock .space-stats {
+  white-space: nowrap;
+  flex-wrap: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.space-header-dock.is-space-dock.is-collapsed .space-info,
+.space-header-dock.is-space-dock.is-collapsed #spaceFollowBtn {
+  opacity: 0;
+  transform: translate3d(-12px, 0, 0);
+  pointer-events: none;
+  transition:
+    opacity 0.14s ease,
+    transform 0.18s ease;
 }
 
 .space-name-row {
@@ -3223,12 +3370,11 @@ html, body {
 /* Bidirectional smooth open/close for Widescreen Player & Live Overlay */
 .player-overlay {
   opacity: 1;
-  transform: scale(1) translateY(0);
+  transform: none;
   transition:
     opacity 0.24s var(--ease-smooth),
     transform 0.26s var(--ease-smooth),
     display 0.24s allow-discrete;
-  will-change: opacity, transform;
 }
 
 .player-overlay.hidden {
@@ -3948,8 +4094,7 @@ html, body {
   max-width: min(360px, 52%);
   padding: 10px 14px;
   border-radius: 14px;
-  background: rgba(10, 12, 18, 0.45);
-  backdrop-filter: blur(12px);
+  background: rgba(10, 12, 18, 0.62);
   border: 1px solid rgba(255, 255, 255, 0.1);
   color: rgba(255, 255, 255, 0.85);
 }
@@ -4213,7 +4358,8 @@ html, body {
   pointer-events: none;
 }
 
-.video-stage:fullscreen.controls-hidden {
+.video-stage:fullscreen.controls-hidden,
+.video-stage.app-fullscreen.controls-hidden {
   cursor: none;
 }
 
@@ -4484,4 +4630,315 @@ html, body {
   border-color: rgba(255, 93, 143, 0.55);
   color: #fff;
 }
+
+/* ================================================================
+   Unified Interactive Micro-Animations & Bidirectional Transitions
+   ================================================================ */
+:root {
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+/* Smooth theme switching across structural chrome */
+body,
+.sidebar,
+.topbar,
+.main-area,
+.modal-card,
+.player-header,
+.msg-session-list,
+.msg-chat-pane {
+  transition:
+    background-color 0.26s ease,
+    border-color 0.26s ease,
+    color 0.2s ease;
+}
+
+/* Tactile press & hover micro-motion for all interactive controls */
+.dy-rail-btn,
+.dy-switch-btn,
+.follow-btn,
+.part-btn,
+.related-card,
+.msg-session-item,
+.msg-card,
+.dm-shield-btn,
+.dm-seg-btn,
+.bg-preset-btn,
+.vp-pill-btn,
+.vp-select,
+.ctrl-select,
+.select-pill,
+.stein-node-btn,
+.save-toast-btn,
+.sd-chip,
+.sd-suggest-item,
+.comment-reply-btn,
+.comment-expand-btn,
+.desc-toggle-btn,
+.popover-item,
+.schedule-card,
+.schedule-nav-btn,
+.fav-folder-item,
+.share-action-btn,
+.ver-pill-btn {
+  transition:
+    transform 0.2s var(--ease-smooth),
+    background-color 0.2s var(--ease-smooth),
+    border-color 0.2s var(--ease-smooth),
+    color 0.18s var(--ease-smooth),
+    box-shadow 0.22s var(--ease-smooth),
+    opacity 0.18s ease;
+}
+
+.dy-rail-btn:active,
+.dy-switch-btn:active,
+.follow-btn:active,
+.part-btn:active,
+.dm-shield-btn:active,
+.dm-seg-btn:active,
+.bg-preset-btn:active,
+.vp-pill-btn:active,
+.stein-node-btn:active,
+.save-toast-btn:active,
+.sd-chip:active,
+.comment-reply-btn:active,
+.comment-expand-btn:active,
+.desc-toggle-btn:active,
+.popover-item:active,
+.schedule-nav-btn:active,
+.share-action-btn:active,
+.ver-pill-btn:active {
+  transform: scale(0.94);
+}
+
+/* Sidebar nav subtle slide & icon pop */
+.nav-item:hover {
+  transform: translateX(3px);
+}
+.nav-item .nav-ico {
+  transition: transform 0.24s var(--ease-spring), opacity 0.18s ease;
+}
+.nav-item:hover .nav-ico,
+.nav-item.active .nav-ico {
+  transform: scale(1.1);
+}
+
+/* Video card smooth lift & thumbnail zoom */
+.video-card .thumb-wrap img {
+  transition: transform 0.36s var(--ease-smooth);
+}
+.video-card:hover {
+  transform: translateY(-3px);
+}
+.video-card:hover .thumb-wrap img {
+  transform: scale(1.04);
+}
+
+/* Related video cards & comment items */
+.related-card:hover {
+  transform: translateX(3px);
+}
+.related-card:active {
+  transform: scale(0.985);
+}
+
+@keyframes uiPopSpring {
+  0% { transform: scale(1); }
+  40% { transform: scale(1.18); }
+  72% { transform: scale(0.95); }
+  100% { transform: scale(1); }
+}
+
+.action-chip.liked,
+.dy-rail-btn.liked .dy-rail-ico,
+.follow-btn.following,
+.dy-follow-badge.following {
+  animation: uiPopSpring 0.36s var(--ease-smooth);
+}
+
+/* Short-Video Comment Drawer bidirectional slide from right */
+.dy-comment-drawer {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition:
+    opacity 0.24s var(--ease-smooth),
+    transform 0.28s var(--ease-smooth),
+    display 0.28s allow-discrete;
+}
+
+.dy-comment-drawer.hidden {
+  opacity: 0;
+  transform: translate3d(44px, 0, 0);
+  pointer-events: none;
+  transition:
+    opacity 0.18s var(--ease-exit),
+    transform 0.2s var(--ease-exit),
+    display 0.2s allow-discrete;
+}
+
+@starting-style {
+  .dy-comment-drawer:not(.hidden) {
+    opacity: 0;
+    transform: translate3d(44px, 0, 0);
+  }
+}
+
+/* HD Image Lightbox Viewer bidirectional zoom + fade */
+.img-viewer-backdrop .img-viewer-box {
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity 0.24s var(--ease-smooth),
+    transform 0.28s var(--ease-smooth);
+}
+.img-viewer-backdrop.hidden .img-viewer-box {
+  opacity: 0;
+  transform: scale(0.92);
+}
+@starting-style {
+  .img-viewer-backdrop:not(.hidden) .img-viewer-box {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+}
+
+/* 2.0x Hold Speed Badge bidirectional spring pop */
+.speed-hold-badge {
+  opacity: 1;
+  transform: translateX(-50%) scale(1);
+  transition:
+    opacity 0.16s var(--ease-smooth),
+    transform 0.2s var(--ease-spring),
+    display 0.18s allow-discrete;
+}
+.speed-hold-badge.hidden {
+  opacity: 0;
+  transform: translateX(-50%) scale(0.86);
+  pointer-events: none;
+}
+@starting-style {
+  .speed-hold-badge:not(.hidden) {
+    opacity: 0;
+    transform: translateX(-50%) scale(0.86);
+  }
+}
+
+/* Loading Spinners smooth fade */
+.player-loading,
+.story-loading {
+  opacity: 1;
+  transition:
+    opacity 0.2s ease,
+    display 0.2s allow-discrete;
+}
+.player-loading.hidden,
+.story-loading.hidden {
+  opacity: 0;
+}
+@starting-style {
+  .player-loading:not(.hidden),
+  .story-loading:not(.hidden) {
+    opacity: 0;
+  }
+}
+
+/* Live Esports Schedule Drawer bidirectional slide-down */
+.live-schedule-section {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity 0.24s var(--ease-smooth),
+    transform 0.28s var(--ease-smooth),
+    display 0.26s allow-discrete;
+}
+.live-schedule-section.hidden {
+  opacity: 0;
+  transform: translateY(-10px);
+  pointer-events: none;
+  transition:
+    opacity 0.16s var(--ease-exit),
+    transform 0.18s var(--ease-exit),
+    display 0.18s allow-discrete;
+}
+@starting-style {
+  .live-schedule-section:not(.hidden) {
+    opacity: 0;
+    transform: translateY(-10px);
+  }
+}
+.schedule-card:hover {
+  transform: translateY(-2px);
+}
+
+/* Interactive Video Choice Overlay bidirectional fade */
+.stein-overlay {
+  opacity: 1;
+  transition:
+    opacity 0.22s var(--ease-smooth),
+    display 0.22s allow-discrete;
+}
+.stein-overlay.hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Comments, Dynamics, Messages smooth reveal */
+@keyframes uiItemSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.comment-item,
+.dyn-card,
+.msg-card,
+.msg-bubble-row {
+  animation: uiItemSlideIn 0.22s var(--ease-smooth) both;
+}
+
+.msg-session-item:hover {
+  transform: translateX(2px);
+}
+.msg-session-item:active {
+  transform: scale(0.985);
+}
+
+/* Smooth Toast & Saved-Image Card exit states */
+.toast.leaving {
+  opacity: 0;
+  transform: translateY(-10px) scale(0.95);
+  transition:
+    opacity 0.22s var(--ease-exit),
+    transform 0.24s var(--ease-exit);
+}
+
+.save-toast-card.leaving {
+  opacity: 0;
+  transform: translateX(24px) scale(0.96);
+  transition:
+    opacity 0.24s var(--ease-exit),
+    transform 0.26s var(--ease-exit);
+}
+
+/* Subbar pill reveal (outside space dock) */
+.space-header-dock:not(.is-space-dock) .subbar:not(.hidden) {
+  animation: uiViewEnter 0.2s var(--ease-smooth) both;
+}
+
+/* Smooth description expand/collapse & comment pictures zoom */
+.comment-pics img,
+.dyn-imgs img {
+  transition: transform 0.24s var(--ease-smooth), box-shadow 0.24s ease;
+}
+.comment-pics img:hover,
+.dyn-imgs img:hover {
+  transform: scale(1.03);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
+}
+
 

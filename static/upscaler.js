@@ -153,6 +153,9 @@
       this.mode = "off";
       this.split = false;
       this.rafId = null;
+      this.rvfcId = null;
+      this.lastVW = 0;
+      this.lastVH = 0;
       this.gl = null;
       this.program = null;
       this.texture = null;
@@ -164,8 +167,12 @@
 
     setVideo(newVideo) {
       if (!newVideo || newVideo === this.video) return;
+      this._cancelLoop();
       this.video = newVideo;
+      this.lastVW = 0;
+      this.lastVH = 0;
       this.resize();
+      if (this.supported && this.mode !== "off") this._loop();
     }
 
     _initGL() {
@@ -227,21 +234,32 @@
       this.supported = true;
     }
 
+    _cancelLoop() {
+      if (this.rafId) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+      if (this.rvfcId && this.video && typeof this.video.cancelVideoFrameCallback === "function") {
+        try { this.video.cancelVideoFrameCallback(this.rvfcId); } catch {}
+        this.rvfcId = null;
+      }
+    }
+
     setMode(mode, split = this.split) {
       this.mode = mode || "off";
       this.split = Boolean(split);
       if (!this.supported || this.mode === "off") {
         this.canvas.classList.add("hidden");
-        if (this.rafId) {
-          cancelAnimationFrame(this.rafId);
-          this.rafId = null;
-        }
+        this._cancelLoop();
         return;
       }
       if (this.video.readyState < 2 || !this.video.videoWidth) {
         this.canvas.classList.add("hidden");
       }
-      if (!this.rafId) this._loop();
+      this.lastVW = 0;
+      this.lastVH = 0;
+      this.resize();
+      if (!this.rafId && !this.rvfcId) this._loop();
     }
 
     resize() {
@@ -278,38 +296,56 @@
       this.gl.viewport(0, 0, targetW, targetH);
     }
 
+    _drawFrame() {
+      const v = this.video;
+      if (v.readyState < 2 || !v.videoWidth || !v.videoHeight) {
+        this.canvas.classList.add("hidden");
+        return;
+      }
+      if (v.videoWidth !== this.lastVW || v.videoHeight !== this.lastVH) {
+        this.lastVW = v.videoWidth;
+        this.lastVH = v.videoHeight;
+        this.resize();
+      }
+
+      const gl = this.gl;
+      gl.useProgram(this.program);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.texture);
+      try {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v);
+      } catch {
+        this.canvas.classList.add("hidden");
+        return;
+      }
+
+      const modeInt = this.mode === "cas_std" ? 1 : this.mode === "cas_high" ? 2 : 3;
+      gl.uniform2f(this.uTexSize, v.videoWidth, v.videoHeight);
+      gl.uniform1i(this.uMode, modeInt);
+      gl.uniform1i(this.uSplit, this.split ? 1 : 0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      this.canvas.classList.remove("hidden");
+    }
+
     _loop() {
+      const v = this.video;
+      if (v && typeof v.requestVideoFrameCallback === "function") {
+        const onFrame = () => {
+          this.rvfcId = null;
+          if (this.mode === "off" || this.video !== v) return;
+          this._drawFrame();
+          this.rvfcId = v.requestVideoFrameCallback(onFrame);
+        };
+        this.rvfcId = v.requestVideoFrameCallback(onFrame);
+        return;
+      }
       const render = () => {
         if (this.mode === "off") {
           this.rafId = null;
           return;
         }
         this.rafId = requestAnimationFrame(render);
-
-        const v = this.video;
-        if (v.readyState < 2 || !v.videoWidth || !v.videoHeight) {
-          this.canvas.classList.add("hidden");
-          return;
-        }
-        this.resize();
-
-        const gl = this.gl;
-        gl.useProgram(this.program);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, this.texture);
-        try {
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v);
-        } catch {
-          this.canvas.classList.add("hidden");
-          return;
-        }
-
-        const modeInt = this.mode === "cas_std" ? 1 : this.mode === "cas_high" ? 2 : 3;
-        gl.uniform2f(this.uTexSize, v.videoWidth, v.videoHeight);
-        gl.uniform1i(this.uMode, modeInt);
-        gl.uniform1i(this.uSplit, this.split ? 1 : 0);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-        this.canvas.classList.remove("hidden");
+        this._drawFrame();
       };
       this.rafId = requestAnimationFrame(render);
     }
