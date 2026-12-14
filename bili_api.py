@@ -1095,7 +1095,9 @@ class BiliClient:
                 sub_replies.append(
                     {
                         "rpid": str(sr.get("rpid", "")),
+                        "mid": str(sm.get("mid") or ""),
                         "uname": sm.get("uname", ""),
+                        "avatar": sm.get("avatar", ""),
                         "message": sc.get("message", ""),
                         "emotes": extract_emotes(sc),
                         "like": sr.get("like", 0),
@@ -1110,6 +1112,7 @@ class BiliClient:
             replies.append(
                 {
                     "rpid": str(r.get("rpid", "")),
+                    "mid": str(member.get("mid") or ""),
                     "uname": member.get("uname", ""),
                     "avatar": member.get("avatar", ""),
                     "level": (member.get("level_info") or {}).get("current_level", 0),
@@ -1126,6 +1129,7 @@ class BiliClient:
             "code": 0,
             "data": {
                 "total": (data.get("page") or {}).get("acount", 0),
+                "up_mid": str((data.get("upper") or {}).get("mid") or ""),
                 "replies": replies,
             },
         }
@@ -2057,6 +2061,7 @@ class BiliClient:
             replies.append(
                 {
                     "rpid": str(r.get("rpid", "")),
+                    "mid": str(member.get("mid") or ""),
                     "uname": member.get("uname", ""),
                     "avatar": member.get("avatar", ""),
                     "message": content.get("message", ""),
@@ -2076,14 +2081,22 @@ class BiliClient:
         }
 
     def add_comment(
-        self, aid: str, message: str, root: str = "", parent: str = ""
+        self,
+        aid: str,
+        message: str,
+        root: str = "",
+        parent: str = "",
+        pictures: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if not self.cookies.get("bili_jct"):
             return {"code": -101, "message": "请先扫码登录再发表评论"}
+        pics = [p for p in (pictures or []) if isinstance(p, dict) and p.get("img_src")]
+        if not message and not pics:
+            return {"code": -400, "message": "评论内容或图片不能为空"}
         params: dict[str, Any] = {
             "oid": str(aid),
             "type": "1",
-            "message": message,
+            "message": message or "",
             "plat": "1",
             "csrf": self.cookies.get("bili_jct", ""),
         }
@@ -2091,6 +2104,18 @@ class BiliClient:
             params["root"] = str(root)
         if parent:
             params["parent"] = str(parent)
+        if pics:
+            cleaned = [
+                {
+                    "img_src": str(p.get("img_src") or ""),
+                    "img_width": int(p.get("img_width") or 0),
+                    "img_height": int(p.get("img_height") or 0),
+                    "img_size": float(p.get("img_size") or 0),
+                }
+                for p in pics[:3]
+            ]
+            params["pictures"] = json.dumps(cleaned, ensure_ascii=False)
+            params["has_imgs"] = "1"
         return self._request_json(
             "https://api.bilibili.com/x/v2/reply/add",
             params=params,
@@ -2098,6 +2123,122 @@ class BiliClient:
             use_web_ua=True,
             use_cookie=True,
         )
+
+    def get_comment_emotes(self) -> dict[str, Any]:
+        cache_ts = getattr(self, "_emote_cache_ts", 0.0)
+        cache_mid = getattr(self, "_emote_cache_mid", -1)
+        cached = getattr(self, "_emote_cache_data", None)
+        if cached and cache_mid == self.mid and (time.time() - cache_ts) < 600:
+            return {"code": 0, "data": {"packages": cached}}
+
+        res = self._request_json(
+            "https://api.bilibili.com/x/emote/user/panel/web",
+            params={"business": "reply"},
+            use_web_ua=True,
+            use_cookie=True,
+            timeout=10,
+        )
+        if res.get("code") != 0:
+            return res
+        raw_pkgs = (res.get("data") or {}).get("packages") or []
+        packages: list[dict[str, Any]] = []
+        for p in raw_pkgs:
+            if not isinstance(p, dict):
+                continue
+            ptype = int(p.get("type") or 1)
+            icon = str(p.get("url") or "").strip()
+            if icon.startswith("//"):
+                icon = "https:" + icon
+            elif icon.startswith("http://"):
+                icon = "https://" + icon[7:]
+            ems: list[dict[str, Any]] = []
+            for e in p.get("emote") or []:
+                if not isinstance(e, dict):
+                    continue
+                etext = str(e.get("text") or "").strip()
+                if not etext:
+                    continue
+                eurl = str(e.get("url") or "").strip()
+                if eurl.startswith("//"):
+                    eurl = "https:" + eurl
+                elif eurl.startswith("http://"):
+                    eurl = "https://" + eurl[7:]
+                esize = int((e.get("meta") or {}).get("size", 1) or 1)
+                ealias = str((e.get("meta") or {}).get("alias") or etext).strip()
+                ems.append(
+                    {
+                        "text": etext,
+                        "alias": ealias,
+                        "url": eurl if eurl.startswith("http") else "",
+                        "size": esize,
+                    }
+                )
+            if not ems:
+                continue
+            packages.append(
+                {
+                    "id": int(p.get("id") or 0),
+                    "text": str(p.get("text") or "表情").strip(),
+                    "icon": icon,
+                    "type": ptype,
+                    "emotes": ems,
+                }
+            )
+        self._emote_cache_data = packages
+        self._emote_cache_ts = time.time()
+        self._emote_cache_mid = self.mid
+        return {"code": 0, "data": {"packages": packages}}
+
+    def upload_comment_image(
+        self, raw_bytes: bytes, filename: str = "image.png", mime: str = "image/png"
+    ) -> dict[str, Any]:
+        if not self.cookies.get("bili_jct"):
+            return {"code": -101, "message": "请先扫码登录再上传图片"}
+        if not raw_bytes:
+            return {"code": -400, "message": "图片内容为空"}
+        if len(raw_bytes) > 20 * 1024 * 1024:
+            return {"code": -400, "message": "单张图片不能超过 20MB"}
+
+        url = "https://api.bilibili.com/x/dynamic/feed/draw/upload_bfs"
+        headers = {
+            "User-Agent": WEB_UA,
+            "Referer": "https://www.bilibili.com/",
+            "Origin": "https://www.bilibili.com",
+            "Cookie": self.cookie_header,
+        }
+        files = {"file_up": (filename, raw_bytes, mime)}
+        data = {
+            "biz": "new_dyn",
+            "category": "daily",
+            "csrf": self.cookies.get("bili_jct", ""),
+        }
+        try:
+            try:
+                resp = self._http.post(url, files=files, data=data, headers=headers, timeout=(6.0, 25.0))
+            except requests.exceptions.ProxyError:
+                resp = self._http_direct.post(url, files=files, data=data, headers=headers, timeout=(6.0, 25.0))
+            res = resp.json()
+        except Exception as e:
+            return {"code": -1, "message": f"上传图片失败: {e}"}
+
+        if res.get("code") != 0 or not (res.get("data") or {}).get("image_url"):
+            return {"code": res.get("code", -1), "message": res.get("message") or "图片上传失败"}
+
+        d = res["data"]
+        img_url = str(d.get("image_url") or "")
+        if img_url.startswith("//"):
+            img_url = "https:" + img_url
+        elif img_url.startswith("http://"):
+            img_url = "https://" + img_url[7:]
+        return {
+            "code": 0,
+            "data": {
+                "img_src": img_url,
+                "img_width": int(d.get("image_width") or 0),
+                "img_height": int(d.get("image_height") or 0),
+                "img_size": float(d.get("img_size") or round(len(raw_bytes) / 1024.0, 2)),
+            },
+        }
 
     # ------------------------------------------------------------------
     # UP Space (via App API - no Web WBI 412 issues!)
@@ -3193,6 +3334,7 @@ class BiliClient:
             sub_replies.append(
                 {
                     "rpid": sr_id,
+                    "mid": str(sm.get("mid") or ""),
                     "uname": sm.get("uname", ""),
                     "avatar": sm.get("avatar", ""),
                     "message": sc.get("message", ""),

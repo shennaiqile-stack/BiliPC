@@ -37,7 +37,7 @@ ROOT_DIR = DATA_DIR
 STATIC_DIR = BUNDLE_DIR / "static"
 CUSTOM_BG_GLOB = "custom_bg.*"
 
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 GITHUB_REPO = "shennaiqile-stack/BiliPC"
 ALLOWED_UPDATE_HOSTS = (
     "github.com",
@@ -1309,6 +1309,10 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/comment/emotes":
+            self._send_json(client.get_comment_emotes())
+            return
+
         if path == "/api/watch_later":
             self._send_json(client.get_watch_later())
             return
@@ -1575,8 +1579,27 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                 message=str(body.get("message", "")).strip(),
                 root=str(body.get("root", "")),
                 parent=str(body.get("parent", "")),
+                pictures=body.get("pictures") if isinstance(body.get("pictures"), list) else None,
             )
             self._send_json(res)
+            return
+
+        if path == "/api/comment/upload_image":
+            import base64
+
+            data_url = str(body.get("data_url", ""))
+            filename = str(body.get("filename", "image.png") or "image.png")
+            if not data_url.startswith("data:image/") or ";base64," not in data_url:
+                self._send_json({"code": -400, "message": "无效的图片格式"})
+                return
+            header, b64 = data_url.split(";base64,", 1)
+            mime = header.split(";", 1)[0].replace("data:", "").strip() or "image/png"
+            try:
+                raw = base64.b64decode(b64)
+            except Exception:
+                self._send_json({"code": -400, "message": "图片解码失败"})
+                return
+            self._send_json(client.upload_comment_image(raw, filename=filename, mime=mime))
             return
 
         if path == "/api/danmaku/send":

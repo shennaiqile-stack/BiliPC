@@ -83,7 +83,7 @@
     prevView: "feed",
     loggedIn: false,
     user: null,
-    appVersion: "1.0.7",
+    appVersion: "1.0.8",
     imgOrigin: "",
     updateInfo: null,
     updatePollTimer: null,
@@ -169,6 +169,8 @@
     playerUpMid: "",
     playerFollowing: false,
     playerOpen: false,
+    playerStack: [],
+    spaceReturnPlayer: null,
 
     // Share modal state
     shareData: null,
@@ -630,6 +632,7 @@
     "shareModal",
     "imageViewerModal",
     "dmSettingsPanel",
+    "emotePickerPopover",
     "loginModal",
     "toastContainer",
   ];
@@ -1440,7 +1443,18 @@
     if (!mid) return;
     if (appFullscreenEl || document.fullscreenElement) exitAppFullscreen();
     if (state.view !== "space") state.prevView = state.view;
-    if (state.playerOpen) closePlayer();
+    if (state.playerOpen && state.playerAid) {
+      state.spaceReturnPlayer = {
+        aid: state.playerAid,
+        bvid: state.playerBvid || "",
+        cid: state.playerCid || "",
+        time: Math.floor($("mainVideo")?.currentTime || 0),
+        stack: [...state.playerStack],
+      };
+      closePlayer();
+    } else if (state.view !== "space") {
+      state.spaceReturnPlayer = null;
+    }
     if (state.liveOpen) closeLivePlayer();
     state.spaceMid = String(mid);
     switchView("space", { mid: state.spaceMid });
@@ -2240,7 +2254,17 @@
         ${c.following ? "已关注" : "+ 关注"}
       </button>
     `;
-    $("spaceBackBtn").onclick = () => switchView(state.prevView || "feed");
+    $("spaceBackBtn").onclick = () => {
+      if (state.spaceReturnPlayer) {
+        const ret = state.spaceReturnPlayer;
+        state.spaceReturnPlayer = null;
+        switchView(state.prevView || "feed");
+        state.playerStack = Array.isArray(ret.stack) ? ret.stack : [];
+        openPlayer(ret.aid, ret.bvid, ret.cid, true, null, { fromBack: true, resumeTime: ret.time || 0 });
+      } else {
+        switchView(state.prevView || "feed");
+      }
+    };
     $("spaceAvatarBtn").onclick = () => {
       if (spaceCollapsed || $("gridView").scrollTop > 10) {
         $("gridView").scrollTo({ top: 0, behavior: "smooth" });
@@ -3189,7 +3213,7 @@
     if (entry.commentsRes && entry.commentsRes.code === 0) {
       storyPendingCommentAid = "";
       $("storyCommentCount").textContent = `共 ${fmtNum(entry.commentsRes.data.total)} 条`;
-      renderCommentsInto($("storyCommentList"), entry.commentsRes.data.replies || [], item.aid, "story");
+      renderCommentsInto($("storyCommentList"), entry.commentsRes.data.replies || [], item.aid, "story", entry.commentsRes.data.up_mid || state.storyUpMid);
     } else if (!drawerHidden) {
       storyPendingCommentAid = "";
       loadStoryComments(item.aid);
@@ -3323,7 +3347,7 @@
       return;
     }
     $("storyCommentCount").textContent = `共 ${fmtNum(res.data.total)} 条`;
-    renderCommentsInto(listEl, res.data.replies || [], aid, "story");
+    renderCommentsInto(listEl, res.data.replies || [], aid, "story", res.data.up_mid || state.storyUpMid);
   }
 
   let storySwipeAnimating = false;
@@ -3432,17 +3456,24 @@
   }
 
   function renderRichCommentHtml(message, emotes) {
-    const raw = String(message || "");
-    if (!emotes || Object.keys(emotes).length === 0) return escapeHtml(raw);
+    const raw = String(message || "")
+      .replace(/&#39;|&#x27;|&apos;/gi, "'")
+      .replace(/&quot;/gi, '"');
+    const formatPlain = (txt) => {
+      const safe = escapeHtml(txt);
+      // Softly tint leading "回复 @xxx :" mention so reply target stands out cleanly
+      return safe.replace(/^(回复\s+@[^\s:：]+)(\s*[:：])/, '<span class="reply-at-mention">$1</span>$2');
+    };
+    if (!emotes || Object.keys(emotes).length === 0) return formatPlain(raw);
     const parts = raw.split(/(\[[^\[\]]+\])/g);
     return parts
-      .map((part) => {
+      .map((part, idx) => {
         const em = emotes[part];
         if (em && em.url) {
           const cls = em.size >= 2 ? "bili-emote size-2" : "bili-emote size-1";
           return `<img class="${cls}" src="${proxyImg(em.url)}" alt="${escapeHtml(part)}" title="${escapeHtml(part)}" loading="lazy" />`;
         }
-        return escapeHtml(part);
+        return idx === 0 ? formatPlain(part) : escapeHtml(part);
       })
       .join("");
   }
@@ -3471,11 +3502,13 @@
     return { label, full };
   }
 
-  function renderCommentsInto(container, replies, aid = "", scope = "main") {
+  function renderCommentsInto(container, replies, aid = "", scope = "main", upMid = "") {
     if (!replies || replies.length === 0) {
       container.innerHTML = `<div class="empty-tip">暂无热门评论</div>`;
       return;
     }
+    const resolvedUpMid = String(upMid || (scope === "story" ? state.storyUpMid : state.playerUpMid) || "");
+    const isUp = (mid) => Boolean(resolvedUpMid && mid && String(mid) === resolvedUpMid);
     container.innerHTML = "";
     const frag = document.createDocumentFragment();
 
@@ -3484,18 +3517,37 @@
       itemEl.className = `comment-item${r.is_located ? " located" : ""}`;
       if (r.rpid) itemEl.dataset.rpid = String(r.rpid);
 
+      const buildSubReplyInner = (sr) => {
+        const st = fmtCommentTime(sr.ctime);
+        const srMid = escapeHtml(sr.mid || "");
+        const avHtml = sr.avatar
+          ? `<img class="sub-reply-avatar${srMid ? " clickable" : ""}" data-mid="${srMid}" src="${proxyImg(sr.avatar, "@64w_64h_1c.webp")}" loading="lazy" alt=""${srMid ? ' title="点击进入 TA 的主页"' : ""} />`
+          : `<span class="sub-reply-avatar sub-reply-avatar-fallback${srMid ? " clickable" : ""}" data-mid="${srMid}">${escapeHtml((sr.uname || "?").slice(0, 1))}</span>`;
+        const likeTxt = Number(sr.like || 0) > 0 ? `<span class="sub-reply-like">赞 ${fmtNum(sr.like)}</span>` : "";
+        const upTag = isUp(sr.mid) ? `<span class="comment-up-tag">UP</span>` : "";
+        return `
+          ${avHtml}
+          <div class="sub-reply-body">
+            <div class="sub-reply-head">
+              <span class="comment-sub-user${srMid ? " clickable" : ""}" data-mid="${srMid}"${srMid ? ' title="点击进入 TA 的主页"' : ""}>${escapeHtml(sr.uname)}</span>
+              ${upTag}
+            </div>
+            <div class="sub-reply-text">${renderRichCommentHtml(sr.message, sr.emotes)}</div>
+            <div class="sub-reply-meta">
+              ${st.label ? `<span class="comment-time" title="${escapeHtml(st.full)}">${escapeHtml(st.label)}</span>` : ""}
+              ${likeTxt}
+              ${sr.rpid ? `<button class="comment-reply-btn sub-reply-trigger">回复</button>` : ""}
+            </div>
+          </div>
+        `;
+      };
+
       const subs = r.sub_replies || [];
       const subHtml = subs
-        .map((sr) => {
-          const st = fmtCommentTime(sr.ctime);
-          return `<div class="sub-reply-row${sr.is_target ? " located-target" : ""}" data-srpid="${escapeHtml(sr.rpid || "")}" data-suname="${escapeHtml(sr.uname || "")}">
-              <span class="sub-reply-content"><b>${escapeHtml(sr.uname)}</b>: ${renderRichCommentHtml(sr.message, sr.emotes)}</span>
-              <span class="sub-reply-meta">
-                ${st.label ? `<span class="comment-time" title="${escapeHtml(st.full)}">${escapeHtml(st.label)}</span>` : ""}
-                ${sr.rpid ? `<button class="comment-reply-btn sub-reply-trigger">回复</button>` : ""}
-              </span>
-            </div>`;
-        })
+        .map(
+          (sr) =>
+            `<div class="sub-reply-row${sr.is_target ? " located-target" : ""}" data-srpid="${escapeHtml(sr.rpid || "")}" data-suname="${escapeHtml(sr.uname || "")}">${buildSubReplyInner(sr)}</div>`
+        )
         .join("");
 
       const picsHtml =
@@ -3508,12 +3560,15 @@
       const rcount = Number(r.rcount || 0);
       const needExpand = aid && r.rpid && rcount > subs.length;
       const rt = fmtCommentTime(r.ctime);
+      const rMid = escapeHtml(r.mid || "");
+      const rootUpTag = isUp(r.mid) ? `<span class="comment-up-tag">UP</span>` : "";
 
       itemEl.innerHTML = `
-        <img class="comment-avatar" src="${proxyImg(r.avatar)}" loading="lazy" alt="" />
+        <img class="comment-avatar${rMid ? " clickable" : ""}" data-mid="${rMid}" src="${proxyImg(r.avatar)}" loading="lazy" alt=""${rMid ? ' title="点击进入 TA 的主页"' : ""} />
         <div class="comment-body">
           <div class="comment-head">
-            <span class="comment-user">${escapeHtml(r.uname)}</span>
+            <span class="comment-user${rMid ? " clickable" : ""}" data-mid="${rMid}"${rMid ? ' title="点击进入 TA 的主页"' : ""}>${escapeHtml(r.uname)}</span>
+            ${rootUpTag}
             <span class="comment-lv">LV${r.level || 0}</span>
             ${r.is_located ? `<span class="comment-located-tag">消息定位</span>` : ""}
           </div>
@@ -3530,6 +3585,15 @@
           </div>
         </div>
       `;
+
+      itemEl.querySelectorAll("[data-mid]").forEach((uEl) => {
+        const midVal = uEl.dataset.mid;
+        if (!midVal) return;
+        uEl.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          openUpSpace(midVal);
+        });
+      });
 
       const replyBtn = itemEl.querySelector(".root-reply-trigger");
       if (replyBtn) {
@@ -3563,17 +3627,20 @@
           const listBox = itemEl.querySelector(".sub-replies-list");
           if (pn === 1) listBox.innerHTML = "";
           for (const sr of res.data.replies || []) {
-            const st = fmtCommentTime(sr.ctime);
             const row = document.createElement("div");
             row.className = "sub-reply-row";
-            row.innerHTML = `
-              <span class="sub-reply-content"><b>${escapeHtml(sr.uname)}</b>: ${renderRichCommentHtml(sr.message, sr.emotes)}</span>
-              <span class="sub-reply-meta">
-                ${st.label ? `<span class="comment-time" title="${escapeHtml(st.full)}">${escapeHtml(st.label)}</span>` : ""}
-                <button class="comment-reply-btn">回复</button>
-              </span>
-            `;
-            row.querySelector(".comment-reply-btn").addEventListener("click", () => {
+            row.dataset.srpid = String(sr.rpid || "");
+            row.dataset.suname = sr.uname || "";
+            row.innerHTML = buildSubReplyInner(sr);
+            row.querySelectorAll("[data-mid]").forEach((uEl) => {
+              const midVal = uEl.dataset.mid;
+              if (!midVal) return;
+              uEl.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                openUpSpace(midVal);
+              });
+            });
+            row.querySelector(".comment-reply-btn")?.addEventListener("click", () => {
               setReplyTarget(scope, {
                 root: String(r.rpid),
                 parent: String(sr.rpid || r.rpid),
@@ -3599,11 +3666,70 @@
   // ------------------------------------------------------------------
   // Widescreen Video Player Modal
   // ------------------------------------------------------------------
-  async function openPlayer(aid, bvid = "", cid = "", forceWidescreen = false, locateComment = null) {
+  function setPlayerRightTab(tab) {
+    const isComments = tab === "comments";
+    document.querySelectorAll(".tab-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.ptab === (isComments ? "comments" : "related"));
+    });
+    $("playerCommentsWrap")?.classList.toggle("hidden", !isComments);
+    $("playerRelatedPanel")?.classList.toggle("hidden", isComments);
+  }
+
+  function syncPlayerBackBtn() {
+    const btn = $("closePlayerBtn");
+    if (!btn) return;
+    const prev = state.playerStack[state.playerStack.length - 1];
+    if (prev) {
+      btn.textContent = "← 返回上一视频";
+      btn.title = prev.title ? `返回：${prev.title}` : "返回上一个视频";
+    } else {
+      btn.textContent = "← 返回";
+      btn.title = "关闭播放器返回上一页 (Esc)";
+    }
+  }
+
+  function handlePlayerBack() {
+    if (!state.playerOpen) return;
+    if (state.playerStack.length > 0) {
+      const prev = state.playerStack.pop();
+      openPlayer(prev.aid, prev.bvid || "", prev.cid || "", true, null, {
+        fromBack: true,
+        resumeTime: prev.time || 0,
+      });
+      return;
+    }
+    closePlayer();
+  }
+
+  async function openPlayer(aid, bvid = "", cid = "", forceWidescreen = false, locateComment = null, navOpts = {}) {
     if (state.phoneMode) {
       await exitPhoneStoryMode(true);
     }
     pauseStoryVideo();
+
+    // Push current video to back stack when jumping from one video to another (e.g. clicking Related Videos)
+    const fromBack = Boolean(navOpts?.fromBack);
+    const resumeTime = Number(navOpts?.resumeTime || 0);
+    if (state.playerOpen && state.playerAid && !fromBack) {
+      const sameVideo =
+        (aid && String(aid) === String(state.playerAid)) ||
+        (bvid && state.playerBvid && String(bvid) === String(state.playerBvid));
+      if (!sameVideo) {
+        const curSec = Math.floor($("mainVideo")?.currentTime || 0);
+        if (state.playerCid) reportHistoryNow(state.playerAid, state.playerCid, curSec);
+        state.playerStack.push({
+          aid: state.playerAid,
+          bvid: state.playerBvid || "",
+          cid: state.playerCid || "",
+          title: $("playerTitle")?.textContent || "",
+          time: curSec,
+        });
+        if (state.playerStack.length > 20) state.playerStack.shift();
+      }
+    } else if (!state.playerOpen && !fromBack) {
+      state.playerStack = [];
+    }
+
     if (mainDanmaku) mainDanmaku.clear();
     state.playerOpen = true;
     state.playerAid = aid;
@@ -3611,12 +3737,12 @@
     state.playerCid = cid;
     state.playerUpMid = "";
     state.playerFollowing = false;
+    syncPlayerBackBtn();
     if (locateComment && locateComment.rootRpid) {
       forceWidescreen = true;
-      // Ensure right panel is switched to comments tab
-      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.ptab === "comments"));
-      $("playerCommentsWrap")?.classList.remove("hidden");
-      $("playerRelatedPanel")?.classList.add("hidden");
+      setPlayerRightTab("comments");
+    } else {
+      setPlayerRightTab("related");
     }
 
     $("playerOverlay").classList.remove("hidden");
@@ -3722,7 +3848,7 @@
       )
       .join("");
     relEl.querySelectorAll(".related-card").forEach((el) => {
-      el.onclick = () => openPlayer(el.dataset.aid, el.dataset.bvid, el.dataset.cid);
+      el.onclick = () => openPlayer(el.dataset.aid, el.dataset.bvid, el.dataset.cid, true);
     });
 
     loadMainComments(d.aid, locateComment);
@@ -3730,7 +3856,7 @@
       initSteinVideo(d.aid, state.playerCid, d.graph_version);
     } else {
       resetSteinState();
-      loadMainVideoStream(d.aid, state.playerCid);
+      loadMainVideoStream(d.aid, state.playerCid, resumeTime, true);
     }
     loadMainUserStatus(d.aid, state.playerUpMid);
   }
@@ -4086,9 +4212,10 @@
     $("playerFollowBtn").textContent = state.playerFollowing ? "已关注" : "+ 关注";
   }
 
-  async function loadMainVideoStream(aid, cid, resumeTime = 0) {
+  async function loadMainVideoStream(aid, cid, resumeTime = 0, reloadMeta = null) {
     $("playerLoading").classList.remove("hidden");
-    if (resumeTime === 0) {
+    const shouldReloadMeta = reloadMeta !== null ? Boolean(reloadMeta) : resumeTime === 0;
+    if (shouldReloadMeta) {
       if (mainDanmaku) mainDanmaku.clear();
       loadDanmakuInto(cid, mainDanmaku, $("mainDanmakuCount"));
       loadSubtitlesFor("main", aid, cid);
@@ -4134,7 +4261,7 @@
       list = [locatedReply, ...list.filter((r) => String(r.rpid) !== String(locatedReply.rpid))];
     }
     const panel = $("playerCommentsPanel");
-    renderCommentsInto(panel, list, aid, "main");
+    renderCommentsInto(panel, list, aid, "main", res.data?.up_mid || state.playerUpMid);
     if (locatedReply) {
       requestAnimationFrame(() => {
         const targetEl = panel.querySelector(".sub-reply-row.located-target") || panel.querySelector(".comment-item.located");
@@ -4153,6 +4280,8 @@
     }
     stopHistoryHeartbeat();
     state.playerOpen = false;
+    state.playerStack = [];
+    syncPlayerBackBtn();
     clearMediaSource($("mainVideo"), $("mainAudio"));
     if (mainDanmaku) mainDanmaku.clear();
     subPlayers.main.seq++;
@@ -4275,7 +4404,10 @@
     $("liveUpscaleSelect").addEventListener("change", onUpscaleChange);
 
     document.querySelectorAll(".nav-item").forEach((btn) => {
-      btn.addEventListener("click", () => switchView(btn.dataset.view));
+      btn.addEventListener("click", () => {
+        state.spaceReturnPlayer = null;
+        switchView(btn.dataset.view);
+      });
     });
 
     window.addEventListener("resize", () => {
@@ -4843,7 +4975,19 @@
     });
 
     // Player modal controls
-    $("closePlayerBtn").addEventListener("click", closePlayer);
+    $("closePlayerBtn").addEventListener("click", handlePlayerBack);
+    // Support mouse Back side-button (button 3) for natural PC back navigation
+    window.addEventListener("mouseup", (e) => {
+      if (e.button === 3) {
+        if (state.playerOpen) {
+          e.preventDefault();
+          handlePlayerBack();
+        } else if (state.view === "space" && $("spaceBackBtn")) {
+          e.preventDefault();
+          $("spaceBackBtn").click();
+        }
+      }
+    });
     $("mainVideo").addEventListener("playing", () => $("playerLoading").classList.add("hidden"));
     $("mainVideo").addEventListener("waiting", () => $("playerLoading").classList.remove("hidden"));
     $("mainVideo").addEventListener("canplay", () => $("playerLoading").classList.add("hidden"));
@@ -5039,16 +5183,27 @@
     $("mainCommentForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       const msg = $("mainCommentInput").value.trim();
-      if (!msg) return;
+      const pics = getReadyCommentDraftImages("main");
+      if (hasUploadingCommentImages("main")) {
+        toast("图片正在上传中，请稍候...");
+        return;
+      }
+      if (!msg && !pics.length) return;
       const target = replyTargets.main;
       const payload = { aid: state.playerAid, message: msg };
+      if (pics.length) payload.pictures = pics;
       if (target) {
         payload.root = target.root;
         payload.parent = target.parent;
       }
+      const btn = $("mainCommentSendBtn");
+      if (btn) btn.disabled = true;
       const res = await apiPost("/api/comment/add", payload);
+      if (btn) btn.disabled = false;
       if (res.code === 0) {
         $("mainCommentInput").value = "";
+        clearCommentDraftImages("main");
+        closeEmotePicker();
         setReplyTarget("main", null);
         toast(target ? "回复发布成功" : "评论发布成功");
         loadMainComments(state.playerAid);
@@ -5057,8 +5212,12 @@
       }
     });
     $("mainCommentInput").addEventListener("keydown", (e) => {
-      if (e.key === "Escape") setReplyTarget("main", null);
+      if (e.key === "Escape") {
+        closeEmotePicker();
+        setReplyTarget("main", null);
+      }
     });
+    bindCommentComposerTools("main");
 
     // Live modal controls
     $("closeLiveBtn").addEventListener("click", closeLivePlayer);
@@ -5547,16 +5706,27 @@
       e.preventDefault();
       const item = state.storyList[state.storyIndex];
       const msg = $("storyCommentInput").value.trim();
-      if (!item || !msg) return;
+      const pics = getReadyCommentDraftImages("story");
+      if (hasUploadingCommentImages("story")) {
+        toast("图片正在上传中，请稍候...");
+        return;
+      }
+      if (!item || (!msg && !pics.length)) return;
       const target = replyTargets.story;
       const payload = { aid: item.aid, message: msg };
+      if (pics.length) payload.pictures = pics;
       if (target) {
         payload.root = target.root;
         payload.parent = target.parent;
       }
+      const btn = $("storyCommentSendBtn");
+      if (btn) btn.disabled = true;
       const res = await apiPost("/api/comment/add", payload);
+      if (btn) btn.disabled = false;
       if (res.code === 0) {
         $("storyCommentInput").value = "";
+        clearCommentDraftImages("story");
+        closeEmotePicker();
         setReplyTarget("story", null);
         toast(target ? "回复发布成功" : "评论发布成功");
         loadStoryComments(item.aid);
@@ -5565,8 +5735,12 @@
       }
     });
     $("storyCommentInput").addEventListener("keydown", (e) => {
-      if (e.key === "Escape") setReplyTarget("story", null);
+      if (e.key === "Escape") {
+        closeEmotePicker();
+        setReplyTarget("story", null);
+      }
     });
+    bindCommentComposerTools("story");
 
     // Image Lightbox viewer controls (delegated click for comment & dynamic images)
     $("closeImageViewerBtn").addEventListener("click", closeImageViewer);
@@ -5597,15 +5771,27 @@
         !e.target.closest("#storySettingsPopover") &&
         !e.target.closest("#storyMoreSettingsBtn") &&
         !e.target.closest("#phoneSettingsBtn") &&
-        !e.target.closest("#dmSettingsPanel")
+        !e.target.closest("#dmSettingsPanel") &&
+        !e.target.closest(".glass-select-menu")
       ) {
         $("storySettingsPopover").classList.add("hidden");
       }
       if (
         !e.target.closest("#mainSubtitlePopover") &&
-        !e.target.closest("#mainSubtitleBtn")
+        !e.target.closest("#mainSubtitleBtn") &&
+        !e.target.closest(".glass-select-menu")
       ) {
         $("mainSubtitlePopover")?.classList.add("hidden");
+      }
+      if (!e.target.closest(".glass-select") && !e.target.closest(".glass-select-menu")) {
+        closeGlassSelectMenu();
+      }
+      if (
+        !e.target.closest("#emotePickerPopover") &&
+        !e.target.closest("#mainEmoteBtn") &&
+        !e.target.closest("#storyEmoteBtn")
+      ) {
+        closeEmotePicker();
       }
     });
 
@@ -5856,6 +6042,14 @@
       if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
 
       if (e.key === "Escape") {
+        if (activeGlassSelectMenu) {
+          closeGlassSelectMenu();
+          return;
+        }
+        if (!$("emotePickerPopover")?.classList.contains("hidden")) {
+          closeEmotePicker();
+          return;
+        }
         hidePopover();
         $("dmSettingsPanel").classList.add("hidden");
         $("storySettingsPopover").classList.add("hidden");
@@ -5869,7 +6063,7 @@
         else if (appFullscreenEl || document.fullscreenElement) exitAppFullscreen();
         else if (state.phoneMode) exitPhoneStoryMode();
         else if (state.liveOpen) closeLivePlayer();
-        else if (state.playerOpen) closePlayer();
+        else if (state.playerOpen) handlePlayerBack();
         if (!$("loginModal").classList.contains("hidden")) closeLoginModal();
         return;
       }
@@ -6417,6 +6611,442 @@
   }
 
   // ------------------------------------------------------------------
+  // Comment Emote Picker & Image Upload (File Picker + Ctrl+V Paste)
+  // ------------------------------------------------------------------
+  const commentDraftImages = { main: [], story: [] };
+  let emotePackagesCache = null;
+  let emoteActivePkgIdx = 0;
+  let emoteTargetScope = "main";
+
+  function loadRecentEmotes() {
+    try {
+      const arr = JSON.parse(localStorage.getItem("bili_recent_emotes") || "[]");
+      return Array.isArray(arr) ? arr.slice(0, 24) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function recordRecentEmote(em) {
+    if (!em || !em.text) return;
+    const prev = loadRecentEmotes().filter((x) => x.text !== em.text);
+    prev.unshift({ text: em.text, alias: em.alias || em.text, url: em.url || "", size: em.size || 1 });
+    localStorage.setItem("bili_recent_emotes", JSON.stringify(prev.slice(0, 24)));
+  }
+
+  function insertTextAtCursor(inputEl, text) {
+    if (!inputEl) return;
+    const start = typeof inputEl.selectionStart === "number" ? inputEl.selectionStart : inputEl.value.length;
+    const end = typeof inputEl.selectionEnd === "number" ? inputEl.selectionEnd : start;
+    const before = inputEl.value.slice(0, start);
+    const after = inputEl.value.slice(end);
+    inputEl.value = before + text + after;
+    const pos = start + text.length;
+    inputEl.focus();
+    try {
+      inputEl.setSelectionRange(pos, pos);
+    } catch {}
+  }
+
+  function closeEmotePicker() {
+    $("emotePickerPopover")?.classList.add("hidden");
+    $("mainEmoteBtn")?.classList.remove("active");
+    $("storyEmoteBtn")?.classList.remove("active");
+  }
+
+  function renderEmotePickerContent() {
+    const grid = $("emotePickerGrid");
+    const tabs = $("emotePickerTabs");
+    const titleEl = $("emotePickerTitle");
+    if (!grid || !tabs) return;
+    const pkgs = Array.isArray(emotePackagesCache) ? emotePackagesCache : [];
+    const recent = loadRecentEmotes();
+    const allTabs = recent.length
+      ? [{ id: -1, text: "最近使用", icon: "", type: 1, emotes: recent }, ...pkgs]
+      : pkgs;
+
+    if (!allTabs.length) {
+      grid.className = "emote-picker-grid";
+      grid.innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">暂无可用表情包</div>`;
+      tabs.innerHTML = "";
+      return;
+    }
+    if (emoteActivePkgIdx >= allTabs.length) emoteActivePkgIdx = 0;
+    const activePkg = allTabs[emoteActivePkgIdx];
+    if (titleEl) titleEl.textContent = activePkg.text || "表情包";
+
+    const isKaomoji = activePkg.type === 4;
+    const isLarge = !isKaomoji && activePkg.emotes.some((e) => Number(e.size || 1) >= 2);
+    grid.className = `emote-picker-grid${isKaomoji ? " is-kaomoji" : isLarge ? " is-large" : ""}`;
+    grid.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    for (const em of activePkg.emotes || []) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.title = em.alias || em.text;
+      if (isKaomoji || !em.url) {
+        btn.className = "emote-cell emote-kaomoji-cell";
+        btn.textContent = em.text;
+      } else {
+        btn.className = "emote-cell";
+        const shortName = (em.alias || em.text).replace(/^\[|\]$/g, "").split("_").pop();
+        btn.innerHTML =
+          `<img src="${proxyImg(em.url, "@96w_96h_1c.webp")}" loading="lazy" alt="${escapeHtml(em.text)}" />` +
+          (isLarge ? `<span class="emote-cell-name">${escapeHtml(shortName)}</span>` : "");
+      }
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const inputEl = $(emoteTargetScope === "story" ? "storyCommentInput" : "mainCommentInput");
+        insertTextAtCursor(inputEl, em.text);
+        recordRecentEmote(em);
+      });
+      frag.appendChild(btn);
+    }
+    grid.appendChild(frag);
+    grid.scrollTop = 0;
+
+    tabs.innerHTML = "";
+    allTabs.forEach((p, idx) => {
+      const tBtn = document.createElement("button");
+      tBtn.type = "button";
+      tBtn.className = `emote-tab-btn${idx === emoteActivePkgIdx ? " active" : ""}`;
+      tBtn.title = p.text;
+      if (p.icon) {
+        tBtn.innerHTML = `<img src="${proxyImg(p.icon, "@48w_48h_1c.webp")}" alt="" />`;
+      } else {
+        tBtn.textContent = p.text.slice(0, 3);
+      }
+      tBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        emoteActivePkgIdx = idx;
+        renderEmotePickerContent();
+      });
+      tabs.appendChild(tBtn);
+    });
+  }
+
+  async function toggleEmotePicker(scope, anchorBtn) {
+    const pop = $("emotePickerPopover");
+    if (!pop || !anchorBtn) return;
+    const isSameOpen = !pop.classList.contains("hidden") && emoteTargetScope === scope;
+    if (isSameOpen) {
+      closeEmotePicker();
+      return;
+    }
+    syncFullscreenOverlays();
+    emoteTargetScope = scope;
+    $("mainEmoteBtn")?.classList.toggle("active", scope === "main");
+    $("storyEmoteBtn")?.classList.toggle("active", scope === "story");
+
+    pop.classList.remove("hidden");
+    const rect = anchorBtn.getBoundingClientRect();
+    const popW = Math.min(356, window.innerWidth - 20);
+    const popH = Math.min(318, window.innerHeight - 24);
+    let left = Math.min(rect.left, window.innerWidth - popW - 10);
+    left = Math.max(10, left);
+    pop.style.left = `${Math.round(left)}px`;
+
+    const spaceBelow = window.innerHeight - rect.bottom;
+    if (spaceBelow >= popH + 12 || spaceBelow >= rect.top) {
+      pop.style.top = `${Math.round(Math.min(rect.bottom + 8, window.innerHeight - popH - 10))}px`;
+      pop.style.bottom = "auto";
+    } else {
+      pop.style.bottom = `${Math.round(Math.max(10, window.innerHeight - rect.top + 8))}px`;
+      pop.style.top = "auto";
+    }
+
+    if (!emotePackagesCache) {
+      $("emotePickerGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">正在加载 B 站表情包...</div>`;
+      const res = await apiGet("/api/comment/emotes");
+      if (res.code === 0 && Array.isArray(res.data?.packages)) {
+        emotePackagesCache = res.data.packages;
+        emoteActivePkgIdx = loadRecentEmotes().length ? 1 : 0; // default to 小黄脸 on first open
+      } else {
+        emotePackagesCache = [];
+      }
+    }
+    renderEmotePickerContent();
+  }
+
+  function renderCommentDraftImages(scope) {
+    const box = $(scope === "story" ? "storyCommentImgDraft" : "mainCommentImgDraft");
+    if (!box) return;
+    const list = commentDraftImages[scope] || [];
+    box.classList.toggle("hidden", list.length === 0);
+    box.innerHTML = "";
+    list.forEach((it, idx) => {
+      const card = document.createElement("div");
+      card.className = `comment-draft-thumb${it.uploading ? " uploading" : ""}`;
+      card.innerHTML = `
+        <img src="${it.previewUrl}" alt="" />
+        ${it.uploading ? '<div class="comment-draft-uploading">上传中</div>' : ""}
+        <button type="button" class="comment-draft-remove" title="移除图片">✕</button>
+      `;
+      card.querySelector(".comment-draft-remove").addEventListener("click", () => {
+        list.splice(idx, 1);
+        renderCommentDraftImages(scope);
+      });
+      box.appendChild(card);
+    });
+  }
+
+  function getReadyCommentDraftImages(scope) {
+    return (commentDraftImages[scope] || [])
+      .filter((x) => !x.uploading && x.uploaded && x.uploaded.img_src)
+      .map((x) => x.uploaded);
+  }
+
+  function hasUploadingCommentImages(scope) {
+    return (commentDraftImages[scope] || []).some((x) => x.uploading);
+  }
+
+  function clearCommentDraftImages(scope) {
+    commentDraftImages[scope] = [];
+    renderCommentDraftImages(scope);
+  }
+
+  function uploadCommentFiles(scope, files) {
+    if (!state.loggedIn) {
+      toast("请先扫码登录再上传评论图片");
+      return;
+    }
+    const list = commentDraftImages[scope];
+    for (const file of Array.from(files || [])) {
+      if (!file || !file.type.startsWith("image/")) continue;
+      if (list.length >= 3) {
+        toast("单条评论最多上传 3 张图片");
+        break;
+      }
+      const reader = new FileReader();
+      const entry = { previewUrl: "", uploading: true, uploaded: null };
+      list.push(entry);
+      reader.onload = async () => {
+        const dataUrl = String(reader.result || "");
+        entry.previewUrl = dataUrl;
+        renderCommentDraftImages(scope);
+        const res = await apiPost("/api/comment/upload_image", {
+          data_url: dataUrl,
+          filename: file.name || "comment.png",
+        });
+        entry.uploading = false;
+        if (res.code === 0 && res.data?.img_src) {
+          entry.uploaded = res.data;
+        } else {
+          const i = list.indexOf(entry);
+          if (i >= 0) list.splice(i, 1);
+          toast(res.message || "图片上传失败");
+        }
+        renderCommentDraftImages(scope);
+      };
+      reader.readAsDataURL(file);
+    }
+  }
+
+  function bindCommentComposerTools(scope) {
+    const emoteBtn = $(scope === "story" ? "storyEmoteBtn" : "mainEmoteBtn");
+    const imgBtn = $(scope === "story" ? "storyImgUploadBtn" : "mainImgUploadBtn");
+    const fileInput = $(scope === "story" ? "storyImgFileInput" : "mainImgFileInput");
+    const textInput = $(scope === "story" ? "storyCommentInput" : "mainCommentInput");
+
+    emoteBtn?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleEmotePicker(scope, emoteBtn);
+    });
+    imgBtn?.addEventListener("click", () => {
+      if (!state.loggedIn) {
+        toast("请先扫码登录再上传评论图片");
+        return;
+      }
+      if ((commentDraftImages[scope] || []).length >= 3) {
+        toast("单条评论最多上传 3 张图片");
+        return;
+      }
+      fileInput?.click();
+    });
+    fileInput?.addEventListener("change", () => {
+      if (fileInput.files?.length) {
+        uploadCommentFiles(scope, fileInput.files);
+        fileInput.value = "";
+      }
+    });
+    textInput?.addEventListener("paste", (e) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const imgFiles = [];
+      for (const it of items) {
+        if (it.kind === "file" && it.type.startsWith("image/")) {
+          const f = it.getAsFile();
+          if (f) imgFiles.push(f);
+        }
+      }
+      if (imgFiles.length) {
+        e.preventDefault();
+        uploadCommentFiles(scope, imgFiles);
+      }
+    });
+  }
+
+  $("closeEmotePickerBtn")?.addEventListener("click", closeEmotePicker);
+
+  // ------------------------------------------------------------------
+  // Unified Liquid Glass Custom Select Enhancer (Zero Native OS Dropdowns)
+  // ------------------------------------------------------------------
+  let activeGlassSelectMenu = null;
+  let activeGlassSelectWrap = null;
+
+  function closeGlassSelectMenu() {
+    if (activeGlassSelectMenu) {
+      activeGlassSelectMenu.remove();
+      activeGlassSelectMenu = null;
+    }
+    if (activeGlassSelectWrap) {
+      activeGlassSelectWrap.classList.remove("is-open");
+      activeGlassSelectWrap = null;
+    }
+  }
+
+  function initGlassSelects() {
+    const valDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+    const chevronSvg = `<svg class="glass-select-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
+    const checkSvg = `<svg class="glass-select-check" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
+
+    const enhance = (sel) => {
+      if (!sel || sel.dataset.glassEnhanced) return;
+      sel.dataset.glassEnhanced = "1";
+
+      const isVp = sel.classList.contains("vp-select");
+      const isPill = sel.classList.contains("select-pill");
+      const variantCls = isVp ? "variant-vp" : (isPill ? "variant-pill" : "variant-ctrl");
+      const adaptiveTheme = isPill; // header pills adapt to light/dark; video-bar & dark popovers stay cinema-dark
+
+      const wrap = document.createElement("div");
+      wrap.className = "glass-select";
+      const trigger = document.createElement("button");
+      trigger.type = "button";
+      trigger.className = `glass-select-trigger ${variantCls}`;
+      trigger.innerHTML = `<span class="glass-select-label"></span>${chevronSvg}`;
+      const labelEl = trigger.querySelector(".glass-select-label");
+
+      sel.parentNode.insertBefore(wrap, sel);
+      wrap.appendChild(sel);
+      wrap.appendChild(trigger);
+      sel.classList.add("native-select-hidden");
+      sel.tabIndex = -1;
+
+      const syncVisual = () => {
+        const opt = sel.selectedOptions && sel.selectedOptions[0]
+          ? sel.selectedOptions[0]
+          : sel.options[sel.selectedIndex] || sel.options[0];
+        labelEl.textContent = opt ? opt.textContent : "";
+        wrap.classList.toggle("hidden", sel.classList.contains("hidden"));
+        trigger.classList.toggle("audio-select", sel.classList.contains("audio-select"));
+        trigger.classList.toggle("is-hires", sel.classList.contains("is-hires"));
+        trigger.classList.toggle("is-dolby", sel.classList.contains("is-dolby"));
+        trigger.disabled = sel.disabled;
+        if (sel.title) trigger.title = sel.title;
+      };
+
+      // Hook programmatic `sel.value = ...` so trigger label stays 100% synced immediately
+      if (valDesc && valDesc.get && valDesc.set) {
+        Object.defineProperty(sel, "value", {
+          configurable: true,
+          get() {
+            return valDesc.get.call(this);
+          },
+          set(v) {
+            valDesc.set.call(this, v);
+            syncVisual();
+          },
+        });
+      }
+
+      const mo = new MutationObserver(syncVisual);
+      mo.observe(sel, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ["class", "title", "disabled"],
+      });
+      sel.addEventListener("change", syncVisual);
+      syncVisual();
+
+      trigger.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (activeGlassSelectWrap === wrap) {
+          closeGlassSelectMenu();
+          return;
+        }
+        closeGlassSelectMenu();
+
+        const opts = Array.from(sel.options || []);
+        if (!opts.length) return;
+
+        const menu = document.createElement("div");
+        menu.className = `glass-select-menu${adaptiveTheme ? " theme-adaptive" : ""}`;
+        const curVal = sel.value;
+
+        for (const o of opts) {
+          const item = document.createElement("button");
+          item.type = "button";
+          const isCur = o.value === curVal;
+          const isHiRes = o.value === "30251";
+          const isDolby = o.value === "30250";
+          item.className = `glass-select-opt${isCur ? " active" : ""}${isHiRes ? " opt-hires" : ""}${isDolby ? " opt-dolby" : ""}`;
+          item.innerHTML = `<span>${escapeHtml(o.textContent || "")}</span>${checkSvg}`;
+          item.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const changed = sel.value !== o.value;
+            sel.value = o.value;
+            closeGlassSelectMenu();
+            if (changed) {
+              sel.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+          });
+          menu.appendChild(item);
+        }
+
+        const host = document.fullscreenElement || document.body;
+        host.appendChild(menu);
+        activeGlassSelectMenu = menu;
+        activeGlassSelectWrap = wrap;
+        wrap.classList.add("is-open");
+
+        // Smart upward/downward viewport positioning (always flips upward inside bottom player bar)
+        const rect = trigger.getBoundingClientRect();
+        const menuRect = menu.getBoundingClientRect();
+        const preferUp = Boolean(trigger.closest(".vp-controls"));
+        const spaceBelow = window.innerHeight - rect.bottom;
+        const spaceAbove = rect.top;
+        const openUp = preferUp || (spaceBelow < menuRect.height + 12 && spaceAbove > spaceBelow);
+
+        const menuW = Math.max(menuRect.width, rect.width);
+        menu.style.minWidth = `${Math.ceil(rect.width)}px`;
+        let left = rect.right - menuW;
+        if (left < 8) left = rect.left;
+        left = Math.max(8, Math.min(left, window.innerWidth - menuW - 8));
+        menu.style.left = `${Math.round(left)}px`;
+
+        if (openUp) {
+          menu.classList.add("open-up");
+          menu.style.bottom = `${Math.max(8, Math.round(window.innerHeight - rect.top + 8))}px`;
+          menu.style.top = "auto";
+        } else {
+          menu.classList.add("open-down");
+          menu.style.top = `${Math.round(rect.bottom + 8)}px`;
+          menu.style.bottom = "auto";
+        }
+      });
+    };
+
+    document.querySelectorAll("select").forEach(enhance);
+    window.addEventListener("resize", closeGlassSelectMenu);
+    window.addEventListener("blur", closeGlassSelectMenu);
+  }
+
+  // ------------------------------------------------------------------
   // Bootstrap
   // ------------------------------------------------------------------
   async function boot() {
@@ -6432,6 +7062,7 @@
     });
 
     applyTheme();
+    initGlassSelects();
     initEvents();
     bindUpdateEvents();
     bindMessageEvents();
