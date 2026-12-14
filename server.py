@@ -37,7 +37,7 @@ ROOT_DIR = DATA_DIR
 STATIC_DIR = BUNDLE_DIR / "static"
 CUSTOM_BG_GLOB = "custom_bg.*"
 
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 GITHUB_REPO = "shennaiqile-stack/BiliPC"
 ALLOWED_UPDATE_HOSTS = (
     "github.com",
@@ -127,7 +127,7 @@ UPDATE_STATE: dict[str, Any] = {
     "error": "",
 }
 
-# Native Win32 borderless fullscreen state (replaces Chromium Fullscreen API so no browser X bubble ever appears)
+# Native Win32 borderless fullscreen & phone mini-window state
 WIN_FS_LOCK = threading.Lock()
 WIN_FS_STATE: dict[str, Any] = {
     "active": False,
@@ -136,6 +136,13 @@ WIN_FS_STATE: dict[str, Any] = {
     "exstyle": 0,
     "was_maximized": False,
     "rect": (0, 0, 0, 0),
+}
+WIN_PHONE_STATE: dict[str, Any] = {
+    "active": False,
+    "hwnd": 0,
+    "was_maximized": False,
+    "rect": (0, 0, 0, 0),
+    "topmost": False,
 }
 
 
@@ -272,6 +279,161 @@ def set_native_window_fullscreen(enabled: bool) -> dict[str, Any]:
                     user32.ShowWindow(hwnd, SW_MAXIMIZE)
             WIN_FS_STATE["active"] = False
             return {"code": 0, "data": {"active": False, "supported": True}}
+
+
+def set_native_window_phone_mode(enabled: bool, always_on_top: bool | None = None) -> dict[str, Any]:
+    """Resize/dock the desktop window into a 9:16 smartphone-like mini window (and restore cleanly)."""
+    if sys.platform != "win32":
+        return {"code": 0, "data": {"active": False, "supported": False, "topmost": False}}
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    HWND_TOP = 0
+    HWND_TOPMOST = -1
+    HWND_NOTOPMOST = -2
+    SWP_NOOWNERZORDER = 0x0200
+    SWP_SHOWWINDOW = 0x0040
+    SWP_NOMOVE = 0x0002
+    SWP_NOSIZE = 0x0001
+    MONITOR_DEFAULTTONEAREST = 2
+    SW_MAXIMIZE = 3
+    SW_RESTORE = 9
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    # Ensure fullscreen is exited first so we capture/restore the real normal window geometry
+    if enabled and WIN_FS_STATE.get("active"):
+        set_native_window_fullscreen(False)
+
+    with WIN_FS_LOCK:
+        if enabled:
+            hwnd = _find_bilipc_hwnd()
+            if not hwnd:
+                return {"code": -1, "message": "未找到主窗口"}
+            if not WIN_PHONE_STATE["active"]:
+                was_max = bool(user32.IsZoomed(hwnd))
+                if was_max:
+                    user32.ShowWindow(hwnd, SW_RESTORE)
+                rect = wintypes.RECT()
+                user32.GetWindowRect(hwnd, ctypes.byref(rect))
+                WIN_PHONE_STATE.update(
+                    {
+                        "active": True,
+                        "hwnd": hwnd,
+                        "was_maximized": was_max,
+                        "rect": (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top),
+                    }
+                )
+            topmost = WIN_PHONE_STATE["topmost"] if always_on_top is None else bool(always_on_top)
+            WIN_PHONE_STATE["topmost"] = topmost
+
+            hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            mi = MONITORINFO()
+            mi.cbSize = ctypes.sizeof(MONITORINFO)
+            if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                return {"code": -1, "message": "无法获取显示器信息"}
+
+            try:
+                dpi = int(user32.GetDpiForWindow(hwnd)) or 96
+            except Exception:
+                dpi = 96
+            scale = max(1.0, dpi / 96.0)
+
+            work = mi.rcWork
+            work_w = work.right - work.left
+            work_h = work.bottom - work.top
+            margin_y = int(28 * scale)
+            margin_x = int(24 * scale)
+
+            # Smartphone 9:16.2 proportion (~446 x 800 logical px), clamped to work area
+            target_h = min(work_h - margin_y * 2, int(810 * scale))
+            target_h = max(int(580 * scale), target_h)
+            target_w = int(round(target_h * 9.0 / 16.0))
+            target_w = max(int(400 * scale), min(target_w, int(work_w * 0.42)))
+
+            pos_x = work.right - target_w - margin_x
+            pos_y = work.top + max(0, (work_h - target_h) // 2)
+
+            z_order = HWND_TOPMOST if topmost else HWND_TOP
+            user32.SetWindowPos(
+                hwnd,
+                z_order,
+                pos_x,
+                pos_y,
+                target_w,
+                target_h,
+                SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            )
+            return {
+                "code": 0,
+                "data": {"active": True, "supported": True, "topmost": topmost},
+            }
+        else:
+            if not WIN_PHONE_STATE["active"]:
+                return {"code": 0, "data": {"active": False, "supported": True, "topmost": False}}
+            hwnd = WIN_PHONE_STATE["hwnd"] or _find_bilipc_hwnd()
+            if hwnd and user32.IsWindow(hwnd):
+                # Always remove topmost when returning to normal desktop mode
+                user32.SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+                )
+                x, y, w, h = WIN_PHONE_STATE["rect"]
+                user32.SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    x,
+                    y,
+                    max(900, w),
+                    max(620, h),
+                    SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                )
+                if WIN_PHONE_STATE["was_maximized"]:
+                    user32.ShowWindow(hwnd, SW_MAXIMIZE)
+            WIN_PHONE_STATE["active"] = False
+            return {"code": 0, "data": {"active": False, "supported": True, "topmost": False}}
+
+
+def set_native_window_topmost(enabled: bool) -> dict[str, Any]:
+    if sys.platform != "win32":
+        return {"code": 0, "data": {"topmost": False, "supported": False}}
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    HWND_TOPMOST = -1
+    HWND_NOTOPMOST = -2
+    SWP_NOMOVE = 0x0002
+    SWP_NOSIZE = 0x0001
+    SWP_NOOWNERZORDER = 0x0200
+
+    with WIN_FS_LOCK:
+        hwnd = WIN_PHONE_STATE.get("hwnd") or _find_bilipc_hwnd()
+        if not hwnd or not user32.IsWindow(hwnd):
+            return {"code": -1, "message": "未找到主窗口"}
+        topmost = bool(enabled)
+        user32.SetWindowPos(
+            hwnd,
+            HWND_TOPMOST if topmost else HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+        )
+        WIN_PHONE_STATE["topmost"] = topmost
+        return {"code": 0, "data": {"topmost": topmost, "supported": True}}
 
 
 def _parse_version(tag: str) -> tuple[int, ...]:
@@ -1093,6 +1255,8 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             force_mp4 = q("force_mp4", "0") == "1"
             prefer_codecs = q("codecs", "")
             exclude_codecs = q("exclude_codecs", "")
+            aqn = int(q("aqn", "0") or 0)
+            audio_caps = q("audio_caps", "flac")
             self._send_json(
                 client.get_play_url(
                     aid=aid,
@@ -1101,6 +1265,8 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                     force_mp4=force_mp4,
                     prefer_codecs=prefer_codecs,
                     exclude_codecs=exclude_codecs,
+                    aqn=aqn,
+                    audio_caps=audio_caps,
                 )
             )
             return
@@ -1149,6 +1315,14 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/danmaku":
             self._send_json(client.get_danmaku(cid=q("cid", "")))
+            return
+
+        if path == "/api/subtitles":
+            self._send_json(client.get_subtitles(aid=q("aid", ""), cid=q("cid", "")))
+            return
+
+        if path == "/api/subtitle/content":
+            self._send_json(client.get_subtitle_content(url=q("url", "")))
             return
 
         if path == "/api/ranking":
@@ -1543,6 +1717,22 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/window/fullscreen":
             enabled = bool(body.get("enabled"))
             self._send_json(set_native_window_fullscreen(enabled))
+            return
+
+        if path == "/api/window/phone_mode":
+            enabled = bool(body.get("enabled"))
+            topmost = body.get("always_on_top")
+            self._send_json(
+                set_native_window_phone_mode(
+                    enabled,
+                    always_on_top=(bool(topmost) if topmost is not None else None),
+                )
+            )
+            return
+
+        if path == "/api/window/topmost":
+            enabled = bool(body.get("enabled"))
+            self._send_json(set_native_window_topmost(enabled))
             return
 
         if path == "/api/file/reveal":

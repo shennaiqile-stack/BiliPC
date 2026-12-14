@@ -83,18 +83,28 @@
     prevView: "feed",
     loggedIn: false,
     user: null,
-    appVersion: "1.0.5",
+    appVersion: "1.0.6",
     imgOrigin: "",
     updateInfo: null,
     updatePollTimer: null,
     updateBusy: false,
     quality: Number(localStorage.getItem("bili_qn") || 80),
+    audioQuality: Number(localStorage.getItem("bili_aqn") || 0), // 0 = 自动最高 (Hi-Res 无损 > 杜比 > 192K)
+    audioCaps: "flac", // auto-calibrated via MediaSource.isTypeSupported at startup
     hiResCodecOrder: "13,12,7", // auto-calibrated via MediaCapabilities at startup for 4K 120fps HW decode
     theme: localStorage.getItem("bili_theme") || "dark",
     upscaleMode: localStorage.getItem("bili_upscale") || "off",
     upscaleSplit: false,
     dm: loadDmCfg(),
     bg: loadBgCfg(),
+    phoneMode: false,
+    phoneTopmost: localStorage.getItem("bili_phone_topmost") === "1",
+    sub: {
+      enabled: localStorage.getItem("bili_sub_enabled") === "1",
+      prefLan: localStorage.getItem("bili_sub_lan") || "",
+      size: localStorage.getItem("bili_sub_size") || "md",
+      bg: localStorage.getItem("bili_sub_bg") !== "0",
+    },
 
     // Grid pagination & feed instant-restore cache
     feedIdx: 0,
@@ -325,11 +335,18 @@
     const order = cands.map((c) => c.id);
     if (!order.includes(7)) order.push(7);
     state.hiResCodecOrder = order.join(",");
+    const aCaps = [];
+    if (mseOk('audio/mp4; codecs="flac"')) aCaps.push("flac");
+    if (mseOk('audio/mp4; codecs="ec-3"')) aCaps.push("ec-3");
+    state.audioCaps = aCaps.join(",");
   }
 
-  function buildPlayUrl(aid, cid, qn, extra = "") {
+  function buildPlayUrl(aid, cid, qn, extra = "", aqnOverride = null) {
     const codecsParam = state.hiResCodecOrder ? `&codecs=${encodeURIComponent(state.hiResCodecOrder)}` : "";
-    return `/api/playurl?aid=${encodeURIComponent(aid)}&cid=${encodeURIComponent(cid || "")}&qn=${encodeURIComponent(qn)}${codecsParam}${extra}`;
+    const aqnVal = aqnOverride !== null ? aqnOverride : state.audioQuality;
+    const aqnParam = aqnVal ? `&aqn=${encodeURIComponent(aqnVal)}` : "";
+    const capsParam = state.audioCaps ? `&audio_caps=${encodeURIComponent(state.audioCaps)}` : "";
+    return `/api/playurl?aid=${encodeURIComponent(aid)}&cid=${encodeURIComponent(cid || "")}&qn=${encodeURIComponent(qn)}${codecsParam}${aqnParam}${capsParam}${extra}`;
   }
 
   let mediaGenSeq = 0;
@@ -377,6 +394,24 @@
         }
         const curPos = Math.max(resumeTime, videoEl.currentTime || 0);
         destroyDashPlayer(videoEl);
+        // If Hi-Res FLAC or Dolby Atmos failed in MSE, retry SAME video quality with 192K AAC first!
+        const curAqn = Number(playData.audio_quality || 0);
+        if ((curAqn === 30251 || curAqn === 30250) && !videoEl.dataset.audioRetried) {
+          videoEl.dataset.audioRetried = "1";
+          const aRetry = await apiGet(buildPlayUrl(playData.aid, playData.cid, state.quality, "", 30280));
+          if (videoEl.dataset.mediaGen !== myGen) return;
+          if (aRetry.code === 0 && aRetry.data?.mode === "dash" && aRetry.data?.mpd_url) {
+            if (videoEl === $("mainVideo")) {
+              populateQualitySelect($("playerQualitySelect"), aRetry.data);
+              populateAudioSelect($("playerAudioSelect"), aRetry.data);
+            } else if (videoEl === activeStoryVideo) {
+              populateQualitySelect($("storyQualitySelect"), aRetry.data);
+              populateAudioSelect($("storyAudioSelect"), aRetry.data);
+            }
+            setMediaSource(videoEl, audioEl, aRetry.data, curPos, autoplay, false, excludedCodecs);
+            return;
+          }
+        }
         // Smart codec/CDN failover: try alternate codecs (e.g. AV1 -> HEVC -> AVC) at the SAME 4K 120fps quality before downgrading!
         const nextExcluded = Array.isArray(excludedCodecs) ? [...excludedCodecs] : [];
         if (playData.codecid && !nextExcluded.includes(playData.codecid)) {
@@ -388,8 +423,13 @@
           if (videoEl.dataset.mediaGen !== myGen) return;
           if (retryRes.code === 0 && retryRes.data?.mode === "dash" && retryRes.data?.mpd_url) {
             if (retryRes.data.mpd_key !== playData.mpd_key || nextExcluded.length === 1) {
-              if (videoEl === $("mainVideo")) populateQualitySelect($("playerQualitySelect"), retryRes.data);
-              else if (videoEl === activeStoryVideo) populateQualitySelect($("storyQualitySelect"), retryRes.data);
+              if (videoEl === $("mainVideo")) {
+                populateQualitySelect($("playerQualitySelect"), retryRes.data);
+                populateAudioSelect($("playerAudioSelect"), retryRes.data);
+              } else if (videoEl === activeStoryVideo) {
+                populateQualitySelect($("storyQualitySelect"), retryRes.data);
+                populateAudioSelect($("storyAudioSelect"), retryRes.data);
+              }
               setMediaSource(videoEl, audioEl, retryRes.data, curPos, autoplay, false, nextExcluded);
               return;
             }
@@ -483,6 +523,42 @@
     selectEl.value = String(currentQ);
   }
 
+  function fmtAudioBitrate(bw) {
+    const n = Number(bw || 0);
+    if (!n) return "";
+    if (n >= 1000000) return `${(n / 1000000).toFixed(2)}Mbps`;
+    return `${Math.round(n / 1000)}kbps`;
+  }
+
+  function populateAudioSelect(selectEl, playData) {
+    if (!selectEl) return;
+    const audios = Array.isArray(playData?.available_audios) ? playData.available_audios : [];
+    const curId = Number(playData?.audio_quality || 0);
+    selectEl.classList.remove("is-hires", "is-dolby");
+
+    if (!audios.length) {
+      selectEl.innerHTML = `<option value="0">标准音质</option>`;
+      selectEl.value = "0";
+      selectEl.title = "当前为标准音质";
+      return;
+    }
+
+    selectEl.innerHTML = audios
+      .map((a) => {
+        const bwTxt = fmtAudioBitrate(a.bandwidth);
+        const text = a.is_hires || a.is_dolby ? `${a.label}${bwTxt ? ` (${bwTxt})` : ""}` : a.label;
+        return `<option value="${a.id}" ${Number(a.id) === curId ? "selected" : ""}>${escapeHtml(text)}</option>`;
+      })
+      .join("");
+    selectEl.value = String(curId || audios[0].id);
+
+    const active = audios.find((a) => Number(a.id) === curId) || audios[0];
+    if (active?.is_hires) selectEl.classList.add("is-hires");
+    else if (active?.is_dolby) selectEl.classList.add("is-dolby");
+    const bw = fmtAudioBitrate(active?.bandwidth);
+    selectEl.title = `当前音质: ${active?.label || "标准"}${bw ? ` · ${bw}` : ""}${active?.codecs ? ` (${active.codecs})` : ""}`;
+  }
+
   // ------------------------------------------------------------------
   // Helpers
   // ------------------------------------------------------------------
@@ -569,6 +645,9 @@
 
   async function enterAppFullscreen(el) {
     if (!el) return;
+    if (state.phoneMode) {
+      await exitPhoneStoryMode(true);
+    }
     if (appFullscreenEl && appFullscreenEl !== el) {
       appFullscreenEl.classList.remove("app-fullscreen");
     }
@@ -597,6 +676,428 @@
     if (hadAppFs) {
       await apiPost("/api/window/fullscreen", { enabled: false }).catch(() => {});
       notifyAppFullscreenChange();
+    }
+  }
+
+  function syncPhoneModeUI() {
+    document.body.classList.toggle("is-phone-mode", state.phoneMode);
+    $("storyPhoneModeBtn")?.classList.toggle("active-ctrl", state.phoneMode);
+    $("phoneTopmostBtn")?.classList.toggle("active", state.phoneTopmost);
+    const drawerOpen = !$("storyCommentDrawer")?.classList.contains("hidden");
+    $("phoneDrawerScrim")?.classList.toggle("hidden", !(state.phoneMode && drawerOpen));
+    const doResize = () => {
+      if (storyDanmaku) storyDanmaku.resize();
+      if (storyUpscaler) storyUpscaler.resize();
+    };
+    setTimeout(doResize, 80);
+    setTimeout(doResize, 260);
+  }
+
+  async function enterPhoneStoryMode() {
+    if (appFullscreenEl || document.fullscreenElement) {
+      await exitAppFullscreen();
+    }
+    if (state.playerOpen) closePlayer();
+    if (state.liveOpen) closeLivePlayer();
+    if (state.view !== "story") {
+      switchView("story");
+    }
+    state.phoneMode = true;
+    $("storySettingsPopover")?.classList.add("hidden");
+    syncPhoneModeUI();
+    syncStoryVideoOrientation();
+    const res = await apiPost("/api/window/phone_mode", {
+      enabled: true,
+      always_on_top: state.phoneTopmost,
+    }).catch(() => null);
+    if (res && res.code === 0 && res.data) {
+      state.phoneTopmost = Boolean(res.data.topmost);
+      syncPhoneModeUI();
+    }
+    toast("已切换小屏短视频模式（滚轮/拖拽上下滑，Esc 退出）");
+  }
+
+  async function exitPhoneStoryMode(silent = false) {
+    if (!state.phoneMode) return;
+    state.phoneMode = false;
+    $("storySettingsPopover")?.classList.add("hidden");
+    syncPhoneModeUI();
+    await apiPost("/api/window/phone_mode", { enabled: false }).catch(() => {});
+    syncPhoneModeUI();
+    if (!silent) toast("已退出小屏模式");
+  }
+
+  function togglePhoneStoryMode() {
+    if (state.phoneMode) exitPhoneStoryMode();
+    else enterPhoneStoryMode();
+  }
+
+  async function togglePhoneTopmost() {
+    state.phoneTopmost = !state.phoneTopmost;
+    localStorage.setItem("bili_phone_topmost", state.phoneTopmost ? "1" : "0");
+    syncPhoneModeUI();
+    const res = await apiPost("/api/window/topmost", { enabled: state.phoneTopmost }).catch(() => null);
+    if (res && res.code === 0) {
+      toast(state.phoneTopmost ? "小屏已置顶" : "已取消窗口置顶");
+    }
+  }
+
+  function syncStoryVideoOrientation(videoEl = null) {
+    const wrap = $("storyVideoWrap");
+    if (!wrap) return;
+    const v = videoEl || getStoryVideo();
+    let isVert = false;
+    if (v && v.videoWidth > 0 && v.videoHeight > 0) {
+      isVert = v.videoHeight > v.videoWidth * 1.1;
+    } else {
+      const cur = state.storyList[state.storyIndex];
+      const dim = cur?.dimension;
+      if (dim && dim.width > 0 && dim.height > 0) {
+        isVert = dim.height > dim.width * 1.1;
+      } else {
+        isVert = true;
+      }
+    }
+    wrap.classList.toggle("is-vertical-video", isVert);
+  }
+
+  // ------------------------------------------------------------------
+  // Multilingual Subtitles Engine (Single & Dual-Language CC / AI Subtitles)
+  // ------------------------------------------------------------------
+  const subtitleCache = new Map();
+  const subPlayers = {
+    main: { seq: 0, aid: "", cid: "", tracks: [], primaryId: "", secondaryId: "", primaryCues: [], secondaryCues: [], lastPIdx: -2, lastSIdx: -2 },
+    story: { seq: 0, aid: "", cid: "", tracks: [], primaryId: "", secondaryId: "", primaryCues: [], secondaryCues: [], lastPIdx: -2, lastSIdx: -2 },
+  };
+
+  function saveSubPrefs() {
+    localStorage.setItem("bili_sub_enabled", state.sub.enabled ? "1" : "0");
+    localStorage.setItem("bili_sub_lan", state.sub.prefLan || "");
+    localStorage.setItem("bili_sub_size", state.sub.size || "md");
+    localStorage.setItem("bili_sub_bg", state.sub.bg ? "1" : "0");
+  }
+
+  function applySubtitleStylePrefs() {
+    const szCls = `sub-sz-${state.sub.size || "md"}`;
+    for (const ovId of ["mainSubtitleOverlay", "storySubtitleOverlay"]) {
+      const ov = $(ovId);
+      if (!ov) continue;
+      ov.classList.remove("sub-sz-sm", "sub-sz-md", "sub-sz-lg");
+      ov.classList.add(szCls);
+      ov.classList.toggle("sub-no-bg", !state.sub.bg);
+    }
+    document.querySelectorAll("#mainSubSizeGroup .sub-size-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.size === (state.sub.size || "md"));
+    });
+    const bgBtn = $("mainSubBgToggle");
+    if (bgBtn) {
+      bgBtn.classList.toggle("active-ctrl", state.sub.bg);
+      bgBtn.textContent = state.sub.bg ? "开启" : "关闭";
+    }
+  }
+
+  function findCueIndex(cues, t) {
+    if (!cues || !cues.length) return -1;
+    let lo = 0;
+    let hi = cues.length - 1;
+    let ans = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (cues[mid].from <= t) {
+        ans = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (ans >= 0 && t <= cues[ans].to) return ans;
+    return -1;
+  }
+
+  function clearSubtitleDisplay(which) {
+    const ov = $(which === "main" ? "mainSubtitleOverlay" : "storySubtitleOverlay");
+    const pEl = $(which === "main" ? "mainSubPrimary" : "storySubPrimary");
+    const sEl = $(which === "main" ? "mainSubSecondary" : "storySubSecondary");
+    if (pEl) pEl.textContent = "";
+    if (sEl) {
+      sEl.textContent = "";
+      sEl.classList.add("hidden");
+    }
+    if (ov) ov.classList.add("hidden");
+    subPlayers[which].lastPIdx = -2;
+    subPlayers[which].lastSIdx = -2;
+  }
+
+  function renderSubtitleAt(which, currentTime) {
+    const sp = subPlayers[which];
+    if (!sp || !sp.primaryId || !sp.primaryCues.length) {
+      if (sp && sp.lastPIdx !== -2) clearSubtitleDisplay(which);
+      return;
+    }
+    const pIdx = findCueIndex(sp.primaryCues, currentTime);
+    const sIdx = sp.secondaryId && sp.secondaryCues.length ? findCueIndex(sp.secondaryCues, currentTime) : -1;
+    if (pIdx === sp.lastPIdx && sIdx === sp.lastSIdx) return;
+    sp.lastPIdx = pIdx;
+    sp.lastSIdx = sIdx;
+
+    const ov = $(which === "main" ? "mainSubtitleOverlay" : "storySubtitleOverlay");
+    const pEl = $(which === "main" ? "mainSubPrimary" : "storySubPrimary");
+    const sEl = $(which === "main" ? "mainSubSecondary" : "storySubSecondary");
+    if (!ov || !pEl || !sEl) return;
+
+    const pText = pIdx >= 0 ? sp.primaryCues[pIdx].content : "";
+    const sText = sIdx >= 0 ? sp.secondaryCues[sIdx].content : "";
+
+    if (!pText && !sText) {
+      ov.classList.add("hidden");
+      return;
+    }
+    if (pText) {
+      pEl.textContent = pText;
+      pEl.classList.remove("hidden");
+    } else {
+      pEl.textContent = "";
+      pEl.classList.add("hidden");
+    }
+    if (sText) {
+      sEl.textContent = sText;
+      sEl.classList.remove("hidden");
+    } else {
+      sEl.textContent = "";
+      sEl.classList.add("hidden");
+    }
+    ov.classList.remove("hidden");
+  }
+
+  async function fetchSubtitleCues(url) {
+    if (!url) return [];
+    if (subtitleCache.has(url)) return subtitleCache.get(url);
+    const res = await apiGet(`/api/subtitle/content?url=${encodeURIComponent(url)}`);
+    const body = res.code === 0 && Array.isArray(res.data?.body) ? res.data.body : [];
+    if (body.length) {
+      subtitleCache.set(url, body);
+      if (subtitleCache.size > 40) {
+        const firstKey = subtitleCache.keys().next().value;
+        subtitleCache.delete(firstKey);
+      }
+    }
+    return body;
+  }
+
+  function formatSubLabel(track) {
+    if (!track) return "";
+    return track.is_ai && !track.lan_doc.includes("AI") && !track.lan_doc.includes("自动")
+      ? `${track.lan_doc} (AI)`
+      : track.lan_doc;
+  }
+
+  function syncSubtitleControls(which) {
+    const sp = subPlayers[which];
+    const hasTracks = sp.tracks.length > 0;
+    const activePrimary = sp.tracks.find((t) => t.id === sp.primaryId) || null;
+
+    if (which === "main") {
+      const btn = $("mainSubtitleBtn");
+      if (btn) {
+        btn.classList.toggle("active", Boolean(activePrimary));
+        btn.classList.toggle("no-sub", !hasTracks);
+        if (activePrimary) {
+          const shortName = activePrimary.lan_doc.replace(/（.*?）|\(.*?\)/g, "").slice(0, 4) || "开";
+          btn.textContent = sp.secondaryId ? `双语` : `字幕 ${shortName}`;
+        } else {
+          btn.textContent = hasTracks ? "字幕" : "无字幕";
+        }
+      }
+      const listEl = $("mainSubTrackList");
+      if (listEl) {
+        if (!hasTracks) {
+          listEl.innerHTML = `<div class="sub-empty-tip">${state.loggedIn ? "当前视频暂无可用字幕" : "当前暂无字幕（登录后可获取 AI 多语字幕）"}</div>`;
+        } else {
+          const items = [
+            `<button class="sub-track-item ${!sp.primaryId ? "active" : ""}" data-sub-id=""><span>关闭字幕</span></button>`,
+            ...sp.tracks.map(
+              (t) =>
+                `<button class="sub-track-item ${sp.primaryId === t.id ? "active" : ""}" data-sub-id="${escapeHtml(t.id)}"><span>${escapeHtml(t.lan_doc)}</span>${t.is_ai ? '<span class="sub-track-tag">AI</span>' : '<span class="sub-track-tag">官方</span>'}</button>`
+            ),
+          ];
+          listEl.innerHTML = items.join("");
+          listEl.querySelectorAll(".sub-track-item").forEach((el) => {
+            el.onclick = () => selectSubtitleTrack("main", el.dataset.subId || "", true);
+          });
+        }
+      }
+      const secRow = $("mainSubSecondRow");
+      const secSel = $("mainSubSecondSelect");
+      if (secRow && secSel) {
+        secRow.classList.toggle("hidden", sp.tracks.length < 2);
+        secSel.innerHTML =
+          `<option value="">关闭</option>` +
+          sp.tracks
+            .filter((t) => t.id !== sp.primaryId)
+            .map((t) => `<option value="${escapeHtml(t.id)}">${escapeHtml(formatSubLabel(t))}</option>`)
+            .join("");
+        secSel.value = sp.secondaryId || "";
+      }
+    } else {
+      const sel = $("storySubtitleSelect");
+      if (sel) {
+        if (!hasTracks) {
+          sel.innerHTML = `<option value="">无可用字幕</option>`;
+          sel.value = "";
+        } else {
+          sel.innerHTML =
+            `<option value="">关闭</option>` +
+            sp.tracks
+              .map((t) => `<option value="${escapeHtml(t.id)}">${escapeHtml(formatSubLabel(t))}</option>`)
+              .join("");
+          sel.value = sp.primaryId || "";
+        }
+      }
+      const secRow = $("storySubSecondRow");
+      const secSel = $("storySubtitleSubSelect");
+      if (secRow && secSel) {
+        secRow.classList.toggle("hidden", sp.tracks.length < 2);
+        secSel.innerHTML =
+          `<option value="">关闭</option>` +
+          sp.tracks
+            .filter((t) => t.id !== sp.primaryId)
+            .map((t) => `<option value="${escapeHtml(t.id)}">${escapeHtml(formatSubLabel(t))}</option>`)
+            .join("");
+        secSel.value = sp.secondaryId || "";
+      }
+      const pBtn = $("phoneSubtitleBtn");
+      if (pBtn) {
+        pBtn.classList.toggle("active", Boolean(activePrimary));
+        pBtn.classList.toggle("no-sub", !hasTracks);
+        pBtn.title = hasTracks
+          ? (activePrimary ? `字幕已开：${formatSubLabel(activePrimary)} (点击开关)` : "点击开启多语字幕 (C)")
+          : "当前视频暂无可用字幕";
+      }
+    }
+  }
+
+  async function selectSubtitleTrack(which, trackId, savePref = false) {
+    const sp = subPlayers[which];
+    if (!sp) return;
+    const seq = sp.seq;
+    sp.primaryId = trackId || "";
+    if (sp.secondaryId === sp.primaryId) {
+      sp.secondaryId = "";
+      sp.secondaryCues = [];
+    }
+    if (!sp.primaryId) {
+      sp.primaryCues = [];
+      sp.secondaryId = "";
+      sp.secondaryCues = [];
+      clearSubtitleDisplay(which);
+      if (savePref) {
+        state.sub.enabled = false;
+        saveSubPrefs();
+      }
+      syncSubtitleControls(which);
+      return;
+    }
+    const track = sp.tracks.find((t) => t.id === sp.primaryId);
+    if (!track) return;
+    if (savePref) {
+      state.sub.enabled = true;
+      state.sub.prefLan = track.lan || "";
+      saveSubPrefs();
+    }
+    syncSubtitleControls(which);
+    const cues = await fetchSubtitleCues(track.url);
+    if (sp.seq !== seq || sp.primaryId !== track.id) return;
+    sp.primaryCues = cues;
+    sp.lastPIdx = -2;
+    const v = which === "main" ? $("mainVideo") : getStoryVideo();
+    if (v) renderSubtitleAt(which, v.currentTime || 0);
+  }
+
+  async function selectSecondarySubtitleTrack(which, trackId) {
+    const sp = subPlayers[which];
+    if (!sp) return;
+    const seq = sp.seq;
+    sp.secondaryId = trackId || "";
+    if (!sp.secondaryId) {
+      sp.secondaryCues = [];
+      sp.lastSIdx = -2;
+      const v = which === "main" ? $("mainVideo") : getStoryVideo();
+      if (v) renderSubtitleAt(which, v.currentTime || 0);
+      syncSubtitleControls(which);
+      return;
+    }
+    if (!sp.primaryId && sp.tracks.length) {
+      const firstOther = sp.tracks.find((t) => t.id !== sp.secondaryId) || sp.tracks[0];
+      await selectSubtitleTrack(which, firstOther.id, true);
+    }
+    const track = sp.tracks.find((t) => t.id === sp.secondaryId);
+    if (!track) return;
+    syncSubtitleControls(which);
+    const cues = await fetchSubtitleCues(track.url);
+    if (sp.seq !== seq || sp.secondaryId !== track.id) return;
+    sp.secondaryCues = cues;
+    sp.lastSIdx = -2;
+    const v = which === "main" ? $("mainVideo") : getStoryVideo();
+    if (v) renderSubtitleAt(which, v.currentTime || 0);
+  }
+
+  function toggleSubtitleQuick(which) {
+    const sp = subPlayers[which];
+    if (!sp || !sp.tracks.length) {
+      toast(state.loggedIn ? "当前视频暂无可用字幕" : "当前暂无字幕，扫码登录后可获取更多 AI 多语字幕");
+      return;
+    }
+    if (sp.primaryId) {
+      selectSubtitleTrack(which, "", true);
+      toast("字幕已关闭");
+    } else {
+      const pref = pickPreferredSubtitle(sp.tracks);
+      selectSubtitleTrack(which, pref.id, true);
+      toast(`已开启字幕：${formatSubLabel(pref)}`);
+    }
+  }
+
+  function pickPreferredSubtitle(tracks) {
+    if (!tracks || !tracks.length) return null;
+    const pref = (state.sub.prefLan || "").toLowerCase();
+    if (pref) {
+      const exact = tracks.find((t) => t.lan.toLowerCase() === pref);
+      if (exact) return exact;
+      const base = pref.replace(/^ai-/, "").split("-")[0];
+      const near = tracks.find((t) => t.lan.toLowerCase().includes(base));
+      if (near) return near;
+    }
+    return tracks[0];
+  }
+
+  async function loadSubtitlesFor(which, aid, cid, isStillCurrent = null) {
+    const sp = subPlayers[which];
+    if (!sp) return;
+    const mySeq = ++sp.seq;
+    sp.aid = String(aid || "");
+    sp.cid = String(cid || "");
+    sp.tracks = [];
+    sp.primaryId = "";
+    sp.secondaryId = "";
+    sp.primaryCues = [];
+    sp.secondaryCues = [];
+    clearSubtitleDisplay(which);
+    syncSubtitleControls(which);
+
+    if (!aid || !cid) return;
+    const res = await apiGet(`/api/subtitles?aid=${encodeURIComponent(aid)}&cid=${encodeURIComponent(cid)}`);
+    if (sp.seq !== mySeq) return;
+    if (isStillCurrent && !isStillCurrent()) return;
+    if (which === "main" && (!state.playerOpen || String(state.playerCid) !== String(cid))) return;
+
+    const tracks = res.code === 0 && Array.isArray(res.data?.tracks) ? res.data.tracks : [];
+    sp.tracks = tracks;
+    syncSubtitleControls(which);
+    if (tracks.length && state.sub.enabled) {
+      const best = pickPreferredSubtitle(tracks);
+      if (best) {
+        await selectSubtitleTrack(which, best.id, false);
+      }
     }
   }
 
@@ -681,6 +1182,7 @@
     }
     $("storyDanmakuBtn").classList.toggle("active-ctrl", dm.enabled);
     $("storyDanmakuBtn").textContent = dm.enabled ? "弹幕: 开" : "弹幕: 关";
+    $("phoneDanmakuBtn")?.classList.toggle("active", dm.enabled);
 
     // Sync settings panel controls
     $("dmOpacityRange").value = String(dm.opacity);
@@ -841,6 +1343,9 @@
   function switchView(view, opts = {}) {
     if (appFullscreenEl || document.fullscreenElement) {
       exitAppFullscreen();
+    }
+    if (view !== "story" && state.phoneMode) {
+      exitPhoneStoryMode(true);
     }
     if (state.view === "feed" && view !== "feed") {
       state.feedScrollTop = $("gridView").scrollTop || 0;
@@ -2688,7 +3193,10 @@
       return;
     }
 
-    if (entry.playData) populateQualitySelect($("storyQualitySelect"), entry.playData);
+    if (entry.playData) {
+      populateQualitySelect($("storyQualitySelect"), entry.playData);
+      populateAudioSelect($("storyAudioSelect"), entry.playData);
+    }
 
     let video = getStoryVideo();
     if (preDecodedHit) {
@@ -2742,6 +3250,11 @@
       if (storyDanmaku) storyDanmaku.load(entry.danmakuItems);
     } else if (entry.cid) {
       loadDanmakuInto(entry.cid, storyDanmaku, null, () => mySeq === storyPlaySeq && state.view === "story");
+    }
+    $("storyPauseOverlay")?.classList.add("hidden");
+    syncStoryVideoOrientation(video);
+    if (entry.cid || item.cid) {
+      loadSubtitlesFor("story", item.aid, entry.cid || item.cid, () => mySeq === storyPlaySeq && state.view === "story");
     }
 
     // Watchdog: if DASH stalls for >4.5s without rendering a frame, automatically fallback to MP4!
@@ -2922,6 +3435,30 @@
       .join("");
   }
 
+  function fmtCommentTime(ts) {
+    const sec = Number(ts || 0);
+    if (!sec) return { label: "", full: "" };
+    const d = new Date(sec * 1000);
+    if (Number.isNaN(d.getTime())) return { label: "", full: "" };
+    const pad = (n) => String(n).padStart(2, "0");
+    const y = d.getFullYear();
+    const mo = pad(d.getMonth() + 1);
+    const da = pad(d.getDate());
+    const hh = pad(d.getHours());
+    const mm = pad(d.getMinutes());
+    const full = `${y}-${mo}-${da} ${hh}:${mm}`;
+    const now = new Date();
+    const diffSec = Math.floor((now.getTime() - d.getTime()) / 1000);
+    let label = "";
+    if (diffSec < 60) label = "刚刚";
+    else if (diffSec < 3600) label = `${Math.floor(diffSec / 60)} 分钟前`;
+    else if (diffSec < 86400) label = `${Math.floor(diffSec / 3600)} 小时前`;
+    else if (diffSec < 86400 * 7) label = `${Math.floor(diffSec / 86400)} 天前`;
+    else if (y === now.getFullYear()) label = `${mo}-${da} ${hh}:${mm}`;
+    else label = `${y}-${mo}-${da} ${hh}:${mm}`;
+    return { label, full };
+  }
+
   function renderCommentsInto(container, replies, aid = "", scope = "main") {
     if (!replies || replies.length === 0) {
       container.innerHTML = `<div class="empty-tip">暂无热门评论</div>`;
@@ -2937,13 +3474,16 @@
 
       const subs = r.sub_replies || [];
       const subHtml = subs
-        .map(
-          (sr) =>
-            `<div class="sub-reply-row${sr.is_target ? " located-target" : ""}" data-srpid="${escapeHtml(sr.rpid || "")}" data-suname="${escapeHtml(sr.uname || "")}">
-              <span><b>${escapeHtml(sr.uname)}</b>: ${renderRichCommentHtml(sr.message, sr.emotes)}</span>
-              ${sr.rpid ? `<button class="comment-reply-btn sub-reply-trigger">回复</button>` : ""}
-            </div>`
-        )
+        .map((sr) => {
+          const st = fmtCommentTime(sr.ctime);
+          return `<div class="sub-reply-row${sr.is_target ? " located-target" : ""}" data-srpid="${escapeHtml(sr.rpid || "")}" data-suname="${escapeHtml(sr.uname || "")}">
+              <span class="sub-reply-content"><b>${escapeHtml(sr.uname)}</b>: ${renderRichCommentHtml(sr.message, sr.emotes)}</span>
+              <span class="sub-reply-meta">
+                ${st.label ? `<span class="comment-time" title="${escapeHtml(st.full)}">${escapeHtml(st.label)}</span>` : ""}
+                ${sr.rpid ? `<button class="comment-reply-btn sub-reply-trigger">回复</button>` : ""}
+              </span>
+            </div>`;
+        })
         .join("");
 
       const picsHtml =
@@ -2955,6 +3495,7 @@
 
       const rcount = Number(r.rcount || 0);
       const needExpand = aid && r.rpid && rcount > subs.length;
+      const rt = fmtCommentTime(r.ctime);
 
       itemEl.innerHTML = `
         <img class="comment-avatar" src="${proxyImg(r.avatar)}" loading="lazy" alt="" />
@@ -2967,6 +3508,7 @@
           <div class="comment-text">${renderRichCommentHtml(r.message, r.emotes)}</div>
           ${picsHtml}
           <div class="comment-meta">
+            ${rt.label ? `<span class="comment-time" title="${escapeHtml(rt.full)}">${escapeHtml(rt.label)}</span>` : ""}
             <span>赞 ${fmtNum(r.like)}</span>
             ${r.rpid ? `<button class="comment-reply-btn root-reply-trigger">回复</button>` : ""}
           </div>
@@ -3009,11 +3551,15 @@
           const listBox = itemEl.querySelector(".sub-replies-list");
           if (pn === 1) listBox.innerHTML = "";
           for (const sr of res.data.replies || []) {
+            const st = fmtCommentTime(sr.ctime);
             const row = document.createElement("div");
             row.className = "sub-reply-row";
             row.innerHTML = `
-              <span><b>${escapeHtml(sr.uname)}</b>: ${renderRichCommentHtml(sr.message, sr.emotes)}</span>
-              <button class="comment-reply-btn">回复</button>
+              <span class="sub-reply-content"><b>${escapeHtml(sr.uname)}</b>: ${renderRichCommentHtml(sr.message, sr.emotes)}</span>
+              <span class="sub-reply-meta">
+                ${st.label ? `<span class="comment-time" title="${escapeHtml(st.full)}">${escapeHtml(st.label)}</span>` : ""}
+                <button class="comment-reply-btn">回复</button>
+              </span>
             `;
             row.querySelector(".comment-reply-btn").addEventListener("click", () => {
               setReplyTarget(scope, {
@@ -3042,6 +3588,9 @@
   // Widescreen Video Player Modal
   // ------------------------------------------------------------------
   async function openPlayer(aid, bvid = "", cid = "", forceWidescreen = false, locateComment = null) {
+    if (state.phoneMode) {
+      await exitPhoneStoryMode(true);
+    }
     pauseStoryVideo();
     if (mainDanmaku) mainDanmaku.clear();
     state.playerOpen = true;
@@ -3530,6 +4079,7 @@
     if (resumeTime === 0) {
       if (mainDanmaku) mainDanmaku.clear();
       loadDanmakuInto(cid, mainDanmaku, $("mainDanmakuCount"));
+      loadSubtitlesFor("main", aid, cid);
     }
 
     const res = await apiGet(buildPlayUrl(aid, cid, state.quality));
@@ -3540,7 +4090,9 @@
       return;
     }
     populateQualitySelect($("playerQualitySelect"), res.data);
+    populateAudioSelect($("playerAudioSelect"), res.data);
     const v = $("mainVideo");
+    delete v.dataset.audioRetried;
     v.playbackRate = Number($("playerSpeedSelect").value || 1);
     setMediaSource(v, $("mainAudio"), res.data, resumeTime, true);
     startHistoryHeartbeat(() => {
@@ -3591,6 +4143,9 @@
     state.playerOpen = false;
     clearMediaSource($("mainVideo"), $("mainAudio"));
     if (mainDanmaku) mainDanmaku.clear();
+    subPlayers.main.seq++;
+    clearSubtitleDisplay("main");
+    $("mainSubtitlePopover")?.classList.add("hidden");
     $("playerOverlay").classList.add("hidden");
     syncUpscalerUI();
     if (state.view === "story") {
@@ -3864,8 +4419,48 @@
         return;
       }
       populateQualitySelect($("storyQualitySelect"), playRes.data);
+      populateAudioSelect($("storyAudioSelect"), playRes.data);
+      delete getStoryVideo().dataset.audioRetried;
       setMediaSource(getStoryVideo(), $("storyAudio"), playRes.data, curTime, true);
       // Clear cached upcoming streams so future preloads use the new preferred quality
+      clearStandbyStoryVideo();
+      storyPreloadCache.clear();
+      preloadUpcomingStories();
+    });
+
+    // High-Quality Audio selectors (Hi-Res 无损 / 杜比全景声 / 192K / 132K / 64K)
+    $("playerAudioSelect")?.addEventListener("change", (e) => {
+      const aqn = Number(e.target.value || 0);
+      // Selecting the top available track saves 0 (auto highest) if it's Hi-Res/Dolby so future videos auto-pick Hi-Res too
+      state.audioQuality = aqn === 30251 ? 0 : aqn;
+      localStorage.setItem("bili_aqn", String(state.audioQuality));
+      const curTime = $("mainVideo").currentTime || 0;
+      toast(`正在切换音质: ${e.target.selectedOptions[0]?.textContent || ""}`);
+      if (state.playerAid && state.playerCid) {
+        loadMainVideoStream(state.playerAid, state.playerCid, curTime);
+      }
+    });
+
+    $("storyAudioSelect")?.addEventListener("change", async (e) => {
+      const aqn = Number(e.target.value || 0);
+      state.audioQuality = aqn === 30251 ? 0 : aqn;
+      localStorage.setItem("bili_aqn", String(state.audioQuality));
+      const item = state.storyList[state.storyIndex];
+      if (!item) return;
+      const curTime = getStoryVideo().currentTime || 0;
+      $("storyLoading").classList.remove("hidden");
+      toast(`正在切换音质: ${e.target.selectedOptions[0]?.textContent || ""}`);
+      const playRes = await apiGet(buildPlayUrl(item.aid, item.cid, state.quality, "", aqn));
+      if (state.view !== "story" || state.storyList[state.storyIndex]?.aid !== item.aid) return;
+      if (playRes.code !== 0 || !playRes.data?.url) {
+        $("storyLoading").classList.add("hidden");
+        toast("切换音质失败");
+        return;
+      }
+      populateQualitySelect($("storyQualitySelect"), playRes.data);
+      populateAudioSelect($("storyAudioSelect"), playRes.data);
+      delete getStoryVideo().dataset.audioRetried;
+      setMediaSource(getStoryVideo(), $("storyAudio"), playRes.data, curTime, true);
       clearStandbyStoryVideo();
       storyPreloadCache.clear();
       preloadUpcomingStories();
@@ -4506,11 +5101,19 @@
       vSlot.addEventListener("playing", () => {
         if (vSlot !== activeStoryVideo) return;
         $("storyLoading").classList.add("hidden");
+        $("storyPauseOverlay")?.classList.add("hidden");
         $("storyPlayPauseBtn").textContent = "暂停";
       });
       vSlot.addEventListener("pause", () => {
         if (vSlot !== activeStoryVideo) return;
         $("storyPlayPauseBtn").textContent = "播放";
+        if (state.view === "story" && vSlot.readyState >= 2) {
+          $("storyPauseOverlay")?.classList.remove("hidden");
+        }
+      });
+      vSlot.addEventListener("loadedmetadata", () => {
+        if (vSlot !== activeStoryVideo) return;
+        syncStoryVideoOrientation(vSlot);
       });
       vSlot.addEventListener("waiting", () => {
         if (vSlot !== activeStoryVideo) return;
@@ -4525,6 +5128,11 @@
         const pct = (vSlot.currentTime / vSlot.duration) * 100;
         $("storyProgressBar").style.width = `${pct}%`;
         $("storyTime").textContent = `${fmtTime(vSlot.currentTime)} / ${fmtTime(vSlot.duration)}`;
+        renderSubtitleAt("story", vSlot.currentTime);
+      });
+      vSlot.addEventListener("seeked", () => {
+        if (vSlot !== activeStoryVideo) return;
+        renderSubtitleAt("story", vSlot.currentTime || 0);
       });
       vSlot.addEventListener("ended", () => {
         if (vSlot !== activeStoryVideo) return;
@@ -4593,13 +5201,13 @@
       $("mainVideoStage"),
       () => $("mainVideo"),
       $("mainSpeedBadge"),
-      ".vp-controls, .stein-overlay, .stage-fs-btn, button, input, select, a"
+      ".vp-controls, .stein-overlay, .subtitle-popover, .stage-fs-btn, button, input, select, a"
     );
     const cancelStoryHold2x = bindLongPress2x(
       $("storyVideoWrap"),
       () => getStoryVideo(),
       $("storySpeedBadge"),
-      ".dy-bottom-controls, .dy-action-rail, .story-settings-popover, button, input, select, a"
+      ".phone-top-bar, .dy-bottom-bar, .dy-bottom-controls, .dy-action-rail, .story-settings-popover, button, input, select, a"
     );
 
     // Mobile-style interactive vertical drag/swipe on #storyStage (mouse drag + touch swipe)
@@ -4620,7 +5228,7 @@
         if (!target || !target.closest) return false;
         return Boolean(
           target.closest(
-            ".dy-bottom-controls, .dy-action-rail, .dy-nav-float, .story-settings-popover, .dy-comment-drawer, button, input, select, a"
+            ".phone-top-bar, .dy-bottom-bar, .dy-bottom-controls, .dy-action-rail, .dy-nav-float, .story-settings-popover, .dy-comment-drawer, .phone-drawer-scrim, button, input, select, a"
           )
         );
       };
@@ -4794,12 +5402,13 @@
       }
     });
 
-    // Douyin-PC collapsible comment drawer toggle
+    // Douyin-PC collapsible comment drawer toggle (switches to mobile bottom sheet in phone mode)
     const toggleStoryDrawer = (force) => {
       const drawer = $("storyCommentDrawer");
       const shouldOpen = typeof force === "boolean" ? force : drawer.classList.contains("hidden");
       drawer.classList.toggle("hidden", !shouldOpen);
       $("storyCommentToggleBtn").classList.toggle("active-drawer", shouldOpen);
+      $("phoneDrawerScrim")?.classList.toggle("hidden", !(state.phoneMode && shouldOpen));
       if (shouldOpen) {
         const curItem = state.storyList[state.storyIndex];
         if (curItem && storyPendingCommentAid === curItem.aid) {
@@ -4811,6 +5420,57 @@
     };
     $("storyCommentToggleBtn").addEventListener("click", () => toggleStoryDrawer());
     $("closeStoryDrawerBtn").addEventListener("click", () => toggleStoryDrawer(false));
+    $("phoneDrawerScrim")?.addEventListener("click", () => toggleStoryDrawer(false));
+
+    // Phone Mini Short-Video Mode buttons
+    $("storyPhoneModeBtn")?.addEventListener("click", () => togglePhoneStoryMode());
+    $("sidebarPhoneStoryBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      enterPhoneStoryMode();
+    });
+    $("phoneExitBtn")?.addEventListener("click", () => exitPhoneStoryMode());
+    $("phoneTopmostBtn")?.addEventListener("click", () => togglePhoneTopmost());
+    $("phoneDanmakuBtn")?.addEventListener("click", () => {
+      state.dm.enabled = !state.dm.enabled;
+      syncDanmakuUI();
+      toast(state.dm.enabled ? "弹幕已开启" : "弹幕已关闭");
+    });
+    $("phoneSubtitleBtn")?.addEventListener("click", () => toggleSubtitleQuick("story"));
+    $("phoneSettingsBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      $("storySettingsPopover")?.classList.toggle("hidden");
+    });
+
+    // Multilingual Subtitle controls (Widescreen + Story)
+    applySubtitleStylePrefs();
+    $("mainSubtitleBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      $("mainSubtitlePopover")?.classList.toggle("hidden");
+    });
+    $("closeMainSubtitleBtn")?.addEventListener("click", () => {
+      $("mainSubtitlePopover")?.classList.add("hidden");
+    });
+    $("mainSubSecondSelect")?.addEventListener("change", (e) => {
+      selectSecondarySubtitleTrack("main", e.target.value || "");
+    });
+    $("mainSubSizeGroup")?.querySelectorAll(".sub-size-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.sub.size = btn.dataset.size || "md";
+        saveSubPrefs();
+        applySubtitleStylePrefs();
+      });
+    });
+    $("mainSubBgToggle")?.addEventListener("click", () => {
+      state.sub.bg = !state.sub.bg;
+      saveSubPrefs();
+      applySubtitleStylePrefs();
+    });
+    $("storySubtitleSelect")?.addEventListener("change", (e) => {
+      selectSubtitleTrack("story", e.target.value || "", true);
+    });
+    $("storySubtitleSubSelect")?.addEventListener("change", (e) => {
+      selectSecondarySubtitleTrack("story", e.target.value || "");
+    });
 
     $("storyLikeBtn").addEventListener("click", triggerStoryLike);
     $("storyCoinBtn").addEventListener("click", async () => {
@@ -4924,9 +5584,16 @@
       if (
         !e.target.closest("#storySettingsPopover") &&
         !e.target.closest("#storyMoreSettingsBtn") &&
+        !e.target.closest("#phoneSettingsBtn") &&
         !e.target.closest("#dmSettingsPanel")
       ) {
         $("storySettingsPopover").classList.add("hidden");
+      }
+      if (
+        !e.target.closest("#mainSubtitlePopover") &&
+        !e.target.closest("#mainSubtitleBtn")
+      ) {
+        $("mainSubtitlePopover")?.classList.add("hidden");
       }
     });
 
@@ -4938,8 +5605,8 @@
     });
 
     const onStageDblClick = (stageEl) => (e) => {
-      // Ignore double-clicks on bottom control bar, interactive overlay, or buttons
-      if (e.target && e.target.closest && e.target.closest("button, select, input, .vp-controls, .stein-overlay")) return;
+      // Ignore double-clicks on bottom control bar, interactive overlay, subtitle popover, or buttons
+      if (e.target && e.target.closest && e.target.closest("button, select, input, .vp-controls, .stein-overlay, .subtitle-popover")) return;
       const rect = stageEl.getBoundingClientRect();
       if (stageEl.id === "liveVideoStage" && rect.height > 120 && e.clientY > rect.bottom - 52) return;
       e.preventDefault();
@@ -5067,7 +5734,7 @@
       // Single-click video surface toggles play/pause (220ms delay so double-click fullscreen doesn't pause)
       let mainClickTimer = null;
       stage.addEventListener("click", (e) => {
-        if (e.target?.closest?.(".vp-controls, .stein-overlay, .stage-fs-btn, button, input, select, a")) return;
+        if (e.target?.closest?.(".vp-controls, .stein-overlay, .subtitle-popover, .stage-fs-btn, button, input, select, a")) return;
         showControls(true);
         if (mainClickTimer) {
           clearTimeout(mainClickTimer);
@@ -5096,7 +5763,11 @@
 
       mv.addEventListener("play", syncPlayIcon);
       mv.addEventListener("pause", syncPlayIcon);
-      mv.addEventListener("timeupdate", syncProgress);
+      mv.addEventListener("timeupdate", () => {
+        syncProgress();
+        renderSubtitleAt("main", mv.currentTime || 0);
+      });
+      mv.addEventListener("seeked", () => renderSubtitleAt("main", mv.currentTime || 0));
       mv.addEventListener("progress", syncProgress);
       mv.addEventListener("loadedmetadata", syncProgress);
       mv.addEventListener("volumechange", syncVolIcon);
@@ -5176,15 +5847,28 @@
         hidePopover();
         $("dmSettingsPanel").classList.add("hidden");
         $("storySettingsPopover").classList.add("hidden");
+        $("mainSubtitlePopover")?.classList.add("hidden");
         if (!$("imageViewerModal").classList.contains("hidden")) closeImageViewer();
         else if (!$("updateModal").classList.contains("hidden")) closeUpdateModal();
         else if (!$("shareModal").classList.contains("hidden")) closeShareModal();
         else if (!$("bgSettingsModal").classList.contains("hidden")) $("bgSettingsModal").classList.add("hidden");
         else if (!$("favModal").classList.contains("hidden")) closeFavModal();
+        else if (state.phoneMode && !$("storyCommentDrawer").classList.contains("hidden")) toggleStoryDrawer(false);
         else if (appFullscreenEl || document.fullscreenElement) exitAppFullscreen();
+        else if (state.phoneMode) exitPhoneStoryMode();
         else if (state.liveOpen) closeLivePlayer();
         else if (state.playerOpen) closePlayer();
         if (!$("loginModal").classList.contains("hidden")) closeLoginModal();
+        return;
+      }
+
+      if (e.key.toLowerCase() === "c" && (state.playerOpen || state.view === "story")) {
+        toggleSubtitleQuick(state.playerOpen ? "main" : "story");
+        return;
+      }
+
+      if (e.key.toLowerCase() === "p" && !state.playerOpen && !state.liveOpen && state.view === "story") {
+        togglePhoneStoryMode();
         return;
       }
 

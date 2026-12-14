@@ -15,6 +15,7 @@ import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 import zlib
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -699,6 +700,8 @@ class BiliClient:
         force_mp4: bool = False,
         prefer_codecs: str = "",
         exclude_codecs: str = "",
+        aqn: int = 0,
+        audio_caps: str = "flac",
     ) -> dict[str, Any]:
         if not cid:
             detail = self._request_json(
@@ -770,6 +773,16 @@ class BiliClient:
         quality_fps: dict[str, int] = {}
         chosen_v: dict[str, Any] | None = None
         chosen_a: dict[str, Any] | None = None
+        available_audios: list[dict[str, Any]] = []
+        audio_cap_set = {c.strip().lower() for c in str(audio_caps or "").split(",") if c.strip()}
+
+        AUDIO_META: dict[int, tuple[str, int]] = {
+            30251: ("Hi-Res 无损", 5),
+            30250: ("杜比全景声", 4),
+            30280: ("192K 极高", 3),
+            30232: ("132K 高品", 2),
+            30216: ("64K 标准", 1),
+        }
 
         prefer_list = [int(x) for x in str(prefer_codecs or "").split(",") if x.strip().isdigit()]
         exclude_set = {int(x) for x in str(exclude_codecs or "").split(",") if x.strip().isdigit()}
@@ -856,9 +869,71 @@ class BiliClient:
                     dash_video_url = dash_video_urls[0] if dash_video_urls else ""
                     dash_actual_qn = int(chosen_v.get("id", 0))
 
-            if auds:
-                auds_sorted = sorted(auds, key=lambda a: -int(a.get("bandwidth", 0)))
-                chosen_a = auds_sorted[0]
+            # Collect all DASH audio streams: standard AAC + Hi-Res Lossless FLAC + Dolby Atmos
+            audio_pool: list[dict[str, Any]] = []
+            flac_obj = dash.get("flac")
+            if isinstance(flac_obj, dict) and isinstance(flac_obj.get("audio"), dict):
+                fa = dict(flac_obj["audio"])
+                fa["_id"] = int(fa.get("id") or 30251)
+                if "flac" in audio_cap_set or not audio_cap_set:
+                    audio_pool.append(fa)
+
+            dolby_obj = dash.get("dolby")
+            if isinstance(dolby_obj, dict) and isinstance(dolby_obj.get("audio"), list):
+                for da_raw in dolby_obj["audio"]:
+                    if isinstance(da_raw, dict):
+                        da = dict(da_raw)
+                        da["_id"] = int(da.get("id") or 30250)
+                        if "ec-3" in audio_cap_set or "dolby" in audio_cap_set:
+                            audio_pool.append(da)
+                        break
+
+            for aa_raw in auds:
+                if isinstance(aa_raw, dict):
+                    aa = dict(aa_raw)
+                    aa["_id"] = int(aa.get("id") or 30280)
+                    audio_pool.append(aa)
+
+            # Deduplicate by audio id keeping highest bandwidth per tier
+            dedup_audio: dict[int, dict[str, Any]] = {}
+            for a_item in audio_pool:
+                aid_num = int(a_item.get("_id") or a_item.get("id") or 0)
+                if not aid_num:
+                    continue
+                prev = dedup_audio.get(aid_num)
+                if not prev or int(a_item.get("bandwidth") or 0) > int(prev.get("bandwidth") or 0):
+                    dedup_audio[aid_num] = a_item
+
+            def _audio_rank(a_item: dict[str, Any]) -> tuple[int, int]:
+                aid_num = int(a_item.get("_id") or a_item.get("id") or 0)
+                tier = AUDIO_META.get(aid_num, ("标准", 0))[1]
+                return (tier, int(a_item.get("bandwidth") or 0))
+
+            auds_sorted = sorted(dedup_audio.values(), key=_audio_rank, reverse=True)
+            for a_item in auds_sorted:
+                aid_num = int(a_item.get("_id") or a_item.get("id") or 0)
+                bw = int(a_item.get("bandwidth") or 0)
+                base_label = AUDIO_META.get(aid_num, (f"{max(32, bw // 1000)}K", 0))[0]
+                available_audios.append(
+                    {
+                        "id": aid_num,
+                        "label": base_label,
+                        "codecs": str(a_item.get("codecs") or ""),
+                        "bandwidth": bw,
+                        "is_hires": aid_num == 30251,
+                        "is_dolby": aid_num == 30250,
+                    }
+                )
+
+            if auds_sorted:
+                if aqn and aqn in dedup_audio:
+                    chosen_a = dedup_audio[aqn]
+                elif aqn:
+                    target_tier = AUDIO_META.get(aqn, ("", 3))[1]
+                    le_auds = [a for a in auds_sorted if AUDIO_META.get(int(a.get("_id") or 0), ("", 0))[1] <= target_tier]
+                    chosen_a = le_auds[0] if le_auds else auds_sorted[0]
+                else:
+                    chosen_a = auds_sorted[0]
                 dash_audio_urls = _pick_fast_cdn_urls(chosen_a)
                 dash_audio_url = dash_audio_urls[0] if dash_audio_urls else ""
 
@@ -866,11 +941,12 @@ class BiliClient:
         mpd_url = ""
         mpd_key = ""
         chosen_codecid = int((chosen_v or {}).get("codecid", 0) or 0)
+        chosen_audio_id = int((chosen_a or {}).get("_id") or (chosen_a or {}).get("id") or 0)
         if chosen_v and chosen_a and dash_video_url and dash_res.get("code") == 0 and dash_res.get("data"):
             dd = dash_res["data"]
             dash = dd.get("dash") or {}
             dur = float(dash.get("duration") or (dd.get("timelength", 0) / 1000.0) or 60)
-            mpd_key = f"{aid}_{cid}_{dash_actual_qn}_{chosen_codecid}"
+            mpd_key = f"{aid}_{cid}_{dash_actual_qn}_{chosen_codecid}_{chosen_audio_id}"
             self._mpd_cache = getattr(self, "_mpd_cache", {})
             self._dash_tracks = getattr(self, "_dash_tracks", {})
             self._dash_tracks[mpd_key] = (
@@ -940,6 +1016,11 @@ class BiliClient:
                     "width": int((chosen_v or {}).get("width") or 0),
                     "height": int((chosen_v or {}).get("height") or 0),
                     "codecs": str((chosen_v or {}).get("codecs") or ""),
+                    "audio_quality": chosen_audio_id,
+                    "audio_label": AUDIO_META.get(chosen_audio_id, ("标准", 0))[0] if chosen_audio_id else "",
+                    "audio_bandwidth": int((chosen_a or {}).get("bandwidth") or 0),
+                    "audio_codecs": str((chosen_a or {}).get("codecs") or ""),
+                    "available_audios": available_audios,
                 },
             }
 
@@ -1018,6 +1099,7 @@ class BiliClient:
                         "message": sc.get("message", ""),
                         "emotes": extract_emotes(sc),
                         "like": sr.get("like", 0),
+                        "ctime": sr.get("ctime", 0),
                     }
                 )
             pics = [
@@ -1497,6 +1579,127 @@ class BiliClient:
         except Exception as e:
             return {"code": -1, "message": str(e)}
 
+    # ------------------------------------------------------------------
+    # Multilingual Subtitles (Official CC + AI Subtitles)
+    # ------------------------------------------------------------------
+    def get_subtitles(self, aid: str, cid: str) -> dict[str, Any]:
+        if not aid or not cid:
+            return {"code": 0, "data": {"tracks": [], "need_login": not self.is_logged_in}}
+        params = {"aid": str(aid), "cid": str(cid)}
+        res = self._request_json(
+            "https://api.bilibili.com/x/player/wbi/v2",
+            params=params,
+            use_web_ua=True,
+            use_cookie=True,
+            timeout=8,
+        )
+        if res.get("code") != 0 or not res.get("data"):
+            res = self._request_json(
+                "https://api.bilibili.com/x/player/v2",
+                params=params,
+                use_web_ua=True,
+                use_cookie=True,
+                timeout=8,
+            )
+        if res.get("code") != 0 or not res.get("data"):
+            return {"code": 0, "data": {"tracks": [], "need_login": not self.is_logged_in}}
+
+        sub_obj = (res.get("data") or {}).get("subtitle") or {}
+        raw_list = sub_obj.get("subtitles") or []
+        tracks: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        for item in raw_list:
+            url = str(item.get("subtitle_url") or "").strip()
+            if not url:
+                continue
+            if url.startswith("//"):
+                url = "https:" + url
+            elif url.startswith("http://"):
+                url = "https://" + url[7:]
+            lan = str(item.get("lan") or "").strip()
+            lan_doc = str(item.get("lan_doc") or lan or "字幕").strip()
+            is_ai = bool(item.get("type") == 1 or item.get("ai_type") == 1 or lan.startswith("ai-"))
+            key = f"{lan}|{url}"
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            tracks.append(
+                {
+                    "id": str(item.get("id_str") or item.get("id") or lan),
+                    "lan": lan,
+                    "lan_doc": lan_doc,
+                    "is_ai": is_ai,
+                    "url": url,
+                }
+            )
+        # Prioritize human/official subtitles over AI subtitles, Chinese first among same tier
+        def _rank(t: dict[str, Any]) -> tuple[int, int]:
+            ai_pen = 1 if t["is_ai"] else 0
+            low = t["lan"].lower()
+            if "zh" in low:
+                lang_rank = 0
+            elif "en" in low:
+                lang_rank = 1
+            elif "ja" in low:
+                lang_rank = 2
+            else:
+                lang_rank = 3
+            return (ai_pen, lang_rank)
+
+        tracks.sort(key=_rank)
+        return {
+            "code": 0,
+            "data": {
+                "tracks": tracks,
+                "need_login": (not self.is_logged_in and not tracks),
+            },
+        }
+
+    def get_subtitle_content(self, url: str) -> dict[str, Any]:
+        u = str(url or "").strip()
+        if u.startswith("//"):
+            u = "https:" + u
+        elif u.startswith("http://"):
+            u = "https://" + u[7:]
+        if not u.startswith("https://"):
+            return {"code": -400, "message": "无效的字幕地址"}
+        host = (urllib.parse.urlparse(u).hostname or "").lower()
+        if not (host.endswith("hdslb.com") or host.endswith("bilibili.com")):
+            return {"code": -403, "message": "不允许的字幕域名"}
+
+        cache = getattr(self, "_subtitle_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._subtitle_cache = cache
+        if u in cache:
+            cache.move_to_end(u)
+            return {"code": 0, "data": {"body": cache[u]}}
+
+        data = self._request_json(u, use_web_ua=True, use_cookie=False, timeout=10)
+        raw_body = data.get("body") if isinstance(data, dict) else None
+        if not isinstance(raw_body, list):
+            return {"code": -1, "message": "字幕内容加载失败"}
+        cues = []
+        for cue in raw_body:
+            if not isinstance(cue, dict):
+                continue
+            text = str(cue.get("content") or "").strip()
+            if not text:
+                continue
+            try:
+                t_from = round(float(cue.get("from", 0)), 3)
+                t_to = round(float(cue.get("to", 0)), 3)
+            except Exception:
+                continue
+            if t_to <= t_from:
+                continue
+            cues.append({"from": t_from, "to": t_to, "content": text})
+        cues.sort(key=lambda x: x["from"])
+        cache[u] = cues
+        while len(cache) > 64:
+            cache.popitem(last=False)
+        return {"code": 0, "data": {"body": cues}}
+
     def send_danmaku(
         self,
         aid: str,
@@ -1859,6 +2062,7 @@ class BiliClient:
                     "message": content.get("message", ""),
                     "emotes": emotes,
                     "like": r.get("like", 0),
+                    "ctime": r.get("ctime", 0),
                 }
             )
         page = data.get("page") or {}
@@ -2994,6 +3198,7 @@ class BiliClient:
                     "message": sc.get("message", ""),
                     "emotes": _fmt_emotes(sc),
                     "like": sr.get("like", 0),
+                    "ctime": sr.get("ctime", 0),
                     "is_target": bool(tgt and sr_id == tgt),
                 }
             )
@@ -3252,6 +3457,8 @@ def _build_mpd_xml(
     a_mime = a.get("mimeType") or a.get("mime_type") or "audio/mp4"
     v_codecs = v.get("codecs") or "avc1.640028"
     a_codecs = a.get("codecs") or "mp4a.40.2"
+    if str(a_codecs).lower() == "flac":
+        a_codecs = "flac"
     v_bw = int(v.get("bandwidth") or 2000000)
     a_bw = int(a.get("bandwidth") or 128000)
     v_w = int(v.get("width") or 1920)
