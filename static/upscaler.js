@@ -162,6 +162,12 @@
       window.addEventListener("resize", () => this.resize());
     }
 
+    setVideo(newVideo) {
+      if (!newVideo || newVideo === this.video) return;
+      this.video = newVideo;
+      this.resize();
+    }
+
     _initGL() {
       const gl = this.canvas.getContext("webgl2", {
         alpha: false,

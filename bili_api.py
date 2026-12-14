@@ -569,6 +569,20 @@ class BiliClient:
             for p in (d.get("pages") or [])
         ]
 
+        is_interactive = bool((d.get("rights") or {}).get("is_stein_gate") == 1)
+        graph_version = 0
+        if is_interactive:
+            pv2 = self._request_json(
+                "https://api.bilibili.com/x/player/v2",
+                params={"aid": str(d.get("aid", "")), "cid": str(d.get("cid", ""))},
+                use_web_ua=True,
+                use_cookie=True,
+                timeout=8,
+            )
+            if pv2.get("code") == 0:
+                inter = (pv2.get("data") or {}).get("interaction") or {}
+                graph_version = int(inter.get("graph_version") or 0)
+
         return {
             "code": 0,
             "data": {
@@ -584,8 +598,61 @@ class BiliClient:
                 "owner": d.get("owner") or {},
                 "stat": d.get("stat") or {},
                 "dimension": d.get("dimension") or {},
+                "is_interactive": is_interactive,
+                "graph_version": graph_version,
                 "pages": pages,
                 "related": related,
+            },
+        }
+
+    def get_stein_edgeinfo(
+        self, aid: str, graph_version: str, edge_id: str = ""
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "aid": str(aid),
+            "graph_version": str(graph_version),
+        }
+        if edge_id:
+            params["edge_id"] = str(edge_id)
+        res = self._request_json(
+            "https://api.bilibili.com/x/stein/edgeinfo_v2",
+            params=params,
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0 or not res.get("data"):
+            return res
+        d = res["data"]
+        edges = d.get("edges") or {}
+        questions = edges.get("questions") or []
+        story_list = []
+        for s in d.get("story_list") or []:
+            cover = str(s.get("cover") or "")
+            if cover.startswith("http://"):
+                cover = "https://" + cover[7:]
+            elif cover.startswith("//"):
+                cover = "https:" + cover
+            story_list.append(
+                {
+                    "node_id": s.get("node_id", 0),
+                    "edge_id": s.get("edge_id", 0),
+                    "title": str(s.get("title") or "剧情节点"),
+                    "cid": str(s.get("cid") or ""),
+                    "start_pos": int(s.get("start_pos") or 0),
+                    "cover": cover,
+                    "is_current": bool(s.get("is_current")),
+                }
+            )
+        return {
+            "code": 0,
+            "data": {
+                "title": str(d.get("title") or ""),
+                "edge_id": int(d.get("edge_id") or 0),
+                "is_leaf": bool(d.get("is_leaf")) or (len(questions) == 0),
+                "story_list": story_list,
+                "hidden_vars": d.get("hidden_vars") or [],
+                "dimension": edges.get("dimension") or {},
+                "questions": questions,
             },
         }
 
@@ -697,6 +764,7 @@ class BiliClient:
 
         # Cache DASH manifest XML in memory if DASH is selected
         mpd_url = ""
+        mpd_key = ""
         if dash_video_url and dash_res.get("code") == 0 and dash_res.get("data"):
             dd = dash_res["data"]
             dash = dd.get("dash") or {}
@@ -769,6 +837,7 @@ class BiliClient:
                     "available_qualities": available_qns,
                     "mode": "dash" if mpd_url else "mp4",
                     "mpd_url": mpd_url,
+                    "mpd_key": mpd_key,
                     "url": dash_video_url,
                     "audio_url": dash_audio_url,
                 },
@@ -2423,7 +2492,7 @@ class BiliClient:
         av_m = re.search(r"/video/av(\d+)", uri, re.I)
         if av_m:
             aid = av_m.group(1)
-        if not aid and not bvid:
+        if not aid:
             biz_id = int(item_obj.get("business_id") or 0)
             subj = str(item_obj.get("subject_id") or "")
             if biz_id == 1 and subj.isdigit():
@@ -2568,6 +2637,10 @@ class BiliClient:
                 who = "、".join(names) + (f" 等 {counts} 人" if counts > len(names) else "")
                 sub = it.get("item") or {}
                 aid, bvid = self._extract_video_ref(sub)
+                item_id = str(sub.get("item_id") or "")
+                pid = str(sub.get("pid") or "")
+                root_rpid = pid if (pid and pid != "0") else (item_id if item_id and item_id != "0" else "")
+                target_rpid = item_id if (item_id and item_id != "0") else root_rpid
                 cover = str(sub.get("image") or "")
                 if cover.startswith("//"):
                     cover = "https:" + cover
@@ -2585,6 +2658,8 @@ class BiliClient:
                         "time_text": self._fmt_msg_time(ts),
                         "aid": aid,
                         "bvid": bvid,
+                        "root_rpid": root_rpid,
+                        "target_rpid": target_rpid,
                     }
                 )
             return {"code": 0, "data": {"items": items}}
@@ -2607,6 +2682,15 @@ class BiliClient:
             u = it.get("user") or {}
             sub = it.get("item") or {}
             aid, bvid = self._extract_video_ref(sub)
+            rid_raw = str(sub.get("root_id") or "")
+            sid_raw = str(sub.get("source_id") or "")
+            tid_raw = str(sub.get("target_id") or "")
+            root_rpid = (
+                rid_raw
+                if (rid_raw and rid_raw != "0")
+                else (tid_raw if (tid_raw and tid_raw != "0") else sid_raw)
+            )
+            target_rpid = sid_raw if (sid_raw and sid_raw != "0") else root_rpid
             cover = str(sub.get("image") or "")
             if cover.startswith("//"):
                 cover = "https:" + cover
@@ -2629,9 +2713,113 @@ class BiliClient:
                     "time_text": self._fmt_msg_time(ts),
                     "aid": aid,
                     "bvid": bvid,
+                    "root_rpid": root_rpid,
+                    "target_rpid": target_rpid,
                 }
             )
         return {"code": 0, "data": {"items": items}}
+
+    def locate_comment(
+        self, aid: str, root_rpid: str, target_rpid: str = ""
+    ) -> dict[str, Any]:
+        if not aid or not root_rpid:
+            return {"code": -400, "message": "缺少评论定位参数"}
+
+        def _fetch_page(pn: int) -> dict[str, Any]:
+            return self._request_json(
+                "https://api.bilibili.com/x/v2/reply/reply",
+                params={
+                    "type": "1",
+                    "oid": str(aid),
+                    "root": str(root_rpid),
+                    "pn": str(pn),
+                    "ps": "20",
+                },
+                use_web_ua=True,
+                use_cookie=True,
+                timeout=8,
+            )
+
+        res = _fetch_page(1)
+        if res.get("code") != 0 or not (res.get("data") or {}).get("root"):
+            return res
+
+        data = res["data"]
+        root_obj = data["root"]
+        sub_raw = list(data.get("replies") or [])
+        page_info = data.get("page") or {}
+        total_cnt = int(page_info.get("count") or len(sub_raw))
+        tgt = str(target_rpid or "").strip()
+
+        # If target sub-reply is not on page 1, check last page (recent replies) and page 2
+        if tgt and tgt != str(root_obj.get("rpid") or "") and total_cnt > 20:
+            has_tgt = any(str(sr.get("rpid") or "") == tgt for sr in sub_raw)
+            if not has_tgt:
+                last_pn = max(2, (total_cnt + 19) // 20)
+                cand_pages = []
+                for p in (last_pn, last_pn - 1, 2):
+                    if p >= 2 and p not in cand_pages:
+                        cand_pages.append(p)
+                for p in cand_pages:
+                    rp = _fetch_page(p)
+                    if rp.get("code") == 0:
+                        arr = (rp.get("data") or {}).get("replies") or []
+                        if any(str(sr.get("rpid") or "") == tgt for sr in arr):
+                            sub_raw = list(arr)
+                            break
+
+        def _fmt_emotes(content_obj: dict[str, Any]) -> dict[str, Any]:
+            return {
+                k: {
+                    "url": v["url"],
+                    "size": int((v.get("meta") or {}).get("size", 1) or 1),
+                }
+                for k, v in (content_obj.get("emote") or {}).items()
+                if isinstance(v, dict) and v.get("url")
+            }
+
+        member = root_obj.get("member") or {}
+        content = root_obj.get("content") or {}
+        pics = [
+            p.get("img_src", "")
+            for p in (content.get("pictures") or [])
+            if isinstance(p, dict) and p.get("img_src")
+        ]
+        sub_replies = []
+        for sr in sub_raw:
+            sm = sr.get("member") or {}
+            sc = sr.get("content") or {}
+            sr_id = str(sr.get("rpid") or "")
+            sub_replies.append(
+                {
+                    "rpid": sr_id,
+                    "uname": sm.get("uname", ""),
+                    "avatar": sm.get("avatar", ""),
+                    "message": sc.get("message", ""),
+                    "emotes": _fmt_emotes(sc),
+                    "like": sr.get("like", 0),
+                    "is_target": bool(tgt and sr_id == tgt),
+                }
+            )
+
+        root_id_str = str(root_obj.get("rpid") or root_rpid)
+        formatted = {
+            "rpid": root_id_str,
+            "mid": str(member.get("mid") or ""),
+            "uname": member.get("uname", ""),
+            "avatar": member.get("avatar", ""),
+            "level": (member.get("level_info") or {}).get("current_level", 0),
+            "message": content.get("message", ""),
+            "emotes": _fmt_emotes(content),
+            "pictures": pics,
+            "like": root_obj.get("like", 0),
+            "rcount": total_cnt,
+            "ctime": root_obj.get("ctime", 0),
+            "is_located": True,
+            "is_target": bool(not tgt or tgt == root_id_str),
+            "sub_replies": sub_replies,
+        }
+        return {"code": 0, "data": {"reply": formatted}}
 
     def get_dm_sessions(self) -> dict[str, Any]:
         if not self.is_logged_in:

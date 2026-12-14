@@ -34,7 +34,7 @@ ROOT_DIR = DATA_DIR
 STATIC_DIR = BUNDLE_DIR / "static"
 CUSTOM_BG_GLOB = "custom_bg.*"
 
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 GITHUB_REPO = "shennaiqile-stack/BiliPC"
 ALLOWED_UPDATE_HOSTS = (
     "github.com",
@@ -69,7 +69,7 @@ IMG_CACHE_MAX = 180
 # Prefix byte cache for preloaded short-video tracks: url -> (total_size, ctype, prefix_bytes)
 SEG_PREFIX_CACHE: OrderedDict[str, tuple[int, str, bytes]] = OrderedDict()
 SEG_CACHE_LOCK = threading.Lock()
-SEG_CACHE_MAX = 20
+SEG_CACHE_MAX = 36
 
 # Dynamic circuit-breaker for slow/dead CDN hosts: host -> expire_ts
 BAD_CDN_HOSTS: dict[str, float] = {}
@@ -420,41 +420,52 @@ def sort_by_health(urls: list[str]) -> list[str]:
     return good + bad
 
 
-def prefetch_media_prefix(url: str, max_bytes: int = 1572864) -> bool:
-    if not url or not is_allowed_media_url(url):
+def prefetch_media_prefix(url_or_urls: str | list[str], max_bytes: int = 3145728) -> bool:
+    raw_urls = url_or_urls if isinstance(url_or_urls, list) else [url_or_urls]
+    urls = [u for u in raw_urls if u and is_allowed_media_url(u)]
+    if not urls:
         return False
     with SEG_CACHE_LOCK:
-        if url in SEG_PREFIX_CACHE:
-            SEG_PREFIX_CACHE.move_to_end(url)
-            return True
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": WEB_UA,
-            "Referer": "https://www.bilibili.com/",
-            "Origin": "https://www.bilibili.com",
-            "Range": f"bytes=0-{max_bytes - 1}",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=12, context=MEDIA_SSL_CTX) as resp:
-            data = resp.read()
-            ctype = resp.headers.get("Content-Type") or "application/octet-stream"
-            cr = resp.headers.get("Content-Range") or ""
-            total = len(data)
-            if "/" in cr:
-                try:
-                    total = int(cr.split("/", 1)[1])
-                except Exception:
-                    pass
-            if data:
+        for u in urls:
+            if u in SEG_PREFIX_CACHE:
+                SEG_PREFIX_CACHE.move_to_end(u)
+                return True
+    ordered = sort_by_health(urls)
+    for cand in ordered[:4]:
+        req = urllib.request.Request(
+            cand,
+            headers={
+                "User-Agent": WEB_UA,
+                "Referer": "https://www.bilibili.com/",
+                "Origin": "https://www.bilibili.com",
+                "Range": f"bytes=0-{max_bytes - 1}",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5.5, context=MEDIA_SSL_CTX) as resp:
+                data = resp.read()
+                if not data:
+                    mark_bad_host(cand, ttl=300.0)
+                    continue
+                ctype = resp.headers.get("Content-Type") or "application/octet-stream"
+                cr = resp.headers.get("Content-Range") or ""
+                total = len(data)
+                if "/" in cr:
+                    try:
+                        total = int(cr.split("/", 1)[1])
+                    except Exception:
+                        pass
                 with SEG_CACHE_LOCK:
-                    SEG_PREFIX_CACHE[url] = (total, ctype, data)
-                    if len(SEG_PREFIX_CACHE) > SEG_CACHE_MAX:
+                    # Index under primary URL (and fetched cand) so _proxy_media hits immediately
+                    SEG_PREFIX_CACHE[urls[0]] = (total, ctype, data)
+                    if cand != urls[0]:
+                        SEG_PREFIX_CACHE[cand] = (total, ctype, data)
+                    while len(SEG_PREFIX_CACHE) > SEG_CACHE_MAX:
                         SEG_PREFIX_CACHE.popitem(last=False)
                 return True
-    except Exception:
-        pass
+        except Exception:
+            mark_bad_host(cand, ttl=300.0)
+            continue
     return False
 
 
@@ -544,8 +555,12 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                             break
                 if entry:
                     total, ctype, buf = entry
-                    req_end = (total - 1) if end is None else min(end, total - 1)
-                    if start <= req_end < len(buf):
+                    if end is None:
+                        # Open-ended Range (bytes=0-) — serve buffered prefix immediately!
+                        req_end = min(total - 1, len(buf) - 1)
+                    else:
+                        req_end = min(end, total - 1)
+                    if 0 <= start <= req_end < len(buf):
                         slice_data = buf[start : req_end + 1]
                         self.send_response(HTTPStatus.PARTIAL_CONTENT)
                         self.send_header("Content-Type", ctype)
@@ -804,6 +819,13 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             self._send_json(client.get_dm_messages(talker_id))
             return
 
+        if path == "/api/comment/locate":
+            aid = q("aid", "").strip()
+            root_rpid = q("root", "").strip()
+            target_rpid = q("target", "").strip()
+            self._send_json(client.locate_comment(aid=aid, root_rpid=root_rpid, target_rpid=target_rpid))
+            return
+
         if path == "/api/search":
             keyword = q("keyword", "").strip()
             page = int(q("page", "1") or 1)
@@ -818,6 +840,13 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             aid = q("aid", "")
             bvid = q("bvid", "")
             self._send_json(client.get_video_detail(aid=aid, bvid=bvid))
+            return
+
+        if path == "/api/stein/edgeinfo":
+            aid = q("aid", "")
+            gv = q("graph_version", "")
+            edge_id = q("edge_id", "")
+            self._send_json(client.get_stein_edgeinfo(aid=aid, graph_version=gv, edge_id=edge_id))
             return
 
         if path == "/api/playurl":
@@ -1045,15 +1074,22 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/prefetch":
-            v_url = str(body.get("video_url", ""))
-            a_url = str(body.get("audio_url", ""))
-            if v_url:
+            mpd_key = str(body.get("mpd_key", "")).strip()
+            v_urls: list[str] = client.get_dash_track(mpd_key, "video") if mpd_key else []
+            a_urls: list[str] = client.get_dash_track(mpd_key, "audio") if mpd_key else []
+            v_url = str(body.get("video_url", "")).strip()
+            a_url = str(body.get("audio_url", "")).strip()
+            if not v_urls and v_url:
+                v_urls = [v_url]
+            if not a_urls and a_url:
+                a_urls = [a_url]
+            if v_urls:
                 threading.Thread(
-                    target=prefetch_media_prefix, args=(v_url, 1572864), daemon=True
+                    target=prefetch_media_prefix, args=(v_urls, 3145728), daemon=True
                 ).start()
-            if a_url:
+            if a_urls:
                 threading.Thread(
-                    target=prefetch_media_prefix, args=(a_url, 262144), daemon=True
+                    target=prefetch_media_prefix, args=(a_urls, 524288), daemon=True
                 ).start()
             self._send_json({"code": 0})
             return
@@ -1182,6 +1218,85 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             talker_id = str(body.get("talker_id") or "").strip()
             text = str(body.get("text") or "").strip()
             self._send_json(client.send_dm_message(talker_id, text))
+            return
+
+        if path == "/api/image/save":
+            raw_url = str(body.get("url") or "").strip()
+            if raw_url.startswith("/proxy/img"):
+                qs_img = urllib.parse.parse_qs(urllib.parse.urlparse(raw_url).query)
+                raw_url = (qs_img.get("url") or [""])[0]
+            if raw_url.startswith("//"):
+                raw_url = "https:" + raw_url
+            if not raw_url or not is_allowed_media_url(raw_url):
+                self._send_json({"code": -400, "message": "无效的图片地址"})
+                return
+            try:
+                data = None
+                ctype = ""
+                with IMG_CACHE_LOCK:
+                    if raw_url in IMG_CACHE:
+                        ctype, data = IMG_CACHE[raw_url]
+                if data is None:
+                    req = urllib.request.Request(
+                        raw_url,
+                        headers={
+                            "User-Agent": WEB_UA,
+                            "Referer": "https://www.bilibili.com/",
+                        },
+                    )
+                    with urllib.request.urlopen(req, timeout=15, context=MEDIA_SSL_CTX) as resp:
+                        data = resp.read()
+                        ctype = resp.headers.get("Content-Type") or "image/png"
+                ext = "png"
+                low_ct = ctype.lower()
+                low_u = raw_url.lower().split("?", 1)[0]
+                if "jpeg" in low_ct or "jpg" in low_ct or low_u.endswith((".jpg", ".jpeg")):
+                    ext = "jpg"
+                elif "webp" in low_ct or low_u.endswith(".webp"):
+                    ext = "webp"
+                elif "gif" in low_ct or low_u.endswith(".gif"):
+                    ext = "gif"
+                dl_dir = Path.home() / "Downloads"
+                dl_dir.mkdir(parents=True, exist_ok=True)
+                ts_name = time.strftime("%Y%m%d_%H%M%S")
+                fname = f"BiliPC_{ts_name}.{ext}"
+                target = dl_dir / fname
+                idx = 1
+                while target.exists():
+                    fname = f"BiliPC_{ts_name}_{idx}.{ext}"
+                    target = dl_dir / fname
+                    idx += 1
+                target.write_bytes(data)
+                self._send_json(
+                    {
+                        "code": 0,
+                        "data": {
+                            "filename": fname,
+                            "path": str(target),
+                            "size": len(data),
+                        },
+                    }
+                )
+            except Exception as e:
+                self._send_json({"code": -1, "message": f"保存图片失败: {e}"})
+            return
+
+        if path == "/api/file/reveal":
+            fpath = str(body.get("path") or "").strip()
+            action = str(body.get("action") or "reveal").strip().lower()
+            try:
+                p = Path(fpath).resolve()
+                dl_dir = (Path.home() / "Downloads").resolve()
+                if not p.is_file() or dl_dir not in p.parents:
+                    self._send_json({"code": -400, "message": "无效的文件路径"})
+                    return
+                if action == "open":
+                    os.startfile(str(p))
+                else:
+                    subprocess.Popen(["explorer.exe", f"/select,{p}"])
+                self._send_json({"code": 0})
+            except Exception as e:
+                self._send_json({"code": -1, "message": str(e)})
             return
 
         self.send_error(HTTPStatus.NOT_FOUND, "Unknown API endpoint")

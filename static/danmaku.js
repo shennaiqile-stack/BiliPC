@@ -32,6 +32,14 @@
       this.start();
     }
 
+    setVideo(newVideo) {
+      if (!newVideo || newVideo === this.video) return;
+      if (this.video) this.video.removeEventListener("seeked", this._onSeeked);
+      this.video = newVideo;
+      this.video.addEventListener("seeked", this._onSeeked);
+      this.resync();
+    }
+
     resize() {
       const rect = this.canvas.getBoundingClientRect();
       if (!rect.width || !rect.height) return;

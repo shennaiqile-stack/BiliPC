@@ -83,7 +83,7 @@
     prevView: "feed",
     loggedIn: false,
     user: null,
-    appVersion: "1.0.3",
+    appVersion: "1.0.4",
     updateInfo: null,
     updatePollTimer: null,
     updateBusy: false,
@@ -422,7 +422,27 @@
     }
   }
 
+  const FULLSCREEN_OVERLAY_IDS = [
+    "favModal",
+    "shareModal",
+    "imageViewerModal",
+    "dmSettingsPanel",
+    "loginModal",
+    "toastContainer",
+  ];
+
+  function syncFullscreenOverlays() {
+    const host = document.fullscreenElement || document.body;
+    for (const id of FULLSCREEN_OVERLAY_IDS) {
+      const el = $(id);
+      if (el && el.parentElement !== host) {
+        host.appendChild(el);
+      }
+    }
+  }
+
   function toast(msg) {
+    syncFullscreenOverlays();
     const el = document.createElement("div");
     el.className = "toast";
     el.textContent = msg;
@@ -670,8 +690,8 @@
         state.storyDisplayId = 1;
         loadStoryBatch(opts.seedAid || "0", true, opts.seedItem || null);
       } else {
-        const sv = $("storyVideo");
-        if (sv.src) sv.play().catch(() => {});
+        const sv = getStoryVideo();
+        if (sv && (sv.src || dashPlayers.has(sv))) sv.play().catch(() => {});
         else playCurrentStory();
       }
       syncUpscalerUI();
@@ -1840,18 +1860,71 @@
   }
 
   // ------------------------------------------------------------------
-  // HD Image Lightbox Viewer + Copy Image to Clipboard
+  // HD Image Lightbox Viewer + Copy & Unified Glass Save
   // ------------------------------------------------------------------
+  let currentViewerImgUrl = "";
+
   function openImageViewer(fullUrl) {
     if (!fullUrl) return;
+    currentViewerImgUrl = fullUrl;
     $("imageViewerImg").src = fullUrl;
-    $("saveViewerImgBtn").href = fullUrl;
     $("imageViewerModal").classList.remove("hidden");
   }
 
   function closeImageViewer() {
     $("imageViewerModal").classList.add("hidden");
     $("imageViewerImg").removeAttribute("src");
+  }
+
+  function showImageSavedCard(thumbUrl, filename, filePath) {
+    syncFullscreenOverlays();
+    const host = document.fullscreenElement || document.body;
+    host.querySelectorAll(".save-toast-card").forEach((el) => el.remove());
+    const card = document.createElement("div");
+    card.className = "save-toast-card";
+    card.innerHTML = `
+      <img class="save-toast-thumb" src="${escapeHtml(thumbUrl)}" alt="" />
+      <div class="save-toast-body">
+        <div class="save-toast-title">图片已保存到下载目录</div>
+        <div class="save-toast-name" title="${escapeHtml(filePath)}">${escapeHtml(filename)}</div>
+        <div class="save-toast-actions">
+          <button type="button" class="save-toast-btn" data-act="open">打开图片</button>
+          <button type="button" class="save-toast-btn" data-act="reveal">打开位置</button>
+        </div>
+      </div>
+    `;
+    card.querySelectorAll(".save-toast-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        apiPost("/api/file/reveal", { path: filePath, action: btn.dataset.act }).catch(() => {});
+      });
+    });
+    host.appendChild(card);
+    setTimeout(() => {
+      card.style.opacity = "0";
+      card.style.transition = "opacity 0.25s ease";
+      setTimeout(() => card.remove(), 260);
+    }, 5500);
+  }
+
+  async function saveViewerImageLocally() {
+    const url = currentViewerImgUrl || $("imageViewerImg")?.src || "";
+    if (!url) return;
+    const btn = $("saveViewerImgBtn");
+    const oldText = btn ? btn.textContent : "保存图片";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "保存中...";
+    }
+    const res = await apiPost("/api/image/save", { url });
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+    if (res.code === 0 && res.data) {
+      showImageSavedCard(url, res.data.filename, res.data.path);
+    } else {
+      toast(res.message || "保存图片失败");
+    }
   }
 
   async function copyViewerImageToClipboard() {
@@ -1876,9 +1949,42 @@
   }
 
   // ------------------------------------------------------------------
-  // Short Video (Douyin-PC Style + 3-Video Preload Buffer Pool)
+  // Short Video (Douyin-PC Style + Dual-Video Ping-Pong Pre-Decoding)
   // ------------------------------------------------------------------
-  const storyPreloadCache = new Map(); // aid -> { playUrl, cid, commentsRes, danmakuItems, bufferVideo }
+  const storyPreloadCache = new Map();
+  let activeStoryVideo = null;
+  let standbyStoryVideo = null;
+  let standbyStoryAid = "";
+  let standbyStoryQn = 0;
+
+  function getStoryVideo() {
+    if (!activeStoryVideo) {
+      activeStoryVideo = $("storyVideo");
+      standbyStoryVideo = $("storyVideoAlt");
+    }
+    return activeStoryVideo;
+  }
+
+  function clearStandbyStoryVideo() {
+    standbyStoryAid = "";
+    standbyStoryQn = 0;
+    if (standbyStoryVideo) {
+      clearMediaSource(standbyStoryVideo, null);
+    }
+  }
+
+  function warmStandbyStoryVideo(item, playData) {
+    if (!item || !item.aid || !playData || state.view !== "story") return;
+    getStoryVideo();
+    if (!standbyStoryVideo) return;
+    if (standbyStoryAid === item.aid && standbyStoryQn === state.quality) return;
+    standbyStoryAid = item.aid;
+    standbyStoryQn = state.quality;
+    standbyStoryVideo.muted = true;
+    standbyStoryVideo.loop = !state.storyAutoNext;
+    standbyStoryVideo.poster = item.cover ? proxyImg(item.cover) : "";
+    setMediaSource(standbyStoryVideo, null, playData, 0, false);
+  }
 
   function cleanupOldPreloads() {
     const keepAids = new Set();
@@ -1935,25 +2041,38 @@
           entry.cid = playRes.data.cid || item.cid;
           item.cid = entry.cid;
 
-          // Pre-buffer initial video + audio segments into local backend RAM cache
+          // Pre-buffer initial 3MB video + 512KB audio into local backend RAM cache
           if (warmVideoBuffer && storyPreloadCache.has(item.aid)) {
             entry.prefetched = true;
             apiPost("/api/prefetch", {
+              mpd_key: playRes.data.mpd_key || "",
               video_url: playRes.data.url || "",
               audio_url: playRes.data.audio_url || "",
             }).catch(() => {});
+          }
+          // Pre-decode the immediate next video in the standby <video> for 0ms swipe!
+          const immediateNext = state.storyList[state.storyIndex + 1];
+          if (immediateNext && immediateNext.aid === item.aid) {
+            warmStandbyStoryVideo(item, playRes.data);
           }
         } else {
           // Remove failed preload so switching to this video retries cleanly
           storyPreloadCache.delete(item.aid);
         }
       })();
-    } else if (warmVideoBuffer && entry.playData?.url && !entry.prefetched) {
-      entry.prefetched = true;
-      apiPost("/api/prefetch", {
-        video_url: entry.playData.url || "",
-        audio_url: entry.playData.audio_url || "",
-      }).catch(() => {});
+    } else if (warmVideoBuffer && entry.playData?.url) {
+      if (!entry.prefetched) {
+        entry.prefetched = true;
+        apiPost("/api/prefetch", {
+          mpd_key: entry.playData.mpd_key || "",
+          video_url: entry.playData.url || "",
+          audio_url: entry.playData.audio_url || "",
+        }).catch(() => {});
+      }
+      const immediateNext = state.storyList[state.storyIndex + 1];
+      if (immediateNext && immediateNext.aid === item.aid) {
+        warmStandbyStoryVideo(item, entry.playData);
+      }
     }
   }
 
@@ -2031,9 +2150,10 @@
   }
 
   function pauseStoryVideo() {
-    const v = $("storyVideo");
+    const v = getStoryVideo();
     const a = $("storyAudio");
     if (v && !v.paused) v.pause();
+    if (standbyStoryVideo && !standbyStoryVideo.paused) standbyStoryVideo.pause();
     if (a && !a.paused) a.pause();
   }
 
@@ -2042,6 +2162,7 @@
     if (!item) return;
 
     updateStoryCounter();
+    updateStoryNeighborPreviews();
     if (storyDanmaku) storyDanmaku.clear();
     $("storyBackdrop").style.backgroundImage = `url("${proxyImg(item.cover)}")`;
     $("storyUpAvatar").src = proxyImg(item.owner?.face || item.cover);
@@ -2070,17 +2191,17 @@
     $("storyFollowBtn").classList.remove("following");
     $("storyFollowBtn").textContent = "+";
 
-    // Kick off preloading next 3 videos right away
-    preloadUpcomingStories();
-    loadStoryUserStatus(item.aid, state.storyUpMid);
+    const preDecodedHit = Boolean(
+      standbyStoryVideo && standbyStoryAid === item.aid && standbyStoryQn === state.quality
+    );
 
-    // Ensure current item is loaded (instant if already in preload cache!)
+    // Ensure current item metadata is loaded (instant if already in preload cache!)
     let entry = storyPreloadCache.get(item.aid);
     if (!entry) {
-      $("storyLoading").classList.remove("hidden");
+      if (!preDecodedHit) $("storyLoading").classList.remove("hidden");
       preloadStoryItem(item, false);
       entry = storyPreloadCache.get(item.aid);
-    } else if (!entry.playUrl) {
+    } else if (!entry.playUrl && !preDecodedHit) {
       $("storyLoading").classList.remove("hidden");
     }
 
@@ -2095,7 +2216,6 @@
       loadStoryComments(item.aid);
     }
 
-    const video = $("storyVideo");
     if (!entry.playUrl) {
       $("storyLoading").classList.add("hidden");
       toast("视频流获取失败，请尝试切换下一条");
@@ -2110,14 +2230,47 @@
     }
 
     if (entry.playData) populateQualitySelect($("storyQualitySelect"), entry.playData);
-    video.loop = !state.storyAutoNext;
-    video.muted = state.storyMuted;
-    video.playbackRate = state.storySpeeds[state.storySpeedIdx];
-    setMediaSource(video, $("storyAudio"), entry.playData || { mode: "mp4", url: entry.playUrl }, 0, true);
+
+    let video = getStoryVideo();
+    if (preDecodedHit) {
+      // Zero-load ping-pong swap: promote already-decoded standby video to active!
+      const oldActive = activeStoryVideo;
+      activeStoryVideo = standbyStoryVideo;
+      standbyStoryVideo = oldActive;
+      standbyStoryAid = "";
+      standbyStoryQn = 0;
+
+      standbyStoryVideo.classList.add("story-video-standby");
+      activeStoryVideo.classList.remove("story-video-standby");
+      clearMediaSource(standbyStoryVideo, null);
+
+      video = activeStoryVideo;
+      if (storyDanmaku) storyDanmaku.setVideo(video);
+      if (storyUpscaler) storyUpscaler.setVideo(video);
+      video.loop = !state.storyAutoNext;
+      video.muted = state.storyMuted;
+      video.playbackRate = state.storySpeeds[state.storySpeedIdx];
+      if (video.readyState >= 2) {
+        $("storyLoading").classList.add("hidden");
+      }
+      video.play().catch(() => {});
+    } else {
+      video.poster = item.cover ? proxyImg(item.cover) : "";
+      video.loop = !state.storyAutoNext;
+      video.muted = state.storyMuted;
+      video.playbackRate = state.storySpeeds[state.storySpeedIdx];
+      setMediaSource(video, $("storyAudio"), entry.playData || { mode: "mp4", url: entry.playUrl }, 0, true);
+    }
+
+    // Standby slot is now free: immediately preload & pre-decode next 3 videos
+    preloadUpcomingStories();
+    loadStoryUserStatus(item.aid, state.storyUpMid);
+
     startHistoryHeartbeat(() => {
       const cur = state.storyList[state.storyIndex];
-      if (state.view !== "story" || !cur || !cur.cid) return null;
-      return { aid: cur.aid, cid: cur.cid, progress: video.currentTime, paused: video.paused };
+      const curV = getStoryVideo();
+      if (state.view !== "story" || !cur || !cur.cid || !curV) return null;
+      return { aid: cur.aid, cid: cur.cid, progress: curV.currentTime, paused: curV.paused };
     });
   }
 
@@ -2148,8 +2301,30 @@
     renderCommentsInto(listEl, res.data.replies || [], aid, "story");
   }
 
-  function stepStory(delta) {
-    if (state.storyList.length === 0) return;
+  let storySwipeAnimating = false;
+
+  function updateStoryNeighborPreviews() {
+    const setCard = (prefix, item) => {
+      const card = $(`story${prefix}Preview`);
+      const img = $(`story${prefix}Cover`);
+      const up = $(`story${prefix}Up`);
+      const title = $(`story${prefix}Title`);
+      if (!card) return;
+      if (!item) {
+        card.style.visibility = "hidden";
+        return;
+      }
+      card.style.visibility = "visible";
+      if (img) img.src = item.cover ? proxyImg(item.cover) : "";
+      if (up) up.textContent = `@${item.owner?.name || item.up_name || "UP主"}`;
+      if (title) title.textContent = item.title || "";
+    };
+    setCard("Prev", state.storyList[state.storyIndex - 1] || null);
+    setCard("Next", state.storyList[state.storyIndex + 1] || null);
+  }
+
+  function stepStory(delta, fromDrag = false) {
+    if (state.storyList.length === 0 || storySwipeAnimating) return;
     const next = state.storyIndex + delta;
     if (next < 0) {
       toast("已经是第一条短视频了");
@@ -2161,11 +2336,31 @@
       toast("正在加载更多短视频...");
       return;
     }
-    state.storyIndex = next;
-    const slideCls = delta > 0 ? "story-slide-up" : "story-slide-down";
-    triggerAnim(document.querySelector(".dy-video-wrap"), slideCls);
-    triggerAnim(document.querySelector(".dy-bottom-info"), "title-enter");
-    playCurrentStory();
+
+    const track = $("storySwipeTrack");
+    if (!track) {
+      state.storyIndex = next;
+      playCurrentStory();
+      return;
+    }
+
+    updateStoryNeighborPreviews();
+    storySwipeAnimating = true;
+    const targetPct = delta > 0 ? "-100%" : "100%";
+    track.classList.add("animating");
+    if (!fromDrag) {
+      track.style.transform = "translate3d(0, 0, 0)";
+      void track.offsetWidth;
+    }
+    track.style.transform = `translate3d(0, ${targetPct}, 0)`;
+
+    setTimeout(() => {
+      track.classList.remove("animating");
+      track.style.transform = "translate3d(0, 0, 0)";
+      state.storyIndex = next;
+      storySwipeAnimating = false;
+      playCurrentStory();
+    }, 270);
   }
 
   async function loadDanmakuInto(cid, engine, countEl = null) {
@@ -2236,13 +2431,17 @@
 
     for (const r of replies) {
       const itemEl = document.createElement("div");
-      itemEl.className = "comment-item";
+      itemEl.className = `comment-item${r.is_located ? " located" : ""}`;
+      if (r.rpid) itemEl.dataset.rpid = String(r.rpid);
 
       const subs = r.sub_replies || [];
       const subHtml = subs
         .map(
           (sr) =>
-            `<div class="sub-reply-row"><span><b>${escapeHtml(sr.uname)}</b>: ${renderRichCommentHtml(sr.message, sr.emotes)}</span></div>`
+            `<div class="sub-reply-row${sr.is_target ? " located-target" : ""}" data-srpid="${escapeHtml(sr.rpid || "")}" data-suname="${escapeHtml(sr.uname || "")}">
+              <span><b>${escapeHtml(sr.uname)}</b>: ${renderRichCommentHtml(sr.message, sr.emotes)}</span>
+              ${sr.rpid ? `<button class="comment-reply-btn sub-reply-trigger">回复</button>` : ""}
+            </div>`
         )
         .join("");
 
@@ -2262,12 +2461,13 @@
           <div class="comment-head">
             <span class="comment-user">${escapeHtml(r.uname)}</span>
             <span class="comment-lv">LV${r.level || 0}</span>
+            ${r.is_located ? `<span class="comment-located-tag">消息定位</span>` : ""}
           </div>
           <div class="comment-text">${renderRichCommentHtml(r.message, r.emotes)}</div>
           ${picsHtml}
           <div class="comment-meta">
             <span>赞 ${fmtNum(r.like)}</span>
-            ${r.rpid ? `<button class="comment-reply-btn">回复</button>` : ""}
+            ${r.rpid ? `<button class="comment-reply-btn root-reply-trigger">回复</button>` : ""}
           </div>
           <div class="sub-replies ${subs.length || needExpand ? "" : "hidden"}">
             <div class="sub-replies-list">${subHtml}</div>
@@ -2276,12 +2476,22 @@
         </div>
       `;
 
-      const replyBtn = itemEl.querySelector(".comment-reply-btn");
+      const replyBtn = itemEl.querySelector(".root-reply-trigger");
       if (replyBtn) {
         replyBtn.addEventListener("click", () => {
           setReplyTarget(scope, { root: String(r.rpid), parent: String(r.rpid), uname: r.uname });
         });
       }
+      itemEl.querySelectorAll(".sub-reply-trigger").forEach((sBtn) => {
+        sBtn.addEventListener("click", () => {
+          const row = sBtn.closest(".sub-reply-row");
+          setReplyTarget(scope, {
+            root: String(r.rpid),
+            parent: String(row?.dataset.srpid || r.rpid),
+            uname: row?.dataset.suname || r.uname,
+          });
+        });
+      });
 
       const expandBtn = itemEl.querySelector(".comment-expand-btn");
       if (expandBtn) {
@@ -2330,7 +2540,7 @@
   // ------------------------------------------------------------------
   // Widescreen Video Player Modal
   // ------------------------------------------------------------------
-  async function openPlayer(aid, bvid = "", cid = "", forceWidescreen = false) {
+  async function openPlayer(aid, bvid = "", cid = "", forceWidescreen = false, locateComment = null) {
     pauseStoryVideo();
     if (mainDanmaku) mainDanmaku.clear();
     state.playerOpen = true;
@@ -2339,6 +2549,13 @@
     state.playerCid = cid;
     state.playerUpMid = "";
     state.playerFollowing = false;
+    if (locateComment && locateComment.rootRpid) {
+      forceWidescreen = true;
+      // Ensure right panel is switched to comments tab
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.ptab === "comments"));
+      $("playerCommentsWrap")?.classList.remove("hidden");
+      $("playerRelatedPanel")?.classList.add("hidden");
+    }
 
     $("playerOverlay").classList.remove("hidden");
     syncUpscalerUI();
@@ -2446,9 +2663,352 @@
       el.onclick = () => openPlayer(el.dataset.aid, el.dataset.bvid, el.dataset.cid);
     });
 
-    loadMainComments(d.aid);
-    loadMainVideoStream(d.aid, state.playerCid);
+    loadMainComments(d.aid, locateComment);
+    if (d.is_interactive && d.graph_version) {
+      initSteinVideo(d.aid, state.playerCid, d.graph_version);
+    } else {
+      resetSteinState();
+      loadMainVideoStream(d.aid, state.playerCid);
+    }
     loadMainUserStatus(d.aid, state.playerUpMid);
+  }
+
+  // ------------------------------------------------------------------
+  // Interactive Video (Bilibili Stein Gate Engine)
+  // ------------------------------------------------------------------
+  const stein = {
+    active: false,
+    aid: "",
+    graphVersion: 0,
+    edgeId: 0,
+    nodeTitle: "",
+    isLeaf: false,
+    questions: [],
+    dimension: { width: 1920, height: 1080 },
+    storyList: [],
+    vars: {},
+    varMeta: [],
+    overlayShown: false,
+    activeChoices: [],
+    countdownTimer: null,
+  };
+
+  function clearSteinCountdown() {
+    if (stein.countdownTimer) {
+      clearInterval(stein.countdownTimer);
+      stein.countdownTimer = null;
+    }
+  }
+
+  function resetSteinState() {
+    clearSteinCountdown();
+    stein.active = false;
+    stein.aid = "";
+    stein.graphVersion = 0;
+    stein.edgeId = 0;
+    stein.nodeTitle = "";
+    stein.isLeaf = false;
+    stein.questions = [];
+    stein.storyList = [];
+    stein.vars = {};
+    stein.varMeta = [];
+    stein.overlayShown = false;
+    stein.activeChoices = [];
+    $("steinOverlay")?.classList.add("hidden");
+    $("steinVarsHud")?.classList.add("hidden");
+    $("steinStoryBar")?.classList.add("hidden");
+  }
+
+  function evalSteinExprValue(expr) {
+    let s = String(expr || "").trim();
+    if (!s) return 0;
+    s = s.replace(/\$([A-Za-z0-9_]+)/g, (_, k) => String(Number(stein.vars[k] ?? 0)));
+    if (!/^[0-9eE.+\-*/()\s]+$/.test(s)) return 0;
+    try {
+      const val = Function(`"use strict"; return (${s});`)();
+      return Number.isFinite(val) ? val : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  function evalSteinCondition(cond) {
+    let s = String(cond || "").trim();
+    if (!s) return true;
+    s = s.replace(/\$([A-Za-z0-9_]+)/g, (_, k) => String(Number(stein.vars[k] ?? 0)));
+    if (!/^[0-9eE.+\-*/%<>=!&|()\s]+$/.test(s)) return true;
+    try {
+      return Boolean(Function(`"use strict"; return (${s});`)());
+    } catch {
+      return true;
+    }
+  }
+
+  function applySteinAction(actionStr) {
+    const raw = String(actionStr || "").trim();
+    if (!raw) return;
+    for (const stmt of raw.split(";")) {
+      const m = stmt.trim().match(/^\$([A-Za-z0-9_]+)\s*=\s*(.+)$/);
+      if (!m) continue;
+      stein.vars[m[1]] = evalSteinExprValue(m[2]);
+    }
+    renderSteinHud();
+  }
+
+  function renderSteinHud() {
+    const hud = $("steinVarsHud");
+    if (!hud) return;
+    if (!stein.active) {
+      hud.classList.add("hidden");
+      return;
+    }
+    const pills = [];
+    pills.push(`<span class="stein-hud-pill node-pill">互动剧情${stein.nodeTitle ? ` · ${escapeHtml(stein.nodeTitle)}` : ""}</span>`);
+    for (const vm of stein.varMeta) {
+      if (!vm.is_show) continue;
+      const val = stein.vars[vm.id_v2] ?? stein.vars[vm.id] ?? 0;
+      const fmtVal = Number.isInteger(val) ? String(val) : Number(val).toFixed(1).replace(/\.0$/, "");
+      pills.push(`<span class="stein-hud-pill">${escapeHtml(vm.name || vm.id_v2)}: ${fmtVal}</span>`);
+    }
+    hud.innerHTML = pills.join("");
+    hud.classList.remove("hidden");
+  }
+
+  function renderSteinStoryBar() {
+    const bar = $("steinStoryBar");
+    if (!bar) return;
+    if (!stein.active || !stein.storyList.length) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.innerHTML = `
+      <span class="stein-story-label">剧情节点</span>
+      ${stein.storyList
+        .map(
+          (n, idx) =>
+            `<button class="stein-node-btn ${n.is_current || n.edge_id === stein.edgeId ? "active" : ""}" data-eid="${n.edge_id}" data-cid="${n.cid}">${idx + 1}. ${escapeHtml(n.title || "节点")}</button>`
+        )
+        .join("")}
+      <button class="ghost-btn stein-restart-btn" id="steinRestartBtn" title="从头重新体验">从头开始</button>
+    `;
+    bar.classList.remove("hidden");
+    bar.querySelectorAll(".stein-node-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const eid = Number(btn.dataset.eid || 0);
+        const cid = btn.dataset.cid || "";
+        if (!eid) return;
+        loadSteinEdge(eid, cid);
+      });
+    });
+    $("steinRestartBtn")?.addEventListener("click", () => {
+      stein.vars = {};
+      stein.varMeta = [];
+      loadSteinEdge(1, "");
+    });
+  }
+
+  async function initSteinVideo(aid, initialCid, graphVersion) {
+    resetSteinState();
+    stein.active = true;
+    stein.aid = String(aid);
+    stein.graphVersion = Number(graphVersion);
+    await loadSteinEdge("", initialCid);
+  }
+
+  async function loadSteinEdge(edgeId, targetCid = "") {
+    clearSteinCountdown();
+    stein.overlayShown = false;
+    stein.activeChoices = [];
+    $("steinOverlay")?.classList.add("hidden");
+
+    const res = await apiGet(
+      `/api/stein/edgeinfo?aid=${encodeURIComponent(stein.aid)}&graph_version=${encodeURIComponent(stein.graphVersion)}&edge_id=${encodeURIComponent(edgeId || "")}`
+    );
+    if (!state.playerOpen || !stein.active) return;
+    if (res.code !== 0 || !res.data) {
+      toast(res.message || "加载互动剧情失败");
+      if (targetCid) loadMainVideoStream(stein.aid, targetCid);
+      return;
+    }
+
+    const d = res.data;
+    stein.edgeId = Number(d.edge_id || edgeId || 1);
+    stein.nodeTitle = d.title || "";
+    stein.isLeaf = Boolean(d.is_leaf);
+    stein.questions = Array.isArray(d.questions) ? d.questions : [];
+    stein.dimension = d.dimension || { width: 1920, height: 1080 };
+    stein.storyList = Array.isArray(d.story_list) ? d.story_list : [];
+
+    for (const hv of d.hidden_vars || []) {
+      const k2 = String(hv.id_v2 || "");
+      const k1 = String(hv.id || "");
+      const isRand = Number(hv.type) === 2;
+      const initVal = isRand ? Math.floor(Math.random() * 100) + 1 : Number(hv.value || 0);
+      if (k2 && (stein.vars[k2] === undefined || !hv.skip_overwrite)) {
+        if (stein.vars[k2] === undefined) stein.vars[k2] = initVal;
+      }
+      if (k1 && stein.vars[k1] === undefined) stein.vars[k1] = initVal;
+      if (k2 && !stein.varMeta.some((m) => m.id_v2 === k2)) {
+        stein.varMeta.push({ id_v2: k2, id: k1, name: hv.name || k2, is_show: Boolean(hv.is_show) });
+      }
+    }
+
+    renderSteinHud();
+    renderSteinStoryBar();
+
+    let playCid = targetCid;
+    if (!playCid) {
+      const curNode = stein.storyList.find((n) => n.is_current) || stein.storyList[stein.storyList.length - 1];
+      if (curNode?.cid) playCid = String(curNode.cid);
+    }
+    if (!playCid) playCid = state.playerCid;
+    state.playerCid = playCid;
+    loadMainVideoStream(stein.aid, playCid);
+  }
+
+  function selectSteinChoice(choice) {
+    if (!stein.active || !choice) return;
+    clearSteinCountdown();
+    stein.overlayShown = false;
+    stein.activeChoices = [];
+    $("steinOverlay")?.classList.add("hidden");
+    if (choice.native_action) applySteinAction(choice.native_action);
+    loadSteinEdge(choice.id, String(choice.cid || ""));
+  }
+
+  function showSteinChoices(q) {
+    if (!stein.active || stein.overlayShown) return;
+    const rawChoices = Array.isArray(q.choices) ? q.choices : [];
+    const visibleChoices = rawChoices.filter((c) => evalSteinCondition(c.condition));
+    if (!visibleChoices.length) {
+      showSteinEnding();
+      return;
+    }
+
+    stein.overlayShown = true;
+    stein.activeChoices = visibleChoices;
+    const ov = $("steinOverlay");
+    const v = $("mainVideo");
+    const isHotspot = Number(q.type) === 2 && visibleChoices.some((c) => c.x || c.y);
+
+    if (q.pause_video && v && !v.paused && Number(q.duration || -1) <= 0) {
+      v.pause();
+    }
+
+    if (isHotspot) {
+      ov.className = "stein-overlay hotspot-mode";
+      const dw = Number(stein.dimension?.width || 1920) || 1920;
+      const dh = Number(stein.dimension?.height || 1080) || 1080;
+      ov.innerHTML = visibleChoices
+        .map((c, idx) => {
+          const leftPct = Math.max(8, Math.min(92, (Number(c.x || dw / 2) / dw) * 100));
+          const topPct = Math.max(10, Math.min(86, (Number(c.y || dh / 2) / dh) * 100));
+          return `<button class="stein-hotspot-btn" data-cidx="${idx}" style="left:${leftPct}%;top:${topPct}%;">${escapeHtml(c.option || `选项 ${idx + 1}`)}</button>`;
+        })
+        .join("");
+      ov.querySelectorAll(".stein-hotspot-btn").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          selectSteinChoice(visibleChoices[Number(btn.dataset.cidx)]);
+        });
+      });
+    } else {
+      ov.className = "stein-overlay";
+      const hasTimer = Number(q.duration || -1) > 0;
+      ov.innerHTML = `
+        <div class="stein-card">
+          ${q.title ? `<div class="stein-question-title">${escapeHtml(q.title)}</div>` : `<div class="stein-question-title">请选择你的剧情分支</div>`}
+          ${hasTimer ? `<div class="stein-countdown-track"><div class="stein-countdown-bar" id="steinCountdownBar" style="width:100%"></div></div>` : ""}
+          <div class="stein-choices">
+            ${visibleChoices
+              .map(
+                (c, idx) => `
+              <button class="stein-choice-btn ${c.is_default ? "default-choice" : ""}" data-cidx="${idx}">
+                <span class="stein-choice-key">${idx + 1}</span>
+                <span>${escapeHtml(c.option || `选项 ${idx + 1}`)}</span>
+              </button>`
+              )
+              .join("")}
+          </div>
+        </div>
+      `;
+      ov.querySelectorAll(".stein-choice-btn").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          selectSteinChoice(visibleChoices[Number(btn.dataset.cidx)]);
+        });
+      });
+
+      if (hasTimer) {
+        const totalMs = Number(q.duration);
+        const startedAt = performance.now();
+        clearSteinCountdown();
+        stein.countdownTimer = setInterval(() => {
+          const leftRatio = Math.max(0, 1 - (performance.now() - startedAt) / totalMs);
+          const bar = $("steinCountdownBar");
+          if (bar) bar.style.width = `${(leftRatio * 100).toFixed(1)}%`;
+          if (leftRatio <= 0) {
+            clearSteinCountdown();
+            if (!q.pause_video && stein.overlayShown) {
+              const defChoice = visibleChoices.find((c) => c.is_default) || visibleChoices[0];
+              selectSteinChoice(defChoice);
+            }
+          }
+        }, 80);
+      }
+    }
+    ov.classList.remove("hidden");
+  }
+
+  function showSteinEnding() {
+    if (!stein.active || stein.overlayShown) return;
+    stein.overlayShown = true;
+    stein.activeChoices = [];
+    const ov = $("steinOverlay");
+    ov.className = "stein-overlay";
+    const prevNode = stein.storyList.length >= 2 ? stein.storyList[stein.storyList.length - 2] : null;
+    ov.innerHTML = `
+      <div class="stein-card">
+        <div class="stein-question-title">已达成结局${stein.nodeTitle ? `：${escapeHtml(stein.nodeTitle)}` : ""}</div>
+        <div class="stein-choices">
+          ${prevNode ? `<button class="stein-choice-btn" id="steinBackPrevBtn"><span class="stein-choice-key">↺</span><span>返回上一节点重选 (${escapeHtml(prevNode.title)})</span></button>` : ""}
+          <button class="stein-choice-btn default-choice" id="steinReplayAllBtn"><span class="stein-choice-key">↻</span><span>从头重新体验互动剧情</span></button>
+        </div>
+      </div>
+    `;
+    ov.classList.remove("hidden");
+    $("steinBackPrevBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (prevNode) loadSteinEdge(prevNode.edge_id, prevNode.cid);
+    });
+    $("steinReplayAllBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      stein.vars = {};
+      stein.varMeta = [];
+      loadSteinEdge(1, "");
+    });
+  }
+
+  function checkSteinTrigger(isEnded = false) {
+    if (!stein.active || !state.playerOpen || stein.overlayShown) return;
+    const v = $("mainVideo");
+    if (!v || !Number.isFinite(v.duration) || v.duration <= 0) return;
+
+    if (stein.isLeaf || !stein.questions.length) {
+      if (isEnded) showSteinEnding();
+      return;
+    }
+
+    const q = stein.questions[0];
+    const durMs = Number(q.duration || -1);
+    const remainSec = v.duration - (v.currentTime || 0);
+    if (durMs > 0) {
+      if (remainSec <= durMs / 1000 + 0.15 || isEnded) {
+        showSteinChoices(q);
+      }
+    } else if (isEnded || remainSec <= 0.35) {
+      showSteinChoices(q);
+    }
   }
 
   async function loadMainUserStatus(aid, upMid) {
@@ -2488,17 +3048,40 @@
     });
   }
 
-  async function loadMainComments(aid) {
-    const res = await apiGet(`/api/comments?aid=${aid}&sort=2`);
+  async function loadMainComments(aid, locateComment = null) {
+    const reqs = [apiGet(`/api/comments?aid=${aid}&sort=2`)];
+    if (locateComment && locateComment.rootRpid) {
+      reqs.push(
+        apiGet(
+          `/api/comment/locate?aid=${encodeURIComponent(aid)}&root=${encodeURIComponent(locateComment.rootRpid)}&target=${encodeURIComponent(locateComment.targetRpid || "")}`
+        )
+      );
+    }
+    const [res, locRes] = await Promise.all(reqs);
     if (!state.playerOpen || state.playerAid !== aid) return;
-    if (res.code !== 0) {
+    if (res.code !== 0 && (!locRes || locRes.code !== 0)) {
       $("playerCommentsPanel").innerHTML = `<div class="empty-tip">评论暂不可用</div>`;
       return;
     }
-    renderCommentsInto($("playerCommentsPanel"), res.data.replies || [], aid, "main");
+    let list = res.code === 0 ? (res.data?.replies || []) : [];
+    const locatedReply = locRes && locRes.code === 0 ? locRes.data?.reply : null;
+    if (locatedReply) {
+      list = [locatedReply, ...list.filter((r) => String(r.rpid) !== String(locatedReply.rpid))];
+    }
+    const panel = $("playerCommentsPanel");
+    renderCommentsInto(panel, list, aid, "main");
+    if (locatedReply) {
+      requestAnimationFrame(() => {
+        const targetEl = panel.querySelector(".sub-reply-row.located-target") || panel.querySelector(".comment-item.located");
+        if (targetEl) {
+          targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      });
+    }
   }
 
   function closePlayer() {
+    resetSteinState();
     if (state.playerAid && state.playerCid) {
       reportHistoryNow(state.playerAid, state.playerCid, $("mainVideo").currentTime || 0);
     }
@@ -2509,8 +3092,8 @@
     $("playerOverlay").classList.add("hidden");
     syncUpscalerUI();
     if (state.view === "story") {
-      const sv = $("storyVideo");
-      if (sv.src) sv.play().catch(() => {});
+      const sv = getStoryVideo();
+      if (sv && (sv.src || dashPlayers.has(sv))) sv.play().catch(() => {});
     }
   }
 
@@ -2741,7 +3324,7 @@
       localStorage.setItem("bili_qn", String(qn));
       const item = state.storyList[state.storyIndex];
       if (!item) return;
-      const curTime = $("storyVideo").currentTime || 0;
+      const curTime = getStoryVideo().currentTime || 0;
       $("storyLoading").classList.remove("hidden");
       toast(`正在切换画质: ${e.target.selectedOptions[0].textContent}`);
       const playRes = await apiGet(`/api/playurl?aid=${item.aid}&cid=${item.cid || ""}&qn=${qn}`);
@@ -2752,8 +3335,9 @@
         return;
       }
       populateQualitySelect($("storyQualitySelect"), playRes.data);
-      setMediaSource($("storyVideo"), $("storyAudio"), playRes.data, curTime, true);
+      setMediaSource(getStoryVideo(), $("storyAudio"), playRes.data, curTime, true);
       // Clear cached upcoming streams so future preloads use the new preferred quality
+      clearStandbyStoryVideo();
       storyPreloadCache.clear();
       preloadUpcomingStories();
     });
@@ -3110,6 +3694,8 @@
     $("mainVideo").addEventListener("playing", () => $("playerLoading").classList.add("hidden"));
     $("mainVideo").addEventListener("waiting", () => $("playerLoading").classList.remove("hidden"));
     $("mainVideo").addEventListener("canplay", () => $("playerLoading").classList.add("hidden"));
+    $("mainVideo").addEventListener("timeupdate", () => checkSteinTrigger(false));
+    $("mainVideo").addEventListener("ended", () => checkSteinTrigger(true));
 
     $("mainDanmakuToggle").addEventListener("click", () => {
       state.dm.enabled = !state.dm.enabled;
@@ -3360,26 +3946,38 @@
       }
     });
 
-    // Story Mode video & controls
-    const sv = $("storyVideo");
-    sv.addEventListener("playing", () => {
-      $("storyLoading").classList.add("hidden");
-      $("storyPlayPauseBtn").textContent = "暂停";
-    });
-    sv.addEventListener("pause", () => {
-      $("storyPlayPauseBtn").textContent = "播放";
-    });
-    sv.addEventListener("waiting", () => $("storyLoading").classList.remove("hidden"));
-    sv.addEventListener("canplay", () => $("storyLoading").classList.add("hidden"));
-    sv.addEventListener("timeupdate", () => {
-      if (!sv.duration) return;
-      const pct = (sv.currentTime / sv.duration) * 100;
-      $("storyProgressBar").style.width = `${pct}%`;
-      $("storyTime").textContent = `${fmtTime(sv.currentTime)} / ${fmtTime(sv.duration)}`;
-    });
-    sv.addEventListener("ended", () => {
-      if (state.storyAutoNext) stepStory(1);
-    });
+    // Story Mode dual video slots & controls
+    const storySlots = [$("storyVideo"), $("storyVideoAlt")].filter(Boolean);
+    getStoryVideo();
+    for (const vSlot of storySlots) {
+      vSlot.addEventListener("playing", () => {
+        if (vSlot !== activeStoryVideo) return;
+        $("storyLoading").classList.add("hidden");
+        $("storyPlayPauseBtn").textContent = "暂停";
+      });
+      vSlot.addEventListener("pause", () => {
+        if (vSlot !== activeStoryVideo) return;
+        $("storyPlayPauseBtn").textContent = "播放";
+      });
+      vSlot.addEventListener("waiting", () => {
+        if (vSlot !== activeStoryVideo) return;
+        $("storyLoading").classList.remove("hidden");
+      });
+      vSlot.addEventListener("canplay", () => {
+        if (vSlot !== activeStoryVideo) return;
+        $("storyLoading").classList.add("hidden");
+      });
+      vSlot.addEventListener("timeupdate", () => {
+        if (vSlot !== activeStoryVideo || !vSlot.duration) return;
+        const pct = (vSlot.currentTime / vSlot.duration) * 100;
+        $("storyProgressBar").style.width = `${pct}%`;
+        $("storyTime").textContent = `${fmtTime(vSlot.currentTime)} / ${fmtTime(vSlot.duration)}`;
+      });
+      vSlot.addEventListener("ended", () => {
+        if (vSlot !== activeStoryVideo) return;
+        if (state.storyAutoNext) stepStory(1);
+      });
+    }
 
     // Long-press left mouse button for 2.0x speed (both Widescreen Player & Short Video)
     function bindLongPress2x(videoEl, badgeEl, ignoreBottomPx = 0) {
@@ -3432,54 +4030,175 @@
         },
         true
       );
+      return endHold;
     }
 
     bindLongPress2x($("mainVideo"), $("mainSpeedBadge"), 64);
-    bindLongPress2x($("storyVideo"), $("storySpeedBadge"), 0);
+    const cancelHoldA = bindLongPress2x($("storyVideo"), $("storySpeedBadge"), 0);
+    const cancelHoldB = bindLongPress2x($("storyVideoAlt"), $("storySpeedBadge"), 0);
+    const cancelStoryHold2x = () => {
+      if (typeof cancelHoldA === "function") cancelHoldA();
+      if (typeof cancelHoldB === "function") cancelHoldB();
+    };
+
+    // Mobile-style interactive vertical drag/swipe on #storyStage (mouse drag + touch swipe)
+    (() => {
+      const stage = $("storyStage");
+      const track = $("storySwipeTrack");
+      if (!stage || !track) return;
+
+      let activePid = null;
+      let startX = 0;
+      let startY = 0;
+      let startTs = 0;
+      let lastDy = 0;
+      let isDragging = false;
+      let suppressNextClickUntil = 0;
+
+      const shouldIgnoreTarget = (target) => {
+        if (!target || !target.closest) return false;
+        return Boolean(
+          target.closest(
+            ".dy-bottom-controls, .dy-action-rail, .dy-nav-float, .story-settings-popover, .dy-comment-drawer, button, input, select, a"
+          )
+        );
+      };
+
+      stage.addEventListener("pointerdown", (e) => {
+        if (storySwipeAnimating) return;
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        if (shouldIgnoreTarget(e.target)) return;
+        activePid = e.pointerId;
+        startX = e.clientX;
+        startY = e.clientY;
+        startTs = performance.now();
+        lastDy = 0;
+        isDragging = false;
+        updateStoryNeighborPreviews();
+      });
+
+      window.addEventListener("pointermove", (e) => {
+        if (activePid === null || e.pointerId !== activePid) return;
+        const dx = e.clientX - startX;
+        const dy = e.clientY - startY;
+        if (!isDragging) {
+          if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) {
+            isDragging = true;
+            if (typeof cancelStoryHold2x === "function") cancelStoryHold2x();
+            stage.classList.add("swiping");
+            track.classList.remove("animating");
+          } else {
+            return;
+          }
+        }
+        e.preventDefault();
+        // Apply rubber-band resistance at top/bottom bounds
+        const atFirst = state.storyIndex <= 0 && dy > 0;
+        const atLast = state.storyIndex >= state.storyList.length - 1 && dy < 0;
+        const visualDy = (atFirst || atLast) ? dy * 0.28 : dy;
+        lastDy = dy;
+        track.style.transform = `translate3d(0, ${visualDy}px, 0)`;
+      });
+
+      const finishSwipe = (e) => {
+        if (activePid === null || (e && e.pointerId !== activePid)) return;
+        activePid = null;
+        if (!isDragging) return;
+        isDragging = false;
+        stage.classList.remove("swiping");
+        suppressNextClickUntil = Date.now() + 280;
+
+        const dt = Math.max(1, performance.now() - startTs);
+        const velocity = Math.abs(lastDy) / dt; // px/ms
+        const trigger = Math.abs(lastDy) >= 95 || (Math.abs(lastDy) >= 36 && velocity >= 0.42);
+        const delta = lastDy < 0 ? 1 : -1;
+        const canGo =
+          (delta > 0 && state.storyIndex < state.storyList.length - 1) ||
+          (delta < 0 && state.storyIndex > 0);
+
+        if (trigger && canGo) {
+          stepStory(delta, true);
+        } else {
+          if (trigger && delta > 0 && state.storyIndex >= state.storyList.length - 1) {
+            const lastAid = state.storyList[state.storyList.length - 1]?.aid || "0";
+            loadStoryBatch(lastAid, false);
+            toast("正在加载更多短视频...");
+          } else if (trigger && delta < 0 && state.storyIndex <= 0) {
+            toast("已经是第一条短视频了");
+          }
+          track.classList.add("animating");
+          track.style.transform = "translate3d(0, 0, 0)";
+          setTimeout(() => track.classList.remove("animating"), 280);
+        }
+      };
+
+      window.addEventListener("pointerup", finishSwipe);
+      window.addEventListener("pointercancel", finishSwipe);
+
+      // Suppress click on story videos right after a vertical swipe
+      for (const vSlot of storySlots) {
+        vSlot.addEventListener(
+          "click",
+          (e) => {
+            if (Date.now() < suppressNextClickUntil) {
+              e.preventDefault();
+              e.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+      }
+    })();
 
     let clickTimer = null;
-    sv.addEventListener("click", () => {
-      if (clickTimer) {
-        clearTimeout(clickTimer);
-        clickTimer = null;
-        triggerStoryLike();
-      } else {
-        clickTimer = setTimeout(() => {
+    for (const vSlot of storySlots) {
+      vSlot.addEventListener("click", () => {
+        if (vSlot !== activeStoryVideo) return;
+        if (clickTimer) {
+          clearTimeout(clickTimer);
           clickTimer = null;
-          if (sv.paused) sv.play().catch(() => {});
-          else sv.pause();
-        }, 210);
-      }
-    });
+          triggerStoryLike();
+        } else {
+          clickTimer = setTimeout(() => {
+            clickTimer = null;
+            const curV = getStoryVideo();
+            if (curV.paused) curV.play().catch(() => {});
+            else curV.pause();
+          }, 210);
+        }
+      });
+    }
 
     $("storyPlayPauseBtn").addEventListener("click", () => {
-      if (sv.paused) sv.play().catch(() => {});
-      else sv.pause();
+      const curV = getStoryVideo();
+      if (curV.paused) curV.play().catch(() => {});
+      else curV.pause();
     });
 
     $("storyProgressWrap").addEventListener("click", (e) => {
-      if (!sv.duration) return;
+      const curV = getStoryVideo();
+      if (!curV.duration) return;
       const rect = e.currentTarget.getBoundingClientRect();
       const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-      sv.currentTime = ratio * sv.duration;
+      curV.currentTime = ratio * curV.duration;
     });
 
     $("storyAutoNextBtn").addEventListener("click", () => {
       state.storyAutoNext = !state.storyAutoNext;
-      sv.loop = !state.storyAutoNext;
+      getStoryVideo().loop = !state.storyAutoNext;
       $("storyAutoNextBtn").textContent = state.storyAutoNext ? "连播: 开" : "连播: 关";
     });
 
     $("storySpeedBtn").addEventListener("click", () => {
       state.storySpeedIdx = (state.storySpeedIdx + 1) % state.storySpeeds.length;
       const spd = state.storySpeeds[state.storySpeedIdx];
-      sv.playbackRate = spd;
+      getStoryVideo().playbackRate = spd;
       $("storySpeedBtn").textContent = `${spd}x`;
     });
 
     $("storyMuteBtn").addEventListener("click", () => {
       state.storyMuted = !state.storyMuted;
-      sv.muted = state.storyMuted;
+      getStoryVideo().muted = state.storyMuted;
       $("storyMuteBtn").textContent = state.storyMuted ? "声音: 关" : "声音: 开";
     });
 
@@ -3613,6 +4332,7 @@
     // Image Lightbox viewer controls (delegated click for comment & dynamic images)
     $("closeImageViewerBtn").addEventListener("click", closeImageViewer);
     $("copyViewerImgBtn").addEventListener("click", copyViewerImageToClipboard);
+    $("saveViewerImgBtn")?.addEventListener("click", saveViewerImageLocally);
     $("imageViewerModal").addEventListener("click", (e) => {
       if (e.target === $("imageViewerModal")) closeImageViewer();
     });
@@ -3660,21 +4380,179 @@
     };
 
     const onStageDblClick = (stageEl) => (e) => {
-      // Ignore double-clicks on bottom native control bar (~52px) or stage buttons
-      if (e.target && e.target.closest && e.target.closest("button")) return;
+      // Ignore double-clicks on bottom control bar, interactive overlay, or buttons
+      if (e.target && e.target.closest && e.target.closest("button, select, input, .vp-controls, .stein-overlay")) return;
       const rect = stageEl.getBoundingClientRect();
-      if (rect.height > 120 && e.clientY > rect.bottom - 52) return;
+      if (stageEl.id === "liveVideoStage" && rect.height > 120 && e.clientY > rect.bottom - 52) return;
       e.preventDefault();
       e.stopPropagation();
       toggleStageFullscreen(stageEl);
     };
 
     $("playerFullscreenBtn").addEventListener("click", () => toggleStageFullscreen($("mainVideoStage")));
-    $("mainStageFsBtn").addEventListener("click", () => toggleStageFullscreen($("mainVideoStage")));
     $("mainVideoStage").addEventListener("dblclick", onStageDblClick($("mainVideoStage")), true);
     $("liveFullscreenBtn").addEventListener("click", () => toggleStageFullscreen($("liveVideoStage")));
     $("liveStageFsBtn").addEventListener("click", () => toggleStageFullscreen($("liveVideoStage")));
     $("liveVideoStage").addEventListener("dblclick", onStageDblClick($("liveVideoStage")), true);
+
+    // Custom Bilibili-style bottom control bar for #mainVideo
+    (() => {
+      const mv = $("mainVideo");
+      const stage = $("mainVideoStage");
+      const controls = $("mainCustomControls");
+      const playBtn = $("mainPlayPauseBtn");
+      const playIco = $("mainPlayPauseIco");
+      const timeText = $("mainTimeText");
+      const progWrap = $("mainProgressWrap");
+      const progFill = $("mainProgressFill");
+      const progBuf = $("mainProgressBuf");
+      const muteBtn = $("mainMuteBtn");
+      const volIco = $("mainVolIco");
+      const volRange = $("mainVolRange");
+      const fsIco = $("mainFsIco");
+      if (!mv || !stage || !controls) return;
+
+      let hideTimer = null;
+      let isSeeking = false;
+
+      const showControls = (autoHide = true) => {
+        stage.classList.remove("controls-hidden");
+        if (hideTimer) clearTimeout(hideTimer);
+        if (autoHide && !mv.paused && !controls.matches(":hover") && !isSeeking) {
+          hideTimer = setTimeout(() => {
+            if (!mv.paused && !controls.matches(":hover") && !isSeeking) {
+              stage.classList.add("controls-hidden");
+            }
+          }, 2600);
+        }
+      };
+
+      const syncPlayIcon = () => {
+        if (!playIco) return;
+        playIco.innerHTML = mv.paused
+          ? `<polygon points="6 4 20 12 6 20 6 4"/>`
+          : `<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>`;
+        if (mv.paused) showControls(false);
+        else showControls(true);
+      };
+
+      const syncVolIcon = () => {
+        if (volRange) volRange.value = mv.muted ? "0" : String(mv.volume);
+        if (!volIco) return;
+        if (mv.muted || mv.volume === 0) {
+          volIco.innerHTML = `<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>`;
+        } else {
+          volIco.innerHTML = `<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>`;
+        }
+      };
+
+      const syncProgress = () => {
+        const dur = Number.isFinite(mv.duration) && mv.duration > 0 ? mv.duration : 0;
+        const cur = mv.currentTime || 0;
+        if (timeText) timeText.textContent = `${fmtTime(cur)} / ${fmtTime(dur)}`;
+        if (progFill && !isSeeking) {
+          progFill.style.width = dur > 0 ? `${Math.min(100, (cur / dur) * 100)}%` : "0%";
+        }
+        if (progBuf && dur > 0 && mv.buffered && mv.buffered.length > 0) {
+          const end = mv.buffered.end(mv.buffered.length - 1);
+          progBuf.style.width = `${Math.min(100, (end / dur) * 100)}%`;
+        }
+      };
+
+      const seekFromEvent = (e) => {
+        const dur = Number.isFinite(mv.duration) && mv.duration > 0 ? mv.duration : 0;
+        if (!dur) return;
+        const rect = progWrap.getBoundingClientRect();
+        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        if (progFill) progFill.style.width = `${ratio * 100}%`;
+        mv.currentTime = ratio * dur;
+      };
+
+      progWrap.addEventListener("pointerdown", (e) => {
+        e.stopPropagation();
+        isSeeking = true;
+        progWrap.setPointerCapture?.(e.pointerId);
+        seekFromEvent(e);
+      });
+      progWrap.addEventListener("pointermove", (e) => {
+        if (!isSeeking) return;
+        seekFromEvent(e);
+      });
+      const endSeek = () => {
+        if (!isSeeking) return;
+        isSeeking = false;
+        showControls(true);
+      };
+      progWrap.addEventListener("pointerup", endSeek);
+      progWrap.addEventListener("pointercancel", endSeek);
+
+      playBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (mv.paused) mv.play().catch(() => {});
+        else mv.pause();
+      });
+
+      muteBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        mv.muted = !mv.muted;
+        if (!mv.muted && mv.volume === 0) mv.volume = 0.6;
+        syncVolIcon();
+      });
+      volRange.addEventListener("input", (e) => {
+        e.stopPropagation();
+        const v = Number(e.target.value);
+        mv.volume = v;
+        mv.muted = v === 0;
+        syncVolIcon();
+      });
+
+      // Single-click video surface toggles play/pause (220ms delay so double-click fullscreen doesn't pause)
+      let mainClickTimer = null;
+      mv.addEventListener("click", () => {
+        showControls(true);
+        if (mainClickTimer) {
+          clearTimeout(mainClickTimer);
+          mainClickTimer = null;
+          return;
+        }
+        mainClickTimer = setTimeout(() => {
+          mainClickTimer = null;
+          if (mv.paused) mv.play().catch(() => {});
+          else mv.pause();
+        }, 220);
+      });
+      stage.addEventListener("dblclick", () => {
+        if (mainClickTimer) {
+          clearTimeout(mainClickTimer);
+          mainClickTimer = null;
+        }
+      }, true);
+
+      stage.addEventListener("mousemove", () => showControls(true));
+      stage.addEventListener("mouseleave", () => {
+        if (!mv.paused && !isSeeking) stage.classList.add("controls-hidden");
+      });
+      controls.addEventListener("mouseenter", () => showControls(false));
+      controls.addEventListener("mouseleave", () => showControls(true));
+
+      mv.addEventListener("play", syncPlayIcon);
+      mv.addEventListener("pause", syncPlayIcon);
+      mv.addEventListener("timeupdate", syncProgress);
+      mv.addEventListener("progress", syncProgress);
+      mv.addEventListener("loadedmetadata", syncProgress);
+      mv.addEventListener("volumechange", syncVolIcon);
+
+      document.addEventListener("fullscreenchange", () => {
+        if (!fsIco) return;
+        const isFs = document.fullscreenElement === stage;
+        fsIco.innerHTML = isFs
+          ? `<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>`
+          : `<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>`;
+      });
+
+      syncPlayIcon();
+      syncVolIcon();
+    })();
     $("schedulePrevBtn")?.addEventListener("click", () => {
       $("liveScheduleTrack")?.scrollBy({ left: -520, behavior: "smooth" });
     });
@@ -3717,6 +4595,7 @@
 
     // Resize Danmaku & AI Super-Resolution canvases cleanly on fullscreen enter/exit
     document.addEventListener("fullscreenchange", () => {
+      syncFullscreenOverlays();
       const doResizeAll = () => {
         if (mainDanmaku) mainDanmaku.resize();
         if (storyDanmaku) storyDanmaku.resize();
@@ -3768,6 +4647,14 @@
 
       if (state.playerOpen) {
         const v = $("mainVideo");
+        if (stein.active && stein.overlayShown && stein.activeChoices.length && /^[1-9]$/.test(e.key)) {
+          const idx = Number(e.key) - 1;
+          if (stein.activeChoices[idx]) {
+            e.preventDefault();
+            selectSteinChoice(stein.activeChoices[idx]);
+            return;
+          }
+        }
         if (e.code === "Space") {
           e.preventDefault();
           if (v.paused) v.play().catch(() => {});
@@ -3798,8 +4685,9 @@
           stepStory(-1);
         } else if (e.code === "Space") {
           e.preventDefault();
-          if (sv.paused) sv.play().catch(() => {});
-          else sv.pause();
+          const curV = getStoryVideo();
+          if (curV.paused) curV.play().catch(() => {});
+          else curV.pause();
         } else if (e.key.toLowerCase() === "m") {
           $("storyMuteBtn").click();
         } else if (e.key.toLowerCase() === "f") {
@@ -4221,7 +5109,12 @@
           });
         }
         if (hasVideo) {
-          card.addEventListener("click", () => openPlayer(it.aid || "", it.bvid || "", ""));
+          card.addEventListener("click", () => {
+            const loc = it.root_rpid
+              ? { rootRpid: String(it.root_rpid), targetRpid: String(it.target_rpid || it.root_rpid) }
+              : null;
+            openPlayer(it.aid || "", it.bvid || "", "", Boolean(loc), loc);
+          });
         }
       }
       frag.appendChild(card);
