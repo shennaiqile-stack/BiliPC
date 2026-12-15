@@ -4224,15 +4224,7 @@ html, body {
 }
 
 .dy-neighbor-meta {
-  position: absolute;
-  left: 20px;
-  bottom: 72px;
-  max-width: min(360px, 52%);
-  padding: 10px 14px;
-  border-radius: 14px;
-  background: rgba(10, 12, 18, 0.62);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  color: rgba(255, 255, 255, 0.85);
+  display: none;
 }
 
 .dy-neighbor-up {

@@ -4794,6 +4794,7 @@
         }
         activeStoryVideo.classList.remove("story-video-standby", "swipe-slot-active", "slot-animating");
         activeStoryVideo.style.transform = "translate3d(0, 0, 0)";
+        hideFallbackStoryCards();
         state.storyIndex = next;
         storySwipeAnimating = false;
         playCurrentStory(false);
