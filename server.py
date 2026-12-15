@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import ipaddress
 import json
 import mimetypes
 import os
@@ -37,7 +39,7 @@ ROOT_DIR = DATA_DIR
 STATIC_DIR = BUNDLE_DIR / "static"
 CUSTOM_BG_GLOB = "custom_bg.*"
 
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.0.9"
 GITHUB_REPO = "shennaiqile-stack/BiliPC"
 ALLOWED_UPDATE_HOSTS = (
     "github.com",
@@ -50,6 +52,7 @@ ALLOWED_UPDATE_HOSTS = (
 
 ALLOWED_PROXY_SUFFIXES = (
     "hdslb.com",
+    "biliimg.com",
     "bilivideo.com",
     "bilivideo.cn",
     "akamaized.net",
@@ -58,7 +61,11 @@ ALLOWED_PROXY_SUFFIXES = (
     "biliapi.net",
     "mcdn.bilivideo.cn",
     "szbdyd.com",
+    "mzstatic.com",
+    "shazam.com",
 )
+
+MAX_JSON_BODY_BYTES = 40 * 1024 * 1024
 
 client = BiliClient()
 
@@ -126,6 +133,9 @@ UPDATE_STATE: dict[str, Any] = {
     "file_path": "",
     "error": "",
 }
+# Result of the last successful GitHub release check; the downloader is pinned to
+# this server-side record so a caller cannot supply an arbitrary third-party EXE.
+LATEST_UPDATE_INFO: dict[str, Any] = {}
 
 # Native Win32 borderless fullscreen & phone mini-window state
 WIN_FS_LOCK = threading.Lock()
@@ -450,9 +460,16 @@ def _is_allowed_update_url(url: str) -> bool:
     try:
         p = urllib.parse.urlparse(url)
         host = (p.hostname or "").lower()
-        return p.scheme == "https" and any(
-            host == h or host.endswith("." + h) for h in ALLOWED_UPDATE_HOSTS
-        )
+        path = p.path or ""
+        if p.scheme != "https" or p.username or p.password:
+            return False
+        # Only the official BiliPC repository may serve update binaries.
+        repo_path = "/" + GITHUB_REPO + "/"
+        if host == "github.com":
+            return path.startswith(repo_path + "releases/")
+        if host == "raw.githubusercontent.com":
+            return path.startswith(repo_path)
+        return False
     except Exception:
         return False
 
@@ -469,6 +486,7 @@ def check_github_update() -> dict[str, Any]:
     html_url = f"https://github.com/{GITHUB_REPO}/releases/latest"
     download_url = ""
     asset_size = 0
+    asset_digest = ""
     published_at = ""
 
     api_err = ""
@@ -486,6 +504,7 @@ def check_github_update() -> dict[str, Any]:
             if aname.endswith(".exe"):
                 download_url = str(asset.get("browser_download_url") or "").strip()
                 asset_size = int(asset.get("size") or 0)
+                asset_digest = str(asset.get("digest") or "").strip()
                 if aname == "bilipc.exe":
                     break
     except Exception as e:
@@ -540,7 +559,7 @@ def check_github_update() -> dict[str, Any]:
             }
 
     if not tag:
-        return {
+        info = {
             "code": 0,
             "data": {
                 "current_version": APP_VERSION,
@@ -550,6 +569,9 @@ def check_github_update() -> dict[str, Any]:
                 "can_auto_install": bool(getattr(sys, "frozen", False)),
             },
         }
+        with UPDATE_LOCK:
+            LATEST_UPDATE_INFO.clear()
+        return info
 
     if not download_url:
         download_url = (
@@ -558,7 +580,7 @@ def check_github_update() -> dict[str, Any]:
 
     latest_ver = tag.lstrip("vV")
     has_update = _parse_version(latest_ver) > _parse_version(APP_VERSION)
-    return {
+    result = {
         "code": 0,
         "data": {
             "current_version": APP_VERSION,
@@ -570,26 +592,53 @@ def check_github_update() -> dict[str, Any]:
             "html_url": html_url,
             "download_url": download_url,
             "asset_size": asset_size,
+            "asset_digest": asset_digest,
             "published_at": published_at,
             "can_auto_install": bool(getattr(sys, "frozen", False)),
         },
     }
+    with UPDATE_LOCK:
+        LATEST_UPDATE_INFO.clear()
+        LATEST_UPDATE_INFO.update(result["data"])
+    return result
 
 
 def start_update_download(download_url: str, latest_version: str) -> dict[str, Any]:
-    if not _is_allowed_update_url(download_url):
+    # Never trust a caller-supplied URL. Use the release resolved by our own
+    # check_github_update() and pin the download to that official asset.
+    with UPDATE_LOCK:
+        cached = dict(LATEST_UPDATE_INFO)
+    if not cached or not cached.get("has_update") or not cached.get("download_url"):
+        checked = check_github_update()
+        if checked.get("code") == 0:
+            with UPDATE_LOCK:
+                cached = dict(LATEST_UPDATE_INFO)
+    if not cached or not cached.get("has_update") or not cached.get("download_url"):
+        return {"code": -400, "message": "当前没有可用的更新，请先检查更新"}
+
+    pinned_url = str(cached.get("download_url") or "").strip()
+    pinned_version = str(cached.get("latest_version") or "").strip()
+    if latest_version and str(latest_version).strip() != pinned_version:
+        return {"code": -400, "message": "更新版本已变化，请重新检查更新"}
+    if download_url and str(download_url).strip() != pinned_url:
         return {"code": -400, "message": "非法的更新下载地址"}
+    if not _is_allowed_update_url(pinned_url):
+        return {"code": -400, "message": "非法的更新下载地址"}
+
+    expected_size = int(cached.get("asset_size") or 0)
+    expected_digest = str(cached.get("asset_digest") or "").strip().lower()
+    download_url = pinned_url
 
     with UPDATE_LOCK:
         if UPDATE_STATE["status"] == "downloading":
-            return {"code": 0, "data": dict(UPDATE_STATE)}
+            return {"code": 0, "data": {k: v for k, v in UPDATE_STATE.items() if k != "file_path"}}
         UPDATE_STATE.update(
             {
                 "status": "downloading",
                 "downloaded": 0,
                 "total": 0,
                 "percent": 0,
-                "latest_version": latest_version,
+                "latest_version": pinned_version or latest_version,
                 "file_path": "",
                 "error": "",
             }
@@ -601,12 +650,15 @@ def start_update_download(download_url: str, latest_version: str) -> dict[str, A
         part_path = upd_dir / "BiliPC_new.exe.part"
         final_path = upd_dir / "BiliPC_new.exe"
         try:
+            hasher = hashlib.sha256()
             req = urllib.request.Request(
                 download_url,
                 headers={"User-Agent": f"BiliPC/{APP_VERSION}"},
             )
             with urllib.request.urlopen(req, timeout=30, context=MEDIA_SSL_CTX) as resp:
                 total = int(resp.headers.get("Content-Length") or 0)
+                if expected_size and total and total != expected_size:
+                    raise RuntimeError("更新包大小与 GitHub 发布信息不一致，已中止下载")
                 with UPDATE_LOCK:
                     UPDATE_STATE["total"] = total
                 downloaded = 0
@@ -616,6 +668,7 @@ def start_update_download(download_url: str, latest_version: str) -> dict[str, A
                         if not chunk:
                             break
                         f.write(chunk)
+                        hasher.update(chunk)
                         downloaded += len(chunk)
                         pct = int(downloaded * 100 / total) if total > 0 else 0
                         with UPDATE_LOCK:
@@ -624,6 +677,12 @@ def start_update_download(download_url: str, latest_version: str) -> dict[str, A
 
             # Verify valid Windows PE executable (MZ header & > 1MB)
             size = part_path.stat().st_size
+            if expected_size and size != expected_size:
+                raise RuntimeError("更新包大小与 GitHub 发布信息不一致")
+            if expected_digest:
+                algo, _, want = expected_digest.partition(":")
+                if algo == "sha256" and want and hasher.hexdigest().lower() != want.lower():
+                    raise RuntimeError("更新包 SHA-256 校验失败，可能被篡改或下载不完整")
             with open(part_path, "rb") as f:
                 magic = f.read(2)
             if magic != b"MZ" or size < 1024 * 1024:
@@ -657,7 +716,8 @@ def start_update_download(download_url: str, latest_version: str) -> dict[str, A
                 UPDATE_STATE.update({"status": "error", "error": str(e)})
 
     threading.Thread(target=_worker, daemon=True).start()
-    return {"code": 0, "data": dict(UPDATE_STATE)}
+    with UPDATE_LOCK:
+        return {"code": 0, "data": {k: v for k, v in UPDATE_STATE.items() if k != "file_path"}}
 
 
 def apply_downloaded_update() -> dict[str, Any]:
@@ -844,12 +904,22 @@ def prefetch_media_prefix(url_or_urls: str | list[str], max_bytes: int = 3145728
 
 
 def is_allowed_media_url(url: str) -> bool:
+    """Only proxy known Bilibili CDN hosts; reject loopback/private/IP-literal targets."""
     try:
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in ("http", "https"):
             return False
-        host = (parsed.hostname or "").lower()
-        if not host or host in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or host.startswith("127."):
+        if parsed.username or parsed.password:
+            return False
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if not host or host in ("localhost", "localhost.localdomain", "0.0.0.0") or host.endswith(".localhost"):
+            return False
+        try:
+            ipaddress.ip_address(host.strip("[]"))
+            return False
+        except ValueError:
+            pass
+        if not any(host == suffix or host.endswith("." + suffix) for suffix in ALLOWED_PROXY_SUFFIXES):
             return False
         return True
     except Exception:
@@ -865,6 +935,49 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
         if os.environ.get("BILI_PC_DEBUG") == "1":
             super().log_message(format, *args)
 
+    # ---- Local-only request hardening ---------------------------------
+    def _is_trusted_origin(self, value: str) -> bool:
+        try:
+            p = urllib.parse.urlparse(value)
+            host = (p.hostname or "").lower()
+            return p.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1")
+        except Exception:
+            return False
+
+    def _is_loopback_host(self) -> bool:
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            return True
+        if host.startswith("["):
+            name = host[1:].split("]", 1)[0]
+        else:
+            name = host.split(":", 1)[0]
+        return name in ("127.0.0.1", "localhost", "::1")
+
+    def _reject_untrusted_request(self) -> bool:
+        """Reject DNS-rebinding (non-loopback Host) and cross-site browser requests."""
+        if not self._is_loopback_host():
+            self._send_json({"code": -403, "message": "仅允许本机访问"}, status=403)
+            return True
+        origin = (self.headers.get("Origin") or "").strip()
+        referer = (self.headers.get("Referer") or "").strip()
+        if origin and not self._is_trusted_origin(origin):
+            self._send_json({"code": -403, "message": "拒绝跨站请求"}, status=403)
+            return True
+        if not origin and referer and not self._is_trusted_origin(referer):
+            self._send_json({"code": -403, "message": "拒绝跨站请求"}, status=403)
+            return True
+        if (self.headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
+            self._send_json({"code": -403, "message": "拒绝跨站请求"}, status=403)
+            return True
+        return False
+
+    def _cors_headers(self) -> dict[str, str]:
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and self._is_trusted_origin(origin):
+            return {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
+        return {}
+
     def _send_json(self, payload: Any, status: int = 200) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -878,22 +991,35 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             pass
 
     def _read_json_body(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length") or 0)
+        raw_len = self.headers.get("Content-Length")
+        try:
+            length = int(raw_len or 0)
+        except (TypeError, ValueError):
+            return {}
         if length <= 0:
             return {}
-        raw = self.rfile.read(length)
+        if length > MAX_JSON_BODY_BYTES:
+            self.close_connection = True
+            return {}
         try:
-            return json.loads(raw.decode("utf-8"))
+            raw = self.rfile.read(length)
+            data = json.loads(raw.decode("utf-8"))
         except Exception:
             return {}
+        return data if isinstance(data, dict) else {}
 
     def _serve_static(self, rel_path: str) -> None:
         if rel_path in ("", "/"):
             rel_path = "index.html"
         else:
             rel_path = rel_path.lstrip("/")
-        target = (STATIC_DIR / rel_path).resolve()
-        if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+        static_root = STATIC_DIR.resolve()
+        try:
+            target = (static_root / rel_path).resolve()
+        except (OSError, ValueError):
+            self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+            return
+        if static_root not in target.parents or not target.is_file():
             self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
             return
         mime, _ = mimetypes.guess_type(str(target))
@@ -930,6 +1056,13 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                             break
                 if entry:
                     total, ctype, buf = entry
+                    if total > 0 and start >= total:
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.send_header("Content-Range", f"bytes */{total}")
+                        self.send_header("Content-Length", "0")
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        return
                     if end is None:
                         # Open-ended Range (bytes=0-) — serve buffered prefix immediately!
                         req_end = min(total - 1, len(buf) - 1)
@@ -960,7 +1093,8 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(data)))
-                self.send_header("Access-Control-Allow-Origin", "*")
+                for hk, hv in self._cors_headers().items():
+                    self.send_header(hk, hv)
                 self.send_header("Cache-Control", "public, max-age=86400")
                 self.end_headers()
                 try:
@@ -983,6 +1117,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
         resp: requests.Response | None = None
         first_chunk = b""
         last_err: Exception | None = None
+        upstream_4xx: tuple[int, str] | None = None
         ordered_urls = sort_by_health(urls) if is_video else urls
 
         global ACTIVE_VIDEO_STREAMS
@@ -1002,9 +1137,23 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                     )
                     if cand_resp.status_code >= 400:
                         code = cand_resp.status_code
+                        content_range = cand_resp.headers.get("Content-Range") or ""
                         cand_resp.close()
-                        if is_video:
+                        if is_video and code == 416:
+                            # Client asked for a range past EOF: pass 416 through, do not blame the CDN.
+                            self.send_response(416)
+                            if content_range:
+                                self.send_header("Content-Range", content_range)
+                            self.send_header("Content-Length", "0")
+                            self.send_header("Cache-Control", "no-store")
+                            self.end_headers()
+                            return
+                        if is_video and code >= 500:
                             mark_bad_host(cand_url)
+                        if is_video and code in (403, 404, 410):
+                            # Expired media links may return 410. Signal the same refresh path as 403.
+                            if code != 404 or upstream_4xx is None:
+                                upstream_4xx = (403 if code == 410 else code, content_range)
                         last_err = RuntimeError(f"HTTP {code}")
                         continue
                     if is_video:
@@ -1027,6 +1176,15 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                     continue
 
             if resp is None:
+                if is_video and upstream_4xx:
+                    code, content_range = upstream_4xx
+                    self.send_response(code)
+                    if content_range:
+                        self.send_header("Content-Range", content_range)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    return
                 self.send_error(HTTPStatus.BAD_GATEWAY, str(last_err))
                 return
 
@@ -1042,7 +1200,8 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", ctype)
                     self.send_header("Content-Length", str(len(data)))
-                    self.send_header("Access-Control-Allow-Origin", "*")
+                    for hk, hv in self._cors_headers().items():
+                        self.send_header(hk, hv)
                     self.send_header("Cache-Control", "public, max-age=86400")
                     self.end_headers()
                     self.wfile.write(data)
@@ -1132,8 +1291,16 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
+    def do_HEAD(self) -> None:
+        self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
+        self.send_header("Allow", "GET, POST")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self) -> None:
         global LAST_ACTIVITY_TS, CLIENT_CONNECTED
+        if self._reject_untrusted_request():
+            return
         LAST_ACTIVITY_TS = time.time()
         CLIENT_CONNECTED = True
         parsed = urllib.parse.urlparse(self.path)
@@ -1146,6 +1313,15 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
 
         def q(name: str, default: str = "") -> str:
             return (qs.get(name) or [default])[0]
+
+        def qint(name: str, default: int = 0) -> int:
+            raw = q(name, "")
+            if raw in ("", None):
+                return default
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return default
 
         if path == "/api/status":
             if client.is_logged_in and not client.user_info:
@@ -1171,15 +1347,17 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/update/progress":
             with UPDATE_LOCK:
-                self._send_json({"code": 0, "data": dict(UPDATE_STATE)})
+                self._send_json(
+                    {"code": 0, "data": {k: v for k, v in UPDATE_STATE.items() if k != "file_path"}}
+                )
             return
 
 
         if path == "/api/feed":
-            idx = int(q("idx", "0") or 0)
+            idx = qint("idx", 0)
             pull = q("pull", "true").lower() != "false"
-            flush = int(q("flush", "0") or 0)
-            login_event = int(q("login_event", "2") or 2)
+            flush = qint("flush", 0)
+            login_event = qint("login_event", 2)
             self._send_json(
                 client.get_app_feed(
                     idx=idx, pull=pull, flush=flush, login_event=login_event
@@ -1189,13 +1367,13 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/story":
             aid = q("aid", "0")
-            display_id = int(q("display_id", "1") or 1)
-            pull = int(q("pull", "1") or 1)
+            display_id = qint("display_id", 1)
+            pull = qint("pull", 1)
             self._send_json(client.get_story_feed(aid=aid, display_id=display_id, pull=pull))
             return
 
         if path == "/api/popular":
-            pn = int(q("pn", "1") or 1)
+            pn = qint("pn", 1)
             self._send_json(client.get_popular(pn=pn))
             return
 
@@ -1231,7 +1409,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/search":
             keyword = q("keyword", "").strip()
-            page = int(q("page", "1") or 1)
+            page = qint("page", 1)
             stype = q("type", "all").strip().lower() or "all"
             if not keyword:
                 self._send_json({"code": 0, "data": {"items": []}})
@@ -1255,12 +1433,13 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/playurl":
             aid = q("aid", "")
             cid = q("cid", "")
-            qn = int(q("qn", "80") or 80)
+            ep_id = q("ep_id", "")
+            qn = qint("qn", 80)
             force_mp4 = q("force_mp4", "0") == "1"
             prefer_codecs = q("codecs", "")
             exclude_codecs = q("exclude_codecs", "")
-            aqn = int(q("aqn", "0") or 0)
-            audio_caps = q("audio_caps", "flac")
+            aqn = qint("aqn", 0)
+            audio_caps = q("audio_caps", "")
             self._send_json(
                 client.get_play_url(
                     aid=aid,
@@ -1271,6 +1450,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                     exclude_codecs=exclude_codecs,
                     aqn=aqn,
                     audio_caps=audio_caps,
+                    ep_id=ep_id,
                 )
             )
             return
@@ -1294,8 +1474,8 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/comments":
             aid = q("aid", "")
-            pn = int(q("pn", "1") or 1)
-            sort = int(q("sort", "2") or 2)
+            pn = qint("pn", 1)
+            sort = qint("sort", 2)
             self._send_json(client.get_comments(aid=aid, pn=pn, sort=sort))
             return
 
@@ -1304,7 +1484,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                 client.get_comment_replies(
                     aid=q("aid", ""),
                     root=q("root", ""),
-                    pn=int(q("pn", "1") or 1),
+                    pn=qint("pn", 1),
                 )
             )
             return
@@ -1329,12 +1509,50 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             self._send_json(client.get_subtitles(aid=q("aid", ""), cid=q("cid", "")))
             return
 
+        if path == "/api/story/music":
+            self._send_json(client.get_video_bgm(aid=q("aid", ""), cid=q("cid", "")))
+            return
+
         if path == "/api/subtitle/content":
             self._send_json(client.get_subtitle_content(url=q("url", "")))
             return
 
         if path == "/api/ranking":
-            self._send_json(client.get_ranking(rid=int(q("rid", "0") or 0)))
+            self._send_json(client.get_ranking(rid=qint("rid", 0)))
+            return
+
+        if path == "/api/anime/index":
+            self._send_json(
+                client.get_anime_index(
+                    season_type=qint("season_type", 1),
+                    order=qint("order", 3),
+                    page=qint("page", 1),
+                    is_finish=qint("is_finish", -1),
+                    season_status=qint("season_status", -1),
+                )
+            )
+            return
+
+        if path == "/api/anime/timeline":
+            self._send_json(client.get_anime_timeline(types=qint("types", 0)))
+            return
+
+        if path == "/api/anime/follows":
+            self._send_json(
+                client.get_anime_follows(
+                    pn=qint("pn", 1),
+                    follow_type=qint("type", 1),
+                )
+            )
+            return
+
+        if path == "/api/anime/season":
+            self._send_json(
+                client.get_anime_season(
+                    season_id=q("season_id", ""),
+                    ep_id=q("ep_id", ""),
+                )
+            )
             return
 
         if path == "/api/dynamic":
@@ -1348,7 +1566,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/fav/list":
             self._send_json(
                 client.get_fav_resources(
-                    media_id=q("media_id", ""), pn=int(q("pn", "1") or 1)
+                    media_id=q("media_id", ""), pn=qint("pn", 1)
                 )
             )
             return
@@ -1383,8 +1601,8 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/live/rooms":
             self._send_json(
                 client.get_live_rooms(
-                    page=int(q("page", "1") or 1),
-                    parent_area_id=int(q("area", "0") or 0),
+                    page=qint("page", 1),
+                    parent_area_id=qint("area", 0),
                 )
             )
             return
@@ -1392,7 +1610,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/live/play":
             self._send_json(
                 client.get_live_play_info(
-                    room_id=q("room_id", ""), qn=int(q("qn", "10000") or 10000)
+                    room_id=q("room_id", ""), qn=qint("qn", 10000)
                 )
             )
             return
@@ -1408,7 +1626,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                     title=q("title", ""),
                     area_name=q("area_name", ""),
                     parent_area_name=q("parent_area_name", ""),
-                    season_id=int(q("season_id", "0") or 0),
+                    season_id=qint("season_id", 0),
                 )
             )
             return
@@ -1470,6 +1688,8 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         global LAST_ACTIVITY_TS, CLIENT_CONNECTED
+        if self._reject_untrusted_request():
+            return
         LAST_ACTIVITY_TS = time.time()
         CLIENT_CONNECTED = True
         parsed = urllib.parse.urlparse(self.path)
@@ -1478,16 +1698,29 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             CLIENT_CLOSED_EVENT.set()
             self._send_json({"code": 0})
             return
+        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            self._send_json({"code": -415, "message": "请求需使用 application/json"}, status=415)
+            return
         body = self._read_json_body()
+
+        def bint(name: str, default: int = 0) -> int:
+            raw = body.get(name, default)
+            if raw is None or raw == "":
+                return default
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return default
 
         if path == "/api/dislike":
             res = client.dislike_item(
                 goto=body.get("goto", "av"),
                 item_id=str(body.get("id", "")),
-                reason_id=int(body.get("reason_id", 0) or 0),
-                feedback_id=int(body.get("feedback_id", 0) or 0),
-                mid=int(body.get("mid", 0) or 0),
-                rid=int(body.get("rid", 0) or 0),
+                reason_id=bint("reason_id", 0),
+                feedback_id=bint("feedback_id", 0),
+                mid=bint("mid", 0),
+                rid=bint("rid", 0),
             )
             self._send_json(res)
             return
@@ -1495,7 +1728,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/like":
             res = client.like_video(
                 aid=str(body.get("aid", "")),
-                like=int(body.get("like", 1) or 1),
+                like=bint("like", 1),
             )
             self._send_json(res)
             return
@@ -1509,7 +1742,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             res = client.report_history(
                 aid=str(body.get("aid", "")),
                 cid=str(body.get("cid", "")),
-                progress=int(body.get("progress", 0) or 0),
+                progress=bint("progress", 0),
             )
             self._send_json(res)
             return
@@ -1546,7 +1779,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/coin":
             res = client.coin_video(
                 aid=str(body.get("aid", "")),
-                multiply=int(body.get("multiply", 1) or 1),
+                multiply=bint("multiply", 1),
             )
             self._send_json(res)
             return
@@ -1568,7 +1801,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/relation/modify":
             res = client.modify_relation(
                 fid=str(body.get("fid", "")),
-                act=int(body.get("act", 1) or 1),
+                act=bint("act", 1),
             )
             self._send_json(res)
             return
@@ -1607,9 +1840,9 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                 aid=str(body.get("aid", "")),
                 cid=str(body.get("cid", "")),
                 msg=str(body.get("msg", "")).strip(),
-                progress_ms=int(body.get("progress_ms", 0) or 0),
-                color=int(body.get("color", 16777215) or 16777215),
-                mode=int(body.get("mode", 1) or 1),
+                progress_ms=bint("progress_ms", 0),
+                color=bint("color", 16777215),
+                mode=bint("mode", 1),
             )
             self._send_json(res)
             return
@@ -1639,6 +1872,9 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                 raw = base64.b64decode(b64)
             except Exception:
                 self._send_json({"code": -400, "message": "图片解码失败"})
+                return
+            if len(raw) > 20 * 1024 * 1024:
+                self._send_json({"code": -400, "message": "背景图片过大（上限 20MB）"})
                 return
             for old in ROOT_DIR.glob(CUSTOM_BG_GLOB):
                 try:
@@ -1680,6 +1916,27 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             self._send_json(client.send_dm_message(talker_id, text))
             return
 
+        if path == "/api/anime/follow":
+            season_id = str(body.get("season_id") or "").strip()
+            follow = bool(body.get("follow", True))
+            self._send_json(client.follow_anime(season_id=season_id, follow=follow))
+            return
+
+        if path == "/api/music/recognize":
+            sig_uri = str(body.get("uri") or "").strip()
+            sample_ms = bint("samplems", 5000)
+            aid = str(body.get("aid") or "").strip()
+            cid = str(body.get("cid") or "").strip()
+            self._send_json(
+                client.recognize_music_shazam(
+                    signature_uri=sig_uri,
+                    sample_ms=sample_ms,
+                    aid=aid,
+                    cid=cid,
+                )
+            )
+            return
+
         if path == "/api/image/save":
             raw_url = str(body.get("url") or "").strip()
             if "/proxy/img?" in raw_url:
@@ -1705,8 +1962,10 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                         },
                     )
                     with urllib.request.urlopen(req, timeout=15, context=MEDIA_SSL_CTX) as resp:
-                        data = resp.read()
+                        data = resp.read(20 * 1024 * 1024 + 1)
                         ctype = resp.headers.get("Content-Type") or "image/png"
+                    if len(data) > 20 * 1024 * 1024:
+                        raise RuntimeError("图片过大（上限 20MB）")
                 ext = "png"
                 low_ct = ctype.lower()
                 low_u = raw_url.lower().split("?", 1)[0]
@@ -1774,7 +2033,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                 if action == "open":
                     os.startfile(str(p))
                 else:
-                    subprocess.Popen(["explorer.exe", f"/select,{p}"])
+                    subprocess.Popen(f'explorer.exe /select,"{p}"')
                 self._send_json({"code": 0})
             except Exception as e:
                 self._send_json({"code": -1, "message": str(e)})
@@ -1853,6 +2112,20 @@ def main() -> None:
             if not isinstance(prefs, dict):
                 prefs = {}
             prefs["video_enhancement"] = {"enabled": False}
+            edge_pref = prefs.get("edge")
+            if not isinstance(edge_pref, dict):
+                edge_pref = {}
+            mini_menu_pref = edge_pref.get("mini_menu")
+            if not isinstance(mini_menu_pref, dict):
+                mini_menu_pref = {}
+            mini_menu_pref["enabled"] = False
+            edge_pref["mini_menu"] = mini_menu_pref
+            prefs["edge"] = edge_pref
+            qs_pref = prefs.get("quick_search")
+            if not isinstance(qs_pref, dict):
+                qs_pref = {}
+            qs_pref["show_mini_menu"] = False
+            prefs["quick_search"] = qs_pref
             prefs_file.write_text(json.dumps(prefs, ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
@@ -1868,7 +2141,7 @@ def main() -> None:
                 "--disable-background-timer-throttling",
                 "--disable-renderer-backgrounding",
                 "--disable-backgrounding-occluded-windows",
-                "--disable-features=msEdgeSidebarV2,msEdgeVideoSuperResolution,msEdgePictureInPictureControl,msEdgeVideoOverlay,EdgeVideoSuperResolution,PictureInPictureOverlay",
+                "--disable-features=msEdgeSidebarV2,msEdgeVideoSuperResolution,msEdgePictureInPictureControl,msEdgeVideoOverlay,EdgeVideoSuperResolution,PictureInPictureOverlay,msEdgeMiniMenu,msEdgeMiniMenuOnTextSelection,msEdgeQuickSearch",
                 "--new-window",
             ]
         )

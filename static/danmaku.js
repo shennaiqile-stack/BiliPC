@@ -424,7 +424,8 @@
         if (nextActive.length === 0) {
           this._clearAndHide();
         }
-        if (!playing && nextActive.length === 0) {
+        // When video is paused, stop the 60fps loop immediately after painting the frozen frame (saves 100% idle CPU/GPU)
+        if (!playing) {
           this.rafId = null;
           this.lastFrame = 0;
           return;

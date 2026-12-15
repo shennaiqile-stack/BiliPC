@@ -18,9 +18,12 @@
 ## 运行方式
 ### 方式一：直接运行（需 Python 3.10+）
 ```bash
+pip install -r requirements.txt
 python server.py
 ```
-或双击 `启动 BiliPC.vbs` 无黑框启动。
+或双击 `启动 BiliPC.vbs` 无黑框启动（会自动使用 PATH 中的 `pyw -3` / `pythonw` / `python`，无需手动改路径）。
+
+> 依赖说明：源码运行需要 `requests`（见 `requirements.txt`）；仅下载 `BiliPC.exe` 的用户无需安装 Python 或任何依赖。
 
 ### 方式二：打包为独立单文件 EXE
 ```bash

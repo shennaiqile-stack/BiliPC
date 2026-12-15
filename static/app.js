@@ -83,7 +83,7 @@
     prevView: "feed",
     loggedIn: false,
     user: null,
-    appVersion: "1.0.8",
+    appVersion: "1.0.9",
     imgOrigin: "",
     updateInfo: null,
     updatePollTimer: null,
@@ -117,6 +117,14 @@
     dynamicOffset: "",
     dynamicHasMore: false,
     rankingRid: 0,
+    animeTab: "bangumi", // bangumi | guochuang | timeline | follows | ugc
+    animeOrder: 3, // 3=追番人数, 2=播放最多, 4=最高评分, 0=更新时间
+    animeFinish: -1, // -1=全部, 0=连载中, 1=已完结
+    animeStatus: -1, // -1=全部, 1=免费, 2=大会员
+    animePage: 1,
+    animeHasMore: false,
+    animeTimelineDays: [],
+    animeTimelineDayIdx: -1,
     favFolders: [],
     favMediaId: "",
     favPage: 1,
@@ -134,7 +142,6 @@
     searchType: "all",
     msgTab: "dm",
     msgActivePeer: null,
-    loadingGrid: false,
 
     // Live player state
     liveOpen: false,
@@ -152,6 +159,8 @@
     storyDisplayId: 1,
     storyFetching: false,
     storyAutoNext: true,
+    storyAutoMusic: localStorage.getItem("bili_story_auto_music") !== "0",
+    storyMusicCurrent: null,
     storySpeeds: [1.0, 1.25, 1.5, 2.0, 0.75],
     storySpeedIdx: 0,
     storyMuted: false,
@@ -169,6 +178,10 @@
     playerUpMid: "",
     playerFollowing: false,
     playerOpen: false,
+    playerIsAnime: false,
+    playerSeasonId: "",
+    playerEpId: "",
+    playerAnimeData: null,
     playerStack: [],
     spaceReturnPlayer: null,
 
@@ -343,20 +356,22 @@
     state.audioCaps = aCaps.join(",");
   }
 
-  function buildPlayUrl(aid, cid, qn, extra = "", aqnOverride = null) {
+  function buildPlayUrl(aid, cid, qn, extra = "", aqnOverride = null, epId = "") {
     const codecsParam = state.hiResCodecOrder ? `&codecs=${encodeURIComponent(state.hiResCodecOrder)}` : "";
     const aqnVal = aqnOverride !== null ? aqnOverride : state.audioQuality;
     const aqnParam = aqnVal ? `&aqn=${encodeURIComponent(aqnVal)}` : "";
     const capsParam = state.audioCaps ? `&audio_caps=${encodeURIComponent(state.audioCaps)}` : "";
-    return `/api/playurl?aid=${encodeURIComponent(aid)}&cid=${encodeURIComponent(cid || "")}&qn=${encodeURIComponent(qn)}${codecsParam}${aqnParam}${capsParam}${extra}`;
+    const epParam = epId ? `&ep_id=${encodeURIComponent(epId)}` : "";
+    return `/api/playurl?aid=${encodeURIComponent(aid || "")}&cid=${encodeURIComponent(cid || "")}&qn=${encodeURIComponent(qn)}${epParam}${codecsParam}${aqnParam}${capsParam}${extra}`;
   }
 
   let mediaGenSeq = 0;
 
-  function setMediaSource(videoEl, audioEl, playData, resumeTime = 0, autoplay = true, isStandby = false, excludedCodecs = []) {
+  function setMediaSource(videoEl, audioEl, playData, resumeTime = 0, autoplay = true, isStandby = false, excludedCodecs = [], urlRefreshed = false) {
     const myGen = String(++mediaGenSeq);
     videoEl.dataset.mediaGen = myGen;
     videoEl._playMeta = playData || null;
+    videoEl._playFetchedAt = Number(playData?._fetchedAt || Date.now());
     destroyDashPlayer(videoEl);
     if (audioEl) {
       delete audioEl.dataset.active;
@@ -385,24 +400,47 @@
       player.on(window.dashjs.MediaPlayer.events.ERROR, async () => {
         if (fellBack || !playData.aid || videoEl.dataset.mediaGen !== myGen) return;
         fellBack = true;
-        if (isStandby) {
+        // CRITICAL: check LIVE standby identity (a promoted standby slot is now activeStoryVideo!)
+        const currentlyStandby = videoEl === standbyStoryVideo;
+        if (currentlyStandby) {
           // Don't burn connections retrying standby errors; discard cleanly
           destroyDashPlayer(videoEl);
-          if (videoEl === standbyStoryVideo) {
-            standbyStoryAid = "";
-            standbyStoryQn = 0;
-          }
+          standbyStoryAid = "";
+          standbyStoryQn = 0;
+          standbyStoryFetchedAt = 0;
           return;
         }
+        const wasPlaying = !videoEl.paused || autoplay;
         const curPos = Math.max(resumeTime, videoEl.currentTime || 0);
         destroyDashPlayer(videoEl);
+
+        // First: if CDN URL may have expired during long pause/idle, refresh /api/playurl with SAME quality & codec!
+        const ageMs = Date.now() - (videoEl._playFetchedAt || 0);
+        if (!urlRefreshed && (ageMs > 5 * 60 * 1000 || (excludedCodecs || []).length === 0)) {
+          const freshRes = await apiGet(buildPlayUrl(playData.aid, playData.cid, state.quality, "", null, playData.ep_id || ""));
+          if (videoEl.dataset.mediaGen !== myGen) return;
+          if (freshRes.code === 0 && freshRes.data?.mode === "dash" && freshRes.data?.mpd_url) {
+            freshRes.data._fetchedAt = Date.now();
+            if (videoEl === $("mainVideo")) {
+              populateQualitySelect($("playerQualitySelect"), freshRes.data);
+              populateAudioSelect($("playerAudioSelect"), freshRes.data);
+            } else if (videoEl === activeStoryVideo) {
+              populateQualitySelect($("storyQualitySelect"), freshRes.data);
+              populateAudioSelect($("storyAudioSelect"), freshRes.data);
+            }
+            setMediaSource(videoEl, audioEl, freshRes.data, curPos, wasPlaying, false, excludedCodecs, true);
+            return;
+          }
+        }
+
         // If Hi-Res FLAC or Dolby Atmos failed in MSE, retry SAME video quality with 192K AAC first!
         const curAqn = Number(playData.audio_quality || 0);
         if ((curAqn === 30251 || curAqn === 30250) && !videoEl.dataset.audioRetried) {
           videoEl.dataset.audioRetried = "1";
-          const aRetry = await apiGet(buildPlayUrl(playData.aid, playData.cid, state.quality, "", 30280));
+          const aRetry = await apiGet(buildPlayUrl(playData.aid, playData.cid, state.quality, "", 30280, playData.ep_id || ""));
           if (videoEl.dataset.mediaGen !== myGen) return;
           if (aRetry.code === 0 && aRetry.data?.mode === "dash" && aRetry.data?.mpd_url) {
+            aRetry.data._fetchedAt = Date.now();
             if (videoEl === $("mainVideo")) {
               populateQualitySelect($("playerQualitySelect"), aRetry.data);
               populateAudioSelect($("playerAudioSelect"), aRetry.data);
@@ -410,7 +448,7 @@
               populateQualitySelect($("storyQualitySelect"), aRetry.data);
               populateAudioSelect($("storyAudioSelect"), aRetry.data);
             }
-            setMediaSource(videoEl, audioEl, aRetry.data, curPos, autoplay, false, excludedCodecs);
+            setMediaSource(videoEl, audioEl, aRetry.data, curPos, wasPlaying, false, excludedCodecs, true);
             return;
           }
         }
@@ -421,28 +459,29 @@
         }
         if (nextExcluded.length <= 2) {
           const exParam = nextExcluded.length ? `&exclude_codecs=${encodeURIComponent(nextExcluded.join(","))}` : "";
-          const retryRes = await apiGet(buildPlayUrl(playData.aid, playData.cid, state.quality, exParam));
+          const retryRes = await apiGet(buildPlayUrl(playData.aid, playData.cid, state.quality, exParam, null, playData.ep_id || ""));
           if (videoEl.dataset.mediaGen !== myGen) return;
           if (retryRes.code === 0 && retryRes.data?.mode === "dash" && retryRes.data?.mpd_url) {
-            if (retryRes.data.mpd_key !== playData.mpd_key || nextExcluded.length === 1) {
-              if (videoEl === $("mainVideo")) {
-                populateQualitySelect($("playerQualitySelect"), retryRes.data);
-                populateAudioSelect($("playerAudioSelect"), retryRes.data);
-              } else if (videoEl === activeStoryVideo) {
-                populateQualitySelect($("storyQualitySelect"), retryRes.data);
-                populateAudioSelect($("storyAudioSelect"), retryRes.data);
-              }
-              setMediaSource(videoEl, audioEl, retryRes.data, curPos, autoplay, false, nextExcluded);
-              return;
+            retryRes.data._fetchedAt = Date.now();
+            if (videoEl === $("mainVideo")) {
+              populateQualitySelect($("playerQualitySelect"), retryRes.data);
+              populateAudioSelect($("playerAudioSelect"), retryRes.data);
+            } else if (videoEl === activeStoryVideo) {
+              populateQualitySelect($("storyQualitySelect"), retryRes.data);
+              populateAudioSelect($("storyAudioSelect"), retryRes.data);
             }
+            setMediaSource(videoEl, audioEl, retryRes.data, curPos, wasPlaying, false, nextExcluded, true);
+            return;
           }
         }
-        const fb = await apiGet(`/api/playurl?aid=${playData.aid}&cid=${playData.cid || ""}&qn=80&force_mp4=1`);
+        const epFb = playData.ep_id ? `&ep_id=${encodeURIComponent(playData.ep_id)}` : "";
+        const fb = await apiGet(`/api/playurl?aid=${playData.aid}&cid=${playData.cid || ""}${epFb}&qn=80&force_mp4=1`);
         if (videoEl.dataset.mediaGen !== myGen) return;
         if (fb.code === 0 && fb.data?.url) {
+          fb.data._fetchedAt = Date.now();
           if (videoEl === $("mainVideo")) populateQualitySelect($("playerQualitySelect"), fb.data);
           else if (videoEl === activeStoryVideo) populateQualitySelect($("storyQualitySelect"), fb.data);
-          setMediaSource(videoEl, audioEl, fb.data, curPos, autoplay, false, [7, 12, 13]);
+          setMediaSource(videoEl, audioEl, fb.data, curPos, wasPlaying, false, [7, 12, 13], true);
         }
       });
       const srcWithTime = resumeTime > 0.3 ? `${mpdUrl}#t=${Math.floor(resumeTime)}` : mpdUrl;
@@ -469,6 +508,9 @@
   }
 
   function clearMediaSource(videoEl, audioEl) {
+    // Invalidate metadata listeners and in-flight DASH fallback requests before teardown.
+    delete videoEl.dataset.mediaGen;
+    videoEl._playMeta = null;
     destroyDashPlayer(videoEl);
     videoEl.pause();
     videoEl.removeAttribute("src");
@@ -1158,6 +1200,36 @@
     return `${m}:${r < 10 ? "0" : ""}${r}`;
   }
 
+  function fmtVideoPubDate(ts, fallbackText = "") {
+    const sec = Number(ts || 0);
+    if (!sec) {
+      const fb = String(fallbackText || "").trim();
+      return { short: fb, full: fb };
+    }
+    const d = new Date(sec * 1000);
+    if (Number.isNaN(d.getTime())) {
+      const fb = String(fallbackText || "").trim();
+      return { short: fb, full: fb };
+    }
+    const pad = (n) => String(n).padStart(2, "0");
+    const y = d.getFullYear();
+    const mo = pad(d.getMonth() + 1);
+    const da = pad(d.getDate());
+    const hh = pad(d.getHours());
+    const mm = pad(d.getMinutes());
+    const full = `${y}-${mo}-${da} ${hh}:${mm}`;
+    const now = new Date();
+    const diffSec = Math.floor((now.getTime() - d.getTime()) / 1000);
+    let short = "";
+    if (diffSec < 60 && diffSec >= -60) short = "刚刚";
+    else if (diffSec > 0 && diffSec < 3600) short = `${Math.floor(diffSec / 60)}分钟前`;
+    else if (diffSec > 0 && diffSec < 86400) short = `${Math.floor(diffSec / 3600)}小时前`;
+    else if (diffSec > 0 && diffSec < 86400 * 7) short = `${Math.floor(diffSec / 86400)}天前`;
+    else if (y === now.getFullYear()) short = `${mo}-${da}`;
+    else short = `${y}-${mo}-${da}`;
+    return { short, full };
+  }
+
   function escapeHtml(str) {
     return String(str || "")
       .replace(/&/g, "&amp;")
@@ -1333,6 +1405,7 @@
     feed: "首页推荐",
     story: "短视频",
     live: "直播",
+    anime: "动漫分区",
     dynamic: "关注动态",
     popular: "全站热门",
     ranking: "分区排行",
@@ -1361,6 +1434,7 @@
     if (state.view === "feed" && view !== "feed") {
       state.feedScrollTop = $("gridView").scrollTop || 0;
     }
+    activeGridRequest = null;
     state.view = view;
     document.querySelectorAll(".nav-item").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.view === view);
@@ -1377,7 +1451,9 @@
     $("storyView").classList.toggle("hidden", !isStory);
     $("messagesView").classList.toggle("hidden", !isMessages);
     $("subBar").classList.add("hidden");
+    $("animeFilterBar")?.classList.add("hidden");
     $("spaceBanner").classList.add("hidden");
+    $("videoGrid")?.classList.remove("anime-poster-grid", "anime-timeline-grid");
     if (view !== "space") resetSpaceHeaderDock(false);
     if (!isStory) {
       triggerAnim(isMessages ? $("messagesView") : $("gridView"), "view-enter");
@@ -1420,7 +1496,7 @@
           $("loadMoreBtn").textContent = "加载更多";
           renderCards(state.feedCache, false);
           requestAnimationFrame(() => {
-            $("gridView").scrollTop = state.feedScrollTop || 0;
+            if (state.view === "feed") $("gridView").scrollTop = state.feedScrollTop || 0;
           });
         } else {
           $("gridView").scrollTop = 0;
@@ -1428,6 +1504,7 @@
         }
       }
       else if (view === "live") loadLiveView();
+      else if (view === "anime") loadAnimeView();
       else if (view === "dynamic") loadDynamic(true);
       else if (view === "popular") loadPopular(true);
       else if (view === "ranking") loadRankingView();
@@ -1445,6 +1522,9 @@
     if (state.view !== "space") state.prevView = state.view;
     if (state.playerOpen && state.playerAid) {
       state.spaceReturnPlayer = {
+        isAnime: state.playerIsAnime,
+        seasonId: state.playerSeasonId,
+        epId: state.playerEpId,
         aid: state.playerAid,
         bvid: state.playerBvid || "",
         cid: state.playerCid || "",
@@ -1463,6 +1543,27 @@
   // ------------------------------------------------------------------
   // Grid Views
   // ------------------------------------------------------------------
+  // Resets supersede pending loads. Only the latest request may render or unlock pagination.
+  let activeGridRequest = null;
+  function startGridRequest() {
+    const request = Symbol();
+    activeGridRequest = request;
+    return function finish() {
+      if (activeGridRequest !== request) return false;
+      activeGridRequest = null;
+      return true;
+    };
+  }
+
+  function showGridError(message, reset) {
+    if (!reset) {
+      toast(message);
+      return;
+    }
+    $("loadMoreWrap").classList.add("hidden");
+    $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">${escapeHtml(message)}，请点击刷新重试</div>`;
+  }
+
   function renderCards(items, append = false) {
     const grid = $("videoGrid");
     if (!append) grid.innerHTML = "";
@@ -1504,7 +1605,7 @@
             openUpSpace(item.uid);
             return;
           }
-          openLivePlayer(item);
+          openLivePlayer(item.room_id);
         });
         frag.appendChild(card);
         continue;
@@ -1519,6 +1620,10 @@
         : "";
       const rcmdHtml = item.rcmd_reason
         ? `<span class="rcmd-tag">${escapeHtml(item.rcmd_reason)}</span>`
+        : "";
+      const pubInfo = fmtVideoPubDate(item.pubdate, item.pub_text);
+      const pubHtml = pubInfo.short
+        ? `<span class="card-pub-time" title="${escapeHtml(pubInfo.full ? `发布于 ${pubInfo.full}` : pubInfo.short)}">· ${escapeHtml(pubInfo.short)}</span>`
         : "";
 
       card.innerHTML = `
@@ -1538,6 +1643,7 @@
           <div class="card-footer">
             <div class="card-up">
               <span class="card-up-name ${item.up_id ? "clickable" : ""}" title="${item.up_id ? "点击进入 UP 主空间" : ""}">UP ${escapeHtml(item.up_name || "未知")}</span>
+              ${pubHtml}
               ${rcmdHtml}
             </div>
             <button class="more-btn" title="调教算法 / 更多">⋮</button>
@@ -1562,6 +1668,7 @@
               title: item.title,
               desc: "",
               cover: item.cover,
+              pubdate: item.pubdate || 0,
               owner: { mid: item.up_id || 0, name: item.up_name || "UP主", face: "" },
               stat: { view: item.views || 0, like: 0, reply: 0, favorite: 0, share: 0 },
             },
@@ -1582,38 +1689,38 @@
   }
 
   async function loadFeed(reset = false, loginEvent = 2) {
-    if (state.loadingGrid) return;
-    state.loadingGrid = true;
+    if (!reset && activeGridRequest) return;
+    const finish = startGridRequest();
     $("loadMoreBtn").textContent = "加载中...";
     $("loadMoreWrap").classList.remove("hidden");
 
+    const flush = state.feedFlush + (reset ? 1 : 0);
     if (reset) {
-      state.feedIdx = 0;
-      state.feedFlush += 1;
       $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">正在加载推荐...</div>`;
     }
 
     const res = await apiGet(
-      `/api/feed?idx=${state.feedIdx}&pull=${reset ? "true" : "false"}&flush=${state.feedFlush}&login_event=${loginEvent}`
+      `/api/feed?idx=${reset ? 0 : state.feedIdx}&pull=${reset ? "true" : "false"}&flush=${flush}&login_event=${loginEvent}`
     );
-    state.loadingGrid = false;
+    if (!finish()) return;
     $("loadMoreBtn").textContent = "加载更多";
 
     if (res.code !== 0) {
-      toast(`推荐流加载失败: ${res.message || res.code}`);
+      showGridError(`推荐流加载失败: ${res.message || res.code}`, reset);
       return;
     }
     const items = res.data.items || [];
-    state.feedIdx = res.data.next_idx || state.feedIdx;
+    state.feedFlush = flush;
+    state.feedIdx = res.data.next_idx ?? (reset ? 0 : state.feedIdx);
     state.feedCache = reset ? items.slice() : state.feedCache.concat(items);
     if (reset) state.feedScrollTop = 0;
     renderCards(items, !reset);
   }
 
   async function loadDynamic(reset = false) {
-    if (state.loadingGrid) return;
+    if (!reset && activeGridRequest) return;
     if (!reset && !state.dynamicHasMore) return;
-    state.loadingGrid = true;
+    const finish = startGridRequest();
     $("loadMoreWrap").classList.remove("hidden");
     $("loadMoreBtn").textContent = "加载中...";
 
@@ -1624,7 +1731,7 @@
     }
 
     const res = await apiGet(`/api/dynamic?offset=${encodeURIComponent(state.dynamicOffset)}`);
-    state.loadingGrid = false;
+    if (!finish()) return;
     if (res.code !== 0) {
       $("loadMoreWrap").classList.add("hidden");
       if (reset) {
@@ -1640,17 +1747,18 @@
   }
 
   async function loadPopular(reset = false) {
-    if (state.loadingGrid) return;
-    state.loadingGrid = true;
+    if (!reset && activeGridRequest) return;
+    const finish = startGridRequest();
     $("loadMoreWrap").classList.remove("hidden");
     if (reset) {
       state.popularPage = 1;
       $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">加载热门榜单中...</div>`;
     }
     const res = await apiGet(`/api/popular?pn=${state.popularPage}`);
-    state.loadingGrid = false;
+    if (!finish()) return;
+    $("loadMoreBtn").textContent = "加载更多";
     if (res.code !== 0) {
-      toast(`热门加载失败: ${res.message || res.code}`);
+      showGridError(`热门加载失败: ${res.message || res.code}`, reset);
       return;
     }
     renderCards(res.data.items || [], !reset);
@@ -1676,14 +1784,304 @@
   }
 
   async function fetchRanking(rid) {
+    const finish = startGridRequest();
     $("loadMoreWrap").classList.add("hidden");
     $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">正在加载排行榜...</div>`;
     const res = await apiGet(`/api/ranking?rid=${rid}`);
+    if (!finish()) return;
     if (res.code !== 0) {
       $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">${escapeHtml(res.message || "加载失败")}</div>`;
       return;
     }
     renderCards(res.data.items || [], false);
+  }
+
+  // ------------------------------------------------------------------
+  // Anime Partition View (番剧 / 国创 / 新番时间表 / 我的追番 / 动画区)
+  // ------------------------------------------------------------------
+  const ANIME_TABS = [
+    { id: "bangumi", name: "番剧" },
+    { id: "guochuang", name: "国创" },
+    { id: "timeline", name: "新番时间表" },
+    { id: "follows", name: "我的追番" },
+    { id: "ugc", name: "动画区视频" },
+  ];
+
+  const ANIME_ORDERS = [
+    { id: 3, name: "追番最多" },
+    { id: 2, name: "播放最多" },
+    { id: 4, name: "最高评分" },
+    { id: 0, name: "最新更新" },
+  ];
+
+  const ANIME_FINISH_OPTS = [
+    { id: -1, name: "全部进度" },
+    { id: 0, name: "连载中" },
+    { id: 1, name: "已完结" },
+  ];
+
+  const ANIME_STATUS_OPTS = [
+    { id: -1, name: "全部权限" },
+    { id: 1, name: "免费看" },
+    { id: 2, name: "大会员" },
+  ];
+
+  const WEEKDAY_NAMES = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+
+  function loadAnimeView() {
+    const bar = $("subBar");
+    bar.classList.remove("hidden");
+    bar.innerHTML = ANIME_TABS.map(
+      (t) => `<button class="sub-pill ${t.id === state.animeTab ? "active" : ""}" data-atab="${t.id}">${t.name}</button>`
+    ).join("");
+    bar.querySelectorAll(".sub-pill").forEach((btn) => {
+      btn.onclick = () => {
+        state.animeTab = btn.dataset.atab;
+        bar.querySelectorAll(".sub-pill").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        loadAnimeCurrentTab(true);
+      };
+    });
+    loadAnimeCurrentTab(true);
+  }
+
+  function loadAnimeCurrentTab(reset = true) {
+    if (reset) activeGridRequest = null;
+    const filterBar = $("animeFilterBar");
+    const grid = $("videoGrid");
+    grid.classList.remove("anime-poster-grid", "anime-timeline-grid");
+    if (filterBar) {
+      filterBar.classList.add("hidden");
+      filterBar.innerHTML = "";
+    }
+
+    if (state.animeTab === "bangumi" || state.animeTab === "guochuang") {
+      grid.classList.add("anime-poster-grid");
+      renderAnimeIndexFilterBar();
+      loadAnimeIndex(reset);
+    } else if (state.animeTab === "timeline") {
+      grid.classList.add("anime-timeline-grid");
+      loadAnimeTimeline();
+    } else if (state.animeTab === "follows") {
+      grid.classList.add("anime-poster-grid");
+      loadAnimeFollows(reset);
+    } else if (state.animeTab === "ugc") {
+      fetchRanking(1);
+    }
+  }
+
+  function renderAnimeIndexFilterBar() {
+    const bar = $("animeFilterBar");
+    if (!bar) return;
+    bar.classList.remove("hidden");
+    bar.innerHTML = `
+      <div class="anime-filter-group">
+        ${ANIME_ORDERS.map(
+          (o) => `<button class="anime-chip ${o.id === state.animeOrder ? "active" : ""}" data-aorder="${o.id}">${o.name}</button>`
+        ).join("")}
+      </div>
+      <div class="anime-filter-sep"></div>
+      <div class="anime-filter-group">
+        ${ANIME_FINISH_OPTS.map(
+          (f) => `<button class="anime-chip ${f.id === state.animeFinish ? "active" : ""}" data-afinish="${f.id}">${f.name}</button>`
+        ).join("")}
+      </div>
+      <div class="anime-filter-sep"></div>
+      <div class="anime-filter-group">
+        ${ANIME_STATUS_OPTS.map(
+          (s) => `<button class="anime-chip ${s.id === state.animeStatus ? "active" : ""}" data-astatus="${s.id}">${s.name}</button>`
+        ).join("")}
+      </div>
+    `;
+    bar.querySelectorAll("[data-aorder]").forEach((btn) => {
+      btn.onclick = () => {
+        state.animeOrder = Number(btn.dataset.aorder);
+        renderAnimeIndexFilterBar();
+        loadAnimeIndex(true);
+      };
+    });
+    bar.querySelectorAll("[data-afinish]").forEach((btn) => {
+      btn.onclick = () => {
+        state.animeFinish = Number(btn.dataset.afinish);
+        renderAnimeIndexFilterBar();
+        loadAnimeIndex(true);
+      };
+    });
+    bar.querySelectorAll("[data-astatus]").forEach((btn) => {
+      btn.onclick = () => {
+        state.animeStatus = Number(btn.dataset.astatus);
+        renderAnimeIndexFilterBar();
+        loadAnimeIndex(true);
+      };
+    });
+  }
+
+  function renderAnimePosterCards(items, append = false) {
+    const grid = $("videoGrid");
+    if (!append) grid.innerHTML = "";
+    if (!items.length && !append) {
+      grid.innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">暂无符合条件的动漫作品</div>`;
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const item of items) {
+      const card = document.createElement("article");
+      card.className = "anime-card";
+      const badgeCls = item.badge === "大会员" ? "vip" : item.badge ? "special" : "";
+      const subText = item.order_text || item.subtitle || "";
+      card.innerHTML = `
+        <div class="anime-poster-wrap">
+          <img class="anime-poster" src="${proxyImg(item.cover)}" loading="lazy" alt="" />
+          ${item.badge ? `<span class="anime-badge ${badgeCls}">${escapeHtml(item.badge)}</span>` : ""}
+          <div class="anime-poster-overlay">
+            <span class="anime-ep-badge">${escapeHtml(item.index_show || "")}</span>
+            ${item.score ? `<span class="anime-score">${escapeHtml(item.score)}分</span>` : ""}
+          </div>
+        </div>
+        <div class="anime-card-body">
+          <div class="anime-card-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
+          <div class="anime-card-sub" title="${escapeHtml(subText)}">${escapeHtml(subText || "点击立即观看")}</div>
+        </div>
+      `;
+      card.addEventListener("click", () => openAnimePlayer(item.season_id, item.ep_id || ""));
+      frag.appendChild(card);
+    }
+    grid.appendChild(frag);
+  }
+
+  async function loadAnimeIndex(reset = false) {
+    if (!reset && activeGridRequest) return;
+    if (!reset && !state.animeHasMore) return;
+    const finish = startGridRequest();
+    const seasonType = state.animeTab === "guochuang" ? 4 : 1;
+    if (reset) {
+      state.animePage = 1;
+      state.animeHasMore = false;
+      $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">正在加载${seasonType === 4 ? "国创" : "番剧"}...</div>`;
+    }
+    $("loadMoreWrap").classList.remove("hidden");
+    $("loadMoreBtn").textContent = "加载中...";
+
+    const url = `/api/anime/index?season_type=${seasonType}&order=${state.animeOrder}&is_finish=${state.animeFinish}&season_status=${state.animeStatus}&page=${state.animePage}`;
+    const res = await apiGet(url);
+    if (!finish()) return;
+    if (state.view !== "anime" || (state.animeTab !== "bangumi" && state.animeTab !== "guochuang")) return;
+    if (res.code !== 0) {
+      if (reset) $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">${escapeHtml(res.message || "加载失败")}</div>`;
+      $("loadMoreWrap").classList.add("hidden");
+      return;
+    }
+    const items = res.data?.items || [];
+    state.animeHasMore = Boolean(res.data?.has_next);
+    state.animePage += 1;
+    renderAnimePosterCards(items, !reset);
+    $("loadMoreWrap").classList.toggle("hidden", !state.animeHasMore);
+    $("loadMoreBtn").textContent = "加载更多动漫";
+  }
+
+  async function loadAnimeTimeline() {
+    const finish = startGridRequest();
+    $("loadMoreWrap").classList.add("hidden");
+    $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">正在加载新番更新时间表...</div>`;
+    const res = await apiGet("/api/anime/timeline?types=0");
+    if (!finish() || state.view !== "anime" || state.animeTab !== "timeline") return;
+    if (res.code !== 0 || !res.data?.days?.length) {
+      $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">${escapeHtml(res.message || "暂无新番时间表数据")}</div>`;
+      return;
+    }
+    state.animeTimelineDays = res.data.days;
+    const todayIdx = state.animeTimelineDays.findIndex((d) => d.is_today);
+    state.animeTimelineDayIdx = todayIdx >= 0 ? todayIdx : 0;
+    renderAnimeTimelineBar();
+    renderAnimeTimelineDay(state.animeTimelineDayIdx);
+  }
+
+  function renderAnimeTimelineBar() {
+    const bar = $("animeFilterBar");
+    if (!bar) return;
+    bar.classList.remove("hidden");
+    bar.innerHTML = `<div class="anime-filter-group anime-week-group">${state.animeTimelineDays
+      .map((d, idx) => {
+        const wd = WEEKDAY_NAMES[d.day_of_week] || d.date;
+        const label = d.is_today ? `今天 · ${wd}` : `${wd} ${d.date}`;
+        return `<button class="anime-chip ${idx === state.animeTimelineDayIdx ? "active" : ""}" data-tday="${idx}">${escapeHtml(label)} <span class="anime-chip-cnt">${(d.episodes || []).length}</span></button>`;
+      })
+      .join("")}</div>`;
+    bar.querySelectorAll("[data-tday]").forEach((btn) => {
+      btn.onclick = () => {
+        state.animeTimelineDayIdx = Number(btn.dataset.tday);
+        renderAnimeTimelineBar();
+        renderAnimeTimelineDay(state.animeTimelineDayIdx);
+      };
+    });
+  }
+
+  function renderAnimeTimelineDay(dayIdx) {
+    const grid = $("videoGrid");
+    const day = state.animeTimelineDays[dayIdx];
+    const eps = day?.episodes || [];
+    if (!eps.length) {
+      grid.innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">当天暂无更新番剧</div>`;
+      return;
+    }
+    grid.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    for (const ep of eps) {
+      const card = document.createElement("article");
+      card.className = "timeline-card";
+      const statusLabel = ep.delay
+        ? (ep.delay_reason || "停更/延迟")
+        : ep.published
+          ? `已更新 · ${ep.pub_index || ""}`
+          : `预计 ${ep.pub_time || ""} 更新`;
+      card.innerHTML = `
+        <div class="timeline-thumb-wrap">
+          <img src="${proxyImg(ep.cover || ep.ep_cover)}" loading="lazy" alt="" />
+          <span class="timeline-kind ${ep.kind === "国创" ? "gc" : ""}">${escapeHtml(ep.kind || "番剧")}</span>
+        </div>
+        <div class="timeline-info">
+          <div class="timeline-time">${escapeHtml(ep.pub_time || "")}</div>
+          <div class="timeline-title" title="${escapeHtml(ep.title)}">${escapeHtml(ep.title)}</div>
+          <div class="timeline-ep ${ep.published ? "done" : ""}">${escapeHtml(statusLabel)}</div>
+        </div>
+      `;
+      card.addEventListener("click", () => openAnimePlayer(ep.season_id, ep.ep_id || ""));
+      frag.appendChild(card);
+    }
+    grid.appendChild(frag);
+  }
+
+  async function loadAnimeFollows(reset = false) {
+    if (!reset && activeGridRequest) return;
+    if (!reset && !state.animeHasMore) return;
+    if (!state.loggedIn) {
+      $("loadMoreWrap").classList.add("hidden");
+      $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">请先点击左下角扫码登录，即可同步你的 B 站追番列表</div>`;
+      return;
+    }
+    const finish = startGridRequest();
+    if (reset) {
+      state.animePage = 1;
+      state.animeHasMore = false;
+      $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">正在加载我的追番...</div>`;
+    }
+    $("loadMoreWrap").classList.remove("hidden");
+    $("loadMoreBtn").textContent = "加载中...";
+
+    const res = await apiGet(`/api/anime/follows?pn=${state.animePage}`);
+    if (!finish()) return;
+    if (state.view !== "anime" || state.animeTab !== "follows") return;
+    if (res.code !== 0) {
+      if (reset) $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">${escapeHtml(res.message || "加载追番失败")}</div>`;
+      $("loadMoreWrap").classList.add("hidden");
+      return;
+    }
+    const items = res.data?.items || [];
+    state.animeHasMore = Boolean(res.data?.has_next);
+    state.animePage += 1;
+    renderAnimePosterCards(items, !reset);
+    $("loadMoreWrap").classList.toggle("hidden", !state.animeHasMore);
+    $("loadMoreBtn").textContent = "加载更多追番";
   }
 
   // ------------------------------------------------------------------
@@ -1708,8 +2106,8 @@
   }
 
   async function loadLiveRooms(reset = false) {
-    if (state.loadingGrid) return;
-    state.loadingGrid = true;
+    if (!reset && activeGridRequest) return;
+    const finish = startGridRequest();
     $("loadMoreWrap").classList.remove("hidden");
     $("loadMoreBtn").textContent = "加载中...";
 
@@ -1719,11 +2117,11 @@
     }
 
     const res = await apiGet(`/api/live/rooms?page=${state.livePage}&area=${state.liveArea}`);
-    state.loadingGrid = false;
+    if (!finish()) return;
     $("loadMoreBtn").textContent = "加载更多直播";
 
     if (res.code !== 0) {
-      toast(`直播加载失败: ${res.message || res.code}`);
+      showGridError(`直播加载失败: ${res.message || res.code}`, reset);
       return;
     }
 
@@ -1772,10 +2170,15 @@
     state.livePage += 1;
   }
 
+  // Room IDs alone cannot distinguish retries or quality changes in the same room.
+  let liveSession = 0;
+  let scheduleRequest = 0;
+
   async function openLivePlayer(roomId, qn = state.liveQn) {
     pauseStoryVideo();
     if (state.playerOpen) closePlayer();
     stopLivePlayback();
+    const session = liveSession;
 
     state.liveOpen = true;
     state.liveRoomId = String(roomId);
@@ -1792,6 +2195,9 @@
     syncUpscalerUI();
     $("liveLoading").classList.remove("hidden");
     $("liveTitle").textContent = "正在连接直播间...";
+    $("liveUpName").textContent = "";
+    $("liveUpAvatar").removeAttribute("src");
+    $("liveStats").textContent = "";
     $("liveRoomIdLabel").textContent = `房间 ${roomId}`;
     $("liveChatList").innerHTML = `<div class="empty-tip">等待实时弹幕...</div>`;
     $("liveFollowBtn").classList.remove("following");
@@ -1802,9 +2208,10 @@
     if ($("liveScheduleTrack")) $("liveScheduleTrack").innerHTML = "";
 
     const res = await apiGet(`/api/live/play?room_id=${encodeURIComponent(roomId)}&qn=${state.liveQn}`);
-    if (!state.liveOpen) return;
+    if (session !== liveSession) return;
     if (res.code !== 0 || !res.data) {
       $("liveLoading").classList.add("hidden");
+      $("liveTitle").textContent = "直播间加载失败";
       toast(`直播间加载失败: ${res.message || res.code}`);
       return;
     }
@@ -1853,9 +2260,11 @@
       hls.loadSource(proxyHlsUrl);
       hls.attachMedia(video);
       hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+        if (session !== liveSession) return;
         video.play().catch(() => {});
       });
       hls.on(window.Hls.Events.ERROR, (_ev, data) => {
+        if (session !== liveSession) return;
         if (data.fatal) {
           if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
           else if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
@@ -1865,6 +2274,7 @@
       video.src = proxyHlsUrl;
       video.play().catch(() => {});
     } else {
+      $("liveLoading").classList.add("hidden");
       toast("当前环境不支持 HLS 直播播放");
     }
 
@@ -1875,8 +2285,9 @@
 
   async function pollLiveChat(isInitial = false) {
     if (!state.liveOpen || !state.liveRoomId) return;
+    const session = liveSession;
     const res = await apiGet(`/api/live/chat?room_id=${encodeURIComponent(state.liveRoomId)}`);
-    if (!state.liveOpen || res.code !== 0) return;
+    if (session !== liveSession || res.code !== 0) return;
     const msgs = res.data?.messages || [];
     const listEl = $("liveChatList");
     if (msgs.length === 0) return;
@@ -1899,7 +2310,7 @@
       const toPush = isInitial ? freshMsgs.slice(-4) : freshMsgs.slice(-12);
       toPush.forEach((m, i) => {
         setTimeout(() => {
-          if (state.liveOpen && liveDanmaku) liveDanmaku.pushLocal(m.text, "#ffffff", 1, false);
+          if (session === liveSession && liveDanmaku) liveDanmaku.pushLocal(m.text, "#ffffff", 1, false);
         }, i * 220);
       });
     }
@@ -1931,6 +2342,8 @@
   }
 
   function stopLivePlayback() {
+    liveSession++;
+    scheduleRequest++;
     if (state.liveChatTimer) {
       clearInterval(state.liveChatTimer);
       state.liveChatTimer = null;
@@ -1965,8 +2378,9 @@
     });
     if (explicitSeasonId) qs.set("season_id", String(explicitSeasonId));
 
+    const request = ++scheduleRequest;
     const res = await apiGet(`/api/live/schedule?${qs.toString()}`);
-    if (!state.liveOpen || String(state.liveRoomId) !== String(roomId)) return;
+    if (request !== scheduleRequest || !state.liveOpen || String(state.liveRoomId) !== String(roomId)) return;
     if (res.code !== 0 || !res.data) return;
 
     const seasons = res.data.seasons || [];
@@ -2085,6 +2499,7 @@
     }
     if (targetIdx > 0) {
       requestAnimationFrame(() => {
+        if (request !== scheduleRequest) return;
         const card = track.querySelector(`.schedule-card[data-idx="${targetIdx}"]`);
         if (card) {
           const left = card.offsetLeft - (track.clientWidth - card.clientWidth) / 2;
@@ -2104,9 +2519,11 @@
   }
 
   async function loadFavoritesView() {
+    const finish = startGridRequest();
     $("loadMoreWrap").classList.add("hidden");
     $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">正在加载收藏夹...</div>`;
     const res = await apiGet("/api/fav/folders");
+    if (!finish()) return;
     if (res.code !== 0) {
       $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">${escapeHtml(res.message || "请先扫码登录查看收藏夹")}</div>`;
       return;
@@ -2140,17 +2557,17 @@
   }
 
   async function loadFavList(reset = false) {
-    if (state.loadingGrid) return;
+    if (!reset && activeGridRequest) return;
     if (!reset && !state.favHasMore) return;
-    state.loadingGrid = true;
+    const finish = startGridRequest();
     if (reset) {
       state.favPage = 1;
       $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">正在加载收藏内容...</div>`;
     }
     const res = await apiGet(`/api/fav/list?media_id=${state.favMediaId}&pn=${state.favPage}`);
-    state.loadingGrid = false;
+    if (!finish()) return;
     if (res.code !== 0) {
-      toast(res.message || "加载收藏夹失败");
+      showGridError(res.message || "加载收藏夹失败", reset);
       return;
     }
     state.favHasMore = Boolean(res.data.has_more);
@@ -2219,10 +2636,12 @@
   }
 
   async function loadUpSpace(mid) {
+    const finish = startGridRequest();
     resetSpaceHeaderDock(false);
     $("loadMoreWrap").classList.add("hidden");
     $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">正在加载 UP 主空间...</div>`;
     const res = await apiGet(`/api/space?mid=${encodeURIComponent(mid)}`);
+    if (!finish()) return;
     if (res.code !== 0 || !res.data) {
       $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">${escapeHtml(res.message || "加载空间失败")}</div>`;
       return;
@@ -2260,7 +2679,7 @@
         state.spaceReturnPlayer = null;
         switchView(state.prevView || "feed");
         state.playerStack = Array.isArray(ret.stack) ? ret.stack : [];
-        openPlayer(ret.aid, ret.bvid, ret.cid, true, null, { fromBack: true, resumeTime: ret.time || 0 });
+        restorePlayer(ret);
       } else {
         switchView(state.prevView || "feed");
       }
@@ -2302,6 +2721,7 @@
       btn.onclick = () => {
         const tab = btn.dataset.stab;
         if (tab === state.spaceTab) return;
+        activeGridRequest = null;
         state.spaceTab = tab;
         bar.querySelectorAll(".sub-pill").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
@@ -2329,15 +2749,15 @@
   }
 
   async function loadMoreSpaceVideos() {
-    if (state.loadingGrid || !state.spaceVideoHasMore || !state.spaceMid) return;
-    state.loadingGrid = true;
+    if (activeGridRequest || !state.spaceVideoHasMore || !state.spaceMid) return;
+    const finish = startGridRequest();
     $("loadMoreWrap").classList.remove("hidden");
     $("loadMoreBtn").textContent = "加载中...";
 
     const res = await apiGet(
       `/api/space/videos?mid=${encodeURIComponent(state.spaceMid)}&aid=${encodeURIComponent(state.spaceVideoCursor)}&up_name=${encodeURIComponent(state.spaceCardName || "")}`
     );
-    state.loadingGrid = false;
+    if (!finish()) return;
     if (state.view !== "space" || state.spaceTab !== "videos") return;
 
     if (res.code !== 0 || !res.data) {
@@ -2387,9 +2807,9 @@
   }
 
   async function loadSpaceDynamics(reset = false) {
-    if (state.loadingGrid) return;
+    if (!reset && activeGridRequest) return;
     if (!reset && !state.spaceDynHasMore) return;
-    state.loadingGrid = true;
+    const finish = startGridRequest();
     $("loadMoreWrap").classList.remove("hidden");
     $("loadMoreBtn").textContent = "加载中...";
 
@@ -2402,7 +2822,7 @@
     const res = await apiGet(
       `/api/space/dynamic?mid=${encodeURIComponent(state.spaceMid)}&offset=${encodeURIComponent(state.spaceDynOffset)}`
     );
-    state.loadingGrid = false;
+    if (!finish()) return;
 
     if (res.code !== 0) {
       $("loadMoreWrap").classList.add("hidden");
@@ -2465,8 +2885,8 @@
   }
 
   async function loadSearch(reset = false) {
-    if (state.loadingGrid) return;
-    state.loadingGrid = true;
+    if (!reset && activeGridRequest) return;
+    const finish = startGridRequest();
     $("loadMoreWrap").classList.remove("hidden");
 
     const bar = $("subBar");
@@ -2497,9 +2917,10 @@
     const res = await apiGet(
       `/api/search?keyword=${encodeURIComponent(state.searchKeyword)}&page=${state.searchPage}&type=${encodeURIComponent(state.searchType)}`
     );
-    state.loadingGrid = false;
+    if (!finish()) return;
+    $("loadMoreBtn").textContent = "加载更多";
     if (res.code !== 0) {
-      toast(`搜索失败: ${res.message || res.code}`);
+      showGridError(`搜索失败: ${res.message || res.code}`, reset);
       return;
     }
     renderCards(res.data.items || [], !reset);
@@ -2507,9 +2928,11 @@
   }
 
   async function loadSimpleList(endpoint) {
+    const finish = startGridRequest();
     $("loadMoreWrap").classList.add("hidden");
     $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">加载中...</div>`;
     const res = await apiGet(endpoint);
+    if (!finish()) return;
     if (res.code !== 0) {
       $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">${escapeHtml(res.message || "加载失败")}</div>`;
       return;
@@ -2812,10 +3235,98 @@
   // Short Video (Douyin-PC Style + Dual-Video Ping-Pong Pre-Decoding)
   // ------------------------------------------------------------------
   const storyPreloadCache = new Map();
+  const STORY_URL_TTL_MS = 20 * 60 * 1000; // Refresh cached Bilibili CDN signed URLs after 20 min idle
   let activeStoryVideo = null;
   let standbyStoryVideo = null;
   let standbyStoryAid = "";
   let standbyStoryQn = 0;
+  let standbyStoryFetchedAt = 0;
+  let storyIdleReleaseTimer = null;
+  let storyResumeWatchdog = null;
+  let storyPausedAt = 0;
+
+  function isStoryEntryFresh(entry) {
+    if (!entry || !entry.fetchedAt) return false;
+    return (Date.now() - entry.fetchedAt) < STORY_URL_TTL_MS;
+  }
+
+  function purgeStaleStoryCaches() {
+    for (const [aid, entry] of storyPreloadCache.entries()) {
+      if (entry.fetchedAt && !isStoryEntryFresh(entry)) {
+        if (entry.bufferVideo) {
+          entry.bufferVideo.pause();
+          entry.bufferVideo.removeAttribute("src");
+          entry.bufferVideo.load();
+          entry.bufferVideo = null;
+        }
+        storyPreloadCache.delete(aid);
+      }
+    }
+    if (standbyStoryAid && (!standbyStoryFetchedAt || (Date.now() - standbyStoryFetchedAt) >= STORY_URL_TTL_MS)) {
+      clearStandbyStoryVideo();
+    }
+  }
+
+  async function refreshActiveStoryStream(resumePos = null) {
+    const item = state.storyList[state.storyIndex];
+    const v = getStoryVideo();
+    if (!item || !v || state.view !== "story") return;
+    if (v.dataset.refreshingStream === "1") return;
+    v.dataset.refreshingStream = "1";
+    const targetAid = item.aid;
+    const pos = resumePos !== null ? resumePos : (v.currentTime || 0);
+    $("storyLoading")?.classList.remove("hidden");
+    try {
+      const playRes = await apiGet(buildPlayUrl(item.aid, item.cid, state.quality));
+      if (state.view !== "story" || state.storyList[state.storyIndex]?.aid !== targetAid) return;
+      if (playRes.code === 0 && playRes.data?.url) {
+        playRes.data._fetchedAt = Date.now();
+        const entry = storyPreloadCache.get(item.aid) || {};
+        entry.playData = playRes.data;
+        entry.playUrl = proxyVideo(playRes.data.url);
+        entry.audioUrl = playRes.data.audio_url ? proxyVideo(playRes.data.audio_url) : "";
+        entry.cid = playRes.data.cid || item.cid;
+        entry.fetchedAt = Date.now();
+        storyPreloadCache.set(item.aid, entry);
+        populateQualitySelect($("storyQualitySelect"), playRes.data);
+        populateAudioSelect($("storyAudioSelect"), playRes.data);
+        setMediaSource(v, $("storyAudio"), playRes.data, pos, true, false, [], true);
+        if (storyDanmaku) {
+          storyDanmaku.setVideo(v);
+          storyDanmaku.resize();
+        }
+      } else {
+        $("storyLoading")?.classList.add("hidden");
+      }
+    } finally {
+      delete v.dataset.refreshingStream;
+    }
+  }
+
+  function clearStoryResumeWatchdog() {
+    if (storyResumeWatchdog) {
+      clearTimeout(storyResumeWatchdog);
+      storyResumeWatchdog = null;
+    }
+  }
+
+  function armStoryResumeWatchdog(v) {
+    clearStoryResumeWatchdog();
+    if (!v || v !== activeStoryVideo || state.view !== "story") return;
+    const startT = v.currentTime || 0;
+    const startGen = v.dataset.mediaGen;
+    storyResumeWatchdog = setTimeout(() => {
+      storyResumeWatchdog = null;
+      if (state.view !== "story" || v !== activeStoryVideo || v.paused || v.ended) return;
+      if (v.dataset.mediaGen !== startGen) return;
+      const curT = v.currentTime || 0;
+      const stalled = Math.abs(curT - startT) < 0.08 && (v.readyState < 3 || v.networkState === 3 || v.error);
+      const staleAge = (Date.now() - (v._playFetchedAt || 0)) >= STORY_URL_TTL_MS;
+      if (stalled || (Math.abs(curT - startT) < 0.08 && staleAge)) {
+        refreshActiveStoryStream(curT);
+      }
+    }, 3200);
+  }
 
   function getStoryVideo() {
     if (!activeStoryVideo) {
@@ -2828,6 +3339,7 @@
   function clearStandbyStoryVideo() {
     standbyStoryAid = "";
     standbyStoryQn = 0;
+    standbyStoryFetchedAt = 0;
     if (standbyStoryVideo) {
       clearMediaSource(standbyStoryVideo, null);
     }
@@ -2839,9 +3351,10 @@
     if (!standbyStoryVideo) return;
     // Never contend with active video until it has buffered ahead and is playing smoothly
     if (activeStoryVideo && (activeStoryVideo.readyState < 3 || activeStoryVideo.paused)) return;
-    if (standbyStoryAid === item.aid && standbyStoryQn === state.quality) return;
+    if (standbyStoryAid === item.aid && standbyStoryQn === state.quality && (Date.now() - standbyStoryFetchedAt) < STORY_URL_TTL_MS) return;
     standbyStoryAid = item.aid;
     standbyStoryQn = state.quality;
+    standbyStoryFetchedAt = Number(playData._fetchedAt || Date.now());
     standbyStoryVideo.muted = true;
     standbyStoryVideo.loop = !state.storyAutoNext;
     standbyStoryVideo.poster = item.cover ? proxyImg(item.cover, "@540w_960h_1c.webp") : "";
@@ -2869,6 +3382,10 @@
   function preloadStoryItem(item, warmVideoBuffer = false) {
     if (!item || !item.aid) return;
     let entry = storyPreloadCache.get(item.aid);
+    if (entry && entry.fetchedAt && !isStoryEntryFresh(entry)) {
+      storyPreloadCache.delete(item.aid);
+      entry = null;
+    }
     if (!entry) {
       entry = {
         promise: null,
@@ -2876,6 +3393,7 @@
         audioUrl: "",
         playData: null,
         cid: item.cid || "",
+        fetchedAt: 0,
         commentsRes: null,
         danmakuItems: null,
         bufferVideo: null,
@@ -2895,10 +3413,13 @@
       entry.promise = (async () => {
         const playRes = await apiGet(buildPlayUrl(item.aid, item.cid, state.quality));
         if (playRes.code === 0 && playRes.data?.url) {
+          const nowTs = Date.now();
+          playRes.data._fetchedAt = nowTs;
           entry.playData = playRes.data;
           entry.playUrl = proxyVideo(playRes.data.url);
           entry.audioUrl = playRes.data.audio_url ? proxyVideo(playRes.data.audio_url) : "";
           entry.cid = playRes.data.cid || item.cid;
+          entry.fetchedAt = nowTs;
           item.cid = entry.cid;
 
           // Pre-buffer initial 3MB video + 512KB audio into local backend RAM cache
@@ -3072,6 +3593,8 @@
     if (v && !v.paused) v.pause();
     if (standbyStoryVideo && !standbyStoryVideo.paused) standbyStoryVideo.pause();
     if (a && !a.paused) a.pause();
+    cancelStoryMusicRecognition();
+    $("storyMusicPopover")?.classList.add("hidden");
   }
 
   let storyPlaySeq = 0;
@@ -3149,6 +3672,8 @@
       clearTimeout(storyStatusTimer);
       storyStatusTimer = null;
     }
+    cancelStoryMusicRecognition();
+    $("storyMusicPopover")?.classList.add("hidden");
     preloadTimers.forEach((t) => clearTimeout(t));
     preloadTimers = [];
 
@@ -3158,9 +3683,13 @@
     $("storyBackdrop").style.backgroundImage = `url("${proxyImg(item.cover, "@200w_356h_1c.webp")}")`;
     $("storyUpAvatar").src = proxyImg(item.owner?.face || item.cover, "@96w_96h_1c.webp");
     $("storyUpName").textContent = `@${item.owner?.name || "UP主"}`;
-    $("storyUpSub").textContent = item.owner?.fans
-      ? `粉丝 ${fmtNum(item.owner.fans)} · 播放 ${fmtNum(item.stat?.view)}`
-      : `播放 ${fmtNum(item.stat?.view)}`;
+    const storyPub = fmtVideoPubDate(item.pubdate);
+    const storySubParts = [];
+    if (item.owner?.fans) storySubParts.push(`粉丝 ${fmtNum(item.owner.fans)}`);
+    storySubParts.push(`播放 ${fmtNum(item.stat?.view)}`);
+    if (storyPub.short) storySubParts.push(storyPub.short);
+    $("storyUpSub").textContent = storySubParts.join(" · ");
+    $("storyUpSub").title = storyPub.full ? `发布于 ${storyPub.full}` : "";
     $("storyTitle").textContent = item.title || "无标题";
     const cleanDesc = (item.desc || "").trim();
     $("storyDesc").textContent = cleanDesc === "-" ? "" : cleanDesc;
@@ -3182,11 +3711,21 @@
     $("storyFollowBtn").classList.remove("following");
     $("storyFollowBtn").textContent = "+";
 
-    // Only promote standby video when it has genuinely decoded at least the first frame (readyState >= 2)
+    // Purge expired CDN URLs before evaluating standby/cache hits (prevents post-idle 403 freeze!)
+    purgeStaleStoryCaches();
+    clearStoryResumeWatchdog();
+    if (storyIdleReleaseTimer) {
+      clearTimeout(storyIdleReleaseTimer);
+      storyIdleReleaseTimer = null;
+    }
+
+    // Only promote standby video when it has genuinely decoded at least the first frame (readyState >= 2) AND its CDN URL is still fresh
     const preDecodedHit = Boolean(
       standbyStoryVideo &&
       standbyStoryAid === item.aid &&
       standbyStoryQn === state.quality &&
+      standbyStoryFetchedAt &&
+      (Date.now() - standbyStoryFetchedAt) < STORY_URL_TTL_MS &&
       standbyStoryVideo.readyState >= 2
     );
 
@@ -3195,8 +3734,12 @@
       clearStandbyStoryVideo();
     }
 
-    // Ensure current item metadata is loaded (instant if already in preload cache!)
+    // Ensure current item metadata is loaded (instant if already in preload cache and fresh!)
     let entry = storyPreloadCache.get(item.aid);
+    if (entry && entry.fetchedAt && !isStoryEntryFresh(entry)) {
+      storyPreloadCache.delete(item.aid);
+      entry = null;
+    }
     if (!entry) {
       if (!preDecodedHit) $("storyLoading").classList.remove("hidden");
       preloadStoryItem(item, false);
@@ -3242,6 +3785,7 @@
       standbyStoryVideo = oldActive;
       standbyStoryAid = "";
       standbyStoryQn = 0;
+      standbyStoryFetchedAt = 0;
 
       standbyStoryVideo.classList.add("story-video-standby");
       activeStoryVideo.classList.remove("story-video-standby");
@@ -3315,6 +3859,9 @@
       loadStoryUserStatus(item.aid, state.storyUpMid);
     }, preDecodedHit ? 80 : 380);
 
+    // Trigger automatic music recognition (Bilibili official BGM -> Shazam acoustic fingerprint)
+    initStoryMusicForItem(item, entry, mySeq);
+
     startHistoryHeartbeat(() => {
       const cur = state.storyList[state.storyIndex];
       const curV = getStoryVideo();
@@ -3334,6 +3881,286 @@
     state.storyFollowing = Boolean(d.following);
     $("storyFollowBtn").classList.toggle("following", state.storyFollowing);
     $("storyFollowBtn").textContent = state.storyFollowing ? "✓" : "+";
+  }
+
+  // ------------------------------------------------------------------
+  // Short-Video Automatic Music Recognition (Bilibili BGM + Acoustic Shazam)
+  // ------------------------------------------------------------------
+  const storyMusicCache = new Map();
+  let storyMusicAbort = null;
+  let storyMusicTimer = null;
+  let storyMusicSeq = 0;
+
+  function cancelStoryMusicRecognition() {
+    storyMusicSeq++;
+    if (storyMusicTimer) {
+      clearTimeout(storyMusicTimer);
+      storyMusicTimer = null;
+    }
+    if (storyMusicAbort) {
+      try { storyMusicAbort.abort(); } catch {}
+      storyMusicAbort = null;
+    }
+  }
+
+  function syncStoryVinylSpin(isPlaying) {
+    $("storyMusicDiscBtn")?.classList.toggle("spinning", Boolean(isPlaying));
+  }
+
+  function renderStoryMusicUI(mode, info = null, fallbackCover = "") {
+    const pill = $("storyMusicPill");
+    const icon = $("storyMusicIcon");
+    const wave = $("storyMusicWave");
+    const text = $("storyMusicText");
+    const tag = $("storyMusicTag");
+    const vinylBtn = $("storyMusicDiscBtn");
+    const vinylImg = $("storyVinylCover");
+    const vinylLbl = $("storyVinylLabel");
+
+    if (vinylImg) {
+      const cov = info?.cover || fallbackCover || "";
+      vinylImg.src = cov ? proxyImg(cov, "@120w_120h_1c.webp") : "";
+    }
+
+    if (mode === "scanning") {
+      state.storyMusicCurrent = null;
+      pill?.classList.remove("hidden", "found");
+      pill?.classList.add("scanning");
+      icon?.classList.add("hidden");
+      wave?.classList.remove("hidden");
+      if (text) text.textContent = info?.statusText || "正在识别背景音乐...";
+      tag?.classList.add("hidden");
+      vinylBtn?.classList.add("scanning");
+      if (vinylLbl) vinylLbl.textContent = "识曲中";
+    } else if (mode === "found" && info?.title) {
+      state.storyMusicCurrent = info;
+      const label = info.artist ? `${info.title} - ${info.artist}` : info.title;
+      pill?.classList.remove("hidden", "scanning");
+      pill?.classList.add("found");
+      icon?.classList.remove("hidden");
+      wave?.classList.add("hidden");
+      if (text) text.textContent = label;
+      if (tag) {
+        tag.textContent = info.source === "shazam" ? "声纹识曲" : "B站原声";
+        tag.classList.remove("hidden");
+      }
+      vinylBtn?.classList.remove("scanning");
+      if (vinylLbl) vinylLbl.textContent = "音乐";
+    } else {
+      state.storyMusicCurrent = null;
+      pill?.classList.add("hidden");
+      pill?.classList.remove("scanning", "found");
+      icon?.classList.remove("hidden");
+      wave?.classList.add("hidden");
+      tag?.classList.add("hidden");
+      vinylBtn?.classList.remove("scanning");
+      if (vinylLbl) vinylLbl.textContent = "识曲";
+    }
+
+    if (!$("storyMusicPopover")?.classList.contains("hidden")) {
+      populateStoryMusicPopover(mode, info);
+    }
+  }
+
+  function populateStoryMusicPopover(mode = null, info = null) {
+    const cur = info !== null ? info : state.storyMusicCurrent;
+    const isScanning = mode === "scanning" || $("storyMusicPill")?.classList.contains("scanning");
+    const coverImg = $("storyMusicPopCover");
+    const fallback = $("storyMusicPopFallback");
+    const titleEl = $("storyMusicPopTitle");
+    const artistEl = $("storyMusicPopArtist");
+    const albumEl = $("storyMusicPopAlbum");
+    const copyBtn = $("storyMusicCopyBtn");
+    const searchBtn = $("storyMusicSearchBtn");
+    const mvBtn = $("storyMusicMvBtn");
+    const retryBtn = $("storyMusicRetryBtn");
+
+    if (isScanning) {
+      if (titleEl) titleEl.textContent = info?.statusText || "正在提取音频声纹...";
+      if (artistEl) artistEl.textContent = "请稍候片刻，正在匹配曲库";
+      albumEl?.classList.add("hidden");
+      if (coverImg) { coverImg.src = ""; coverImg.classList.add("hidden"); }
+      fallback?.classList.remove("hidden");
+      copyBtn?.classList.add("hidden");
+      searchBtn?.classList.add("hidden");
+      mvBtn?.classList.add("hidden");
+      if (retryBtn) retryBtn.disabled = true;
+      return;
+    }
+
+    if (retryBtn) retryBtn.disabled = false;
+
+    if (cur && cur.found && cur.title) {
+      if (titleEl) titleEl.textContent = cur.title;
+      if (artistEl) artistEl.textContent = cur.artist || "未知歌手 / 创作者";
+      const extraParts = [];
+      if (cur.album) extraParts.push(`专辑：${cur.album}`);
+      if (cur.genre) extraParts.push(cur.genre);
+      if (cur.music_relation) extraParts.push(`${fmtNum(cur.music_relation)} 个同款视频`);
+      if (extraParts.length && albumEl) {
+        albumEl.textContent = extraParts.join(" · ");
+        albumEl.classList.remove("hidden");
+      } else {
+        albumEl?.classList.add("hidden");
+      }
+      if (cur.cover && coverImg) {
+        coverImg.src = proxyImg(cur.cover, "@200w_200h_1c.webp");
+        coverImg.classList.remove("hidden");
+        fallback?.classList.add("hidden");
+      } else {
+        if (coverImg) { coverImg.src = ""; coverImg.classList.add("hidden"); }
+        fallback?.classList.remove("hidden");
+      }
+      copyBtn?.classList.remove("hidden");
+      searchBtn?.classList.remove("hidden");
+      const hasMv = Boolean(cur.mv_bvid || cur.mv_aid);
+      mvBtn?.classList.toggle("hidden", !hasMv);
+    } else {
+      if (titleEl) titleEl.textContent = "暂未识别到背景音乐";
+      if (artistEl) artistEl.textContent = "可能为纯人声/音效，或可点击下方按当前片段重新识曲";
+      albumEl?.classList.add("hidden");
+      if (coverImg) { coverImg.src = ""; coverImg.classList.add("hidden"); }
+      fallback?.classList.remove("hidden");
+      copyBtn?.classList.add("hidden");
+      searchBtn?.classList.add("hidden");
+      mvBtn?.classList.add("hidden");
+    }
+  }
+
+  function initStoryMusicForItem(item, entry, playSeq) {
+    const fallbackCov = item.owner?.face || item.cover || "";
+    const cached = storyMusicCache.get(item.aid);
+    if (cached) {
+      if (cached.found) renderStoryMusicUI("found", cached, fallbackCov);
+      else renderStoryMusicUI("none", null, fallbackCov);
+      return;
+    }
+    if (!state.storyAutoMusic) {
+      renderStoryMusicUI("none", null, fallbackCov);
+      return;
+    }
+    renderStoryMusicUI("none", null, fallbackCov);
+    storyMusicTimer = setTimeout(() => {
+      storyMusicTimer = null;
+      if (playSeq !== storyPlaySeq || state.view !== "story") return;
+      runStoryMusicRecognition(item, entry, playSeq, false, -1);
+    }, 260);
+  }
+
+  async function runStoryMusicRecognition(item, entry, playSeq, forceAcoustic = false, targetTimeSec = -1) {
+    if (!item || !item.aid) return;
+    cancelStoryMusicRecognition();
+    const myMusicSeq = ++storyMusicSeq;
+    const ctrl = new AbortController();
+    storyMusicAbort = ctrl;
+    const fallbackCov = item.owner?.face || item.cover || "";
+    const cid = entry?.cid || item.cid || "";
+
+    const isStale = () =>
+      myMusicSeq !== storyMusicSeq ||
+      playSeq !== storyPlaySeq ||
+      state.view !== "story" ||
+      state.storyList[state.storyIndex]?.aid !== item.aid;
+
+    renderStoryMusicUI("scanning", { statusText: forceAcoustic ? "声纹识别当前片段..." : "正在识别背景音乐..." }, fallbackCov);
+
+    // Stage 1: Instant Bilibili official BGM detection
+    if (!forceAcoustic) {
+      try {
+        const bgmRes = await apiGet(`/api/story/music?aid=${encodeURIComponent(item.aid)}&cid=${encodeURIComponent(cid)}`);
+        if (isStale()) return;
+        if (bgmRes.code === 0 && bgmRes.data?.found && bgmRes.data?.title) {
+          storyMusicCache.set(item.aid, bgmRes.data);
+          renderStoryMusicUI("found", bgmRes.data, fallbackCov);
+          return;
+        }
+      } catch {}
+      // Let video settle briefly before fetching audio bytes for acoustic fingerprinting
+      await new Promise((r) => setTimeout(r, 380));
+      if (isStale()) return;
+    }
+
+    // Stage 2: Browser-native Acoustic Fingerprinting (Shazam)
+    if (!window.BiliMusicRecognizer) {
+      renderStoryMusicUI("none", null, fallbackCov);
+      return;
+    }
+    renderStoryMusicUI("scanning", { statusText: "声纹听歌识曲中..." }, fallbackCov);
+
+    let sig = null;
+    try {
+      const pd = entry?.playData || getStoryVideo()?._playMeta || null;
+      let audioUrl = "";
+      if (pd?.mode === "dash" && pd?.mpd_key) {
+        audioUrl = `/proxy/dash/${encodeURIComponent(pd.mpd_key)}/audio.m4s`;
+      } else if (pd?.audio_url) {
+        audioUrl = `/proxy/video?url=${encodeURIComponent(pd.audio_url)}`;
+      } else if (entry?.playUrl) {
+        audioUrl = entry.playUrl.startsWith("/proxy/") ? entry.playUrl : `/proxy/video?url=${encodeURIComponent(entry.playUrl)}`;
+      }
+
+      if (audioUrl) {
+        try {
+          sig = await window.BiliMusicRecognizer.fingerprintFromUrl(audioUrl, targetTimeSec, ctrl.signal);
+        } catch {
+          sig = null;
+        }
+      }
+      if (isStale()) return;
+
+      // Fallback: live stream capture from the playing video element
+      if (!sig) {
+        const vEl = getStoryVideo();
+        if (vEl && !vEl.paused) {
+          sig = await window.BiliMusicRecognizer.fingerprintFromLiveVideo(vEl, 4800, ctrl.signal);
+        }
+      }
+    } catch {
+      sig = null;
+    }
+
+    if (isStale()) return;
+    if (!sig || !sig.uri) {
+      if (!forceAcoustic) storyMusicCache.set(item.aid, { found: false });
+      renderStoryMusicUI("none", null, fallbackCov);
+      if (forceAcoustic) toast("未能提取到有效音频片段");
+      return;
+    }
+
+    const candidates = [sig];
+    if (Array.isArray(sig.alts)) {
+      for (const a of sig.alts) {
+        if (a && a.uri) candidates.push(a);
+      }
+    } else if (sig.alt && sig.alt.uri) {
+      candidates.push(sig.alt);
+    }
+
+    for (const cand of candidates) {
+      if (isStale()) return;
+      try {
+        const recRes = await apiPost("/api/music/recognize", {
+          uri: cand.uri,
+          samplems: cand.samplems || 5000,
+          aid: item.aid,
+          cid,
+        });
+        if (isStale()) return;
+        if (recRes.code === 0 && recRes.data?.found && recRes.data?.title) {
+          storyMusicCache.set(item.aid, recRes.data);
+          renderStoryMusicUI("found", recRes.data, fallbackCov);
+          if (forceAcoustic) {
+            toast(`识别成功：《${recRes.data.title}》`);
+          }
+          return;
+        }
+      } catch {}
+    }
+
+    if (isStale()) return;
+    if (!forceAcoustic) storyMusicCache.set(item.aid, { found: false });
+    renderStoryMusicUI("none", null, fallbackCov);
+    if (forceAcoustic) toast("当前片段未匹配到曲库歌曲");
   }
 
   async function loadStoryComments(aid) {
@@ -3675,6 +4502,32 @@
     $("playerRelatedPanel")?.classList.toggle("hidden", isComments);
   }
 
+  function setPlayerRelatedTabLabel(label) {
+    const btn = document.querySelector('.tab-btn[data-ptab="related"]');
+    if (btn) btn.textContent = label || "相关推荐";
+  }
+
+  let playerSession = 0;
+  let mainStreamRequest = 0;
+  let mainMetadataRequest = 0;
+  let steinRequest = 0;
+  let playingMain = null;
+
+  function stopMainPlayback() {
+    mainStreamRequest++;
+    mainMetadataRequest++;
+    const video = $("mainVideo");
+    if (playingMain) {
+      reportHistoryNow(playingMain.aid, playingMain.cid, video.currentTime || 0);
+      playingMain = null;
+    }
+    stopHistoryHeartbeat();
+    clearMediaSource(video, $("mainAudio"));
+    if (mainDanmaku) mainDanmaku.clear();
+    subPlayers.main.seq++;
+    clearSubtitleDisplay("main");
+  }
+
   function syncPlayerBackBtn() {
     const btn = $("closePlayerBtn");
     if (!btn) return;
@@ -3688,36 +4541,44 @@
     }
   }
 
+  function restorePlayer(prev) {
+    const options = { fromBack: true, resumeTime: prev.time || 0 };
+    if (prev.isAnime && (prev.seasonId || prev.epId)) {
+      return openAnimePlayer(prev.seasonId || "", prev.epId || "", options);
+    }
+    return openPlayer(prev.aid, prev.bvid || "", prev.cid || "", true, null, options);
+  }
+
   function handlePlayerBack() {
     if (!state.playerOpen) return;
     if (state.playerStack.length > 0) {
-      const prev = state.playerStack.pop();
-      openPlayer(prev.aid, prev.bvid || "", prev.cid || "", true, null, {
-        fromBack: true,
-        resumeTime: prev.time || 0,
-      });
-      return;
+      return restorePlayer(state.playerStack.pop());
     }
     closePlayer();
   }
 
   async function openPlayer(aid, bvid = "", cid = "", forceWidescreen = false, locateComment = null, navOpts = {}) {
+    const session = ++playerSession;
     if (state.phoneMode) {
       await exitPhoneStoryMode(true);
+      if (session !== playerSession) return;
     }
     pauseStoryVideo();
 
     // Push current video to back stack when jumping from one video to another (e.g. clicking Related Videos)
     const fromBack = Boolean(navOpts?.fromBack);
     const resumeTime = Number(navOpts?.resumeTime || 0);
-    if (state.playerOpen && state.playerAid && !fromBack) {
+    if (state.playerOpen && (state.playerAid || state.playerSeasonId) && !fromBack) {
       const sameVideo =
-        (aid && String(aid) === String(state.playerAid)) ||
-        (bvid && state.playerBvid && String(bvid) === String(state.playerBvid));
+        !state.playerIsAnime &&
+        ((aid && String(aid) === String(state.playerAid)) ||
+          (bvid && state.playerBvid && String(bvid) === String(state.playerBvid)));
       if (!sameVideo) {
         const curSec = Math.floor($("mainVideo")?.currentTime || 0);
-        if (state.playerCid) reportHistoryNow(state.playerAid, state.playerCid, curSec);
         state.playerStack.push({
+          isAnime: state.playerIsAnime,
+          seasonId: state.playerSeasonId || "",
+          epId: state.playerEpId || "",
           aid: state.playerAid,
           bvid: state.playerBvid || "",
           cid: state.playerCid || "",
@@ -3730,8 +4591,14 @@
       state.playerStack = [];
     }
 
-    if (mainDanmaku) mainDanmaku.clear();
+    stopMainPlayback();
+    resetSteinState();
     state.playerOpen = true;
+    state.playerIsAnime = false;
+    state.playerSeasonId = "";
+    state.playerEpId = "";
+    state.playerAnimeData = null;
+    setPlayerRelatedTabLabel("相关推荐");
     state.playerAid = aid;
     state.playerBvid = bvid;
     state.playerCid = cid;
@@ -3762,7 +4629,7 @@
 
     const query = bvid ? `bvid=${encodeURIComponent(bvid)}` : `aid=${encodeURIComponent(aid)}`;
     const detailRes = await apiGet(`/api/video?${query}`);
-    if (!state.playerOpen) return;
+    if (session !== playerSession) return;
 
     if (detailRes.code !== 0 || !detailRes.data) {
       $("playerLoading").classList.add("hidden");
@@ -3786,6 +4653,7 @@
           title: d.title,
           desc: d.desc || "",
           cover: d.pic || "",
+          pubdate: d.pubdate || 0,
           owner: d.owner || { mid: 0, name: "UP主", face: "" },
           stat: d.stat || {},
         },
@@ -3803,8 +4671,13 @@
     $("playerTitle").textContent = d.title;
     $("playerUpAvatar").src = proxyImg(d.owner?.face || d.pic);
     $("playerUpName").textContent = d.owner?.name || "UP主";
-    $("playerStats").textContent = `播放 ${fmtNum(d.stat?.view)} · 弹幕 ${fmtNum(d.stat?.danmaku)} · 投币 ${fmtNum(d.stat?.coin)} · 收藏 ${fmtNum(d.stat?.favorite)}`;
+    const videoPub = fmtVideoPubDate(d.pubdate);
+    const statParts = [`播放 ${fmtNum(d.stat?.view)}`];
+    if (videoPub.full) statParts.push(`发布于 ${videoPub.full}`);
+    $("playerStats").textContent = statParts.join(" · ");
     $("playerLikeNum").textContent = fmtNum(d.stat?.like || 0);
+    if ($("playerCoinNum")) $("playerCoinNum").textContent = fmtNum(d.stat?.coin || 0);
+    if ($("playerFavNum")) $("playerFavNum").textContent = fmtNum(d.stat?.favorite || 0);
     const descText = (d.desc || "").trim();
     const descEl = $("playerDesc");
     const descToggle = $("playerDescToggle");
@@ -3835,17 +4708,19 @@
 
     const relEl = $("playerRelatedPanel");
     relEl.innerHTML = (d.related || [])
-      .map(
-        (r) => `
+      .map((r) => {
+        const rPub = fmtVideoPubDate(r.pubdate);
+        const rMeta = `${escapeHtml(r.up_name)} · ▶ ${fmtNum(r.views)}${rPub.short ? ` · ${escapeHtml(rPub.short)}` : ""}`;
+        return `
         <div class="related-card" data-aid="${r.aid}" data-bvid="${r.bvid}" data-cid="${r.cid}">
           <img src="${proxyImg(r.cover)}" loading="lazy" alt="" />
           <div class="related-info">
             <div class="related-title">${escapeHtml(r.title)}</div>
-            <div class="related-meta">${escapeHtml(r.up_name)} · ▶ ${fmtNum(r.views)}</div>
+            <div class="related-meta" title="${escapeHtml(rPub.full ? `发布于 ${rPub.full}` : "")}">${rMeta}</div>
           </div>
         </div>
-      `
-      )
+      `;
+      })
       .join("");
     relEl.querySelectorAll(".related-card").forEach((el) => {
       el.onclick = () => openPlayer(el.dataset.aid, el.dataset.bvid, el.dataset.cid, true);
@@ -3855,10 +4730,230 @@
     if (d.is_interactive && d.graph_version) {
       initSteinVideo(d.aid, state.playerCid, d.graph_version);
     } else {
-      resetSteinState();
       loadMainVideoStream(d.aid, state.playerCid, resumeTime, true);
     }
     loadMainUserStatus(d.aid, state.playerUpMid);
+  }
+
+  async function openAnimePlayer(seasonId, epId = "", navOpts = {}) {
+    const session = ++playerSession;
+    if (state.phoneMode) {
+      await exitPhoneStoryMode(true);
+      if (session !== playerSession) return;
+    }
+    pauseStoryVideo();
+
+    const fromBack = Boolean(navOpts?.fromBack);
+    const resumeTime = Number(navOpts?.resumeTime || 0);
+    if (state.playerOpen && (state.playerAid || state.playerSeasonId) && !fromBack) {
+      const sameSeason = state.playerIsAnime && seasonId && String(seasonId) === String(state.playerSeasonId);
+      if (!sameSeason) {
+        const curSec = Math.floor($("mainVideo")?.currentTime || 0);
+        state.playerStack.push({
+          isAnime: state.playerIsAnime,
+          seasonId: state.playerSeasonId || "",
+          epId: state.playerEpId || "",
+          aid: state.playerAid,
+          bvid: state.playerBvid || "",
+          cid: state.playerCid || "",
+          title: $("playerTitle")?.textContent || "",
+          time: curSec,
+        });
+        if (state.playerStack.length > 20) state.playerStack.shift();
+      }
+    } else if (!state.playerOpen && !fromBack) {
+      state.playerStack = [];
+    }
+
+    stopMainPlayback();
+    resetSteinState();
+    state.playerOpen = true;
+    state.playerIsAnime = true;
+    state.playerSeasonId = String(seasonId || "");
+    state.playerEpId = String(epId || "");
+    state.playerAnimeData = null;
+    state.playerAid = "";
+    state.playerBvid = "";
+    state.playerCid = "";
+    state.playerUpMid = "";
+    state.playerFollowing = false;
+    syncPlayerBackBtn();
+    setPlayerRelatedTabLabel("选集");
+    setPlayerRightTab("related");
+
+    $("playerOverlay").classList.remove("hidden");
+    syncUpscalerUI();
+    $("playerLoading").classList.remove("hidden");
+    $("playerTitle").textContent = "正在加载番剧信息...";
+    $("playerDesc").textContent = "";
+    $("mainDanmakuCount").textContent = "加载弹幕...";
+    $("playerCommentsPanel").innerHTML = `<div class="empty-tip">加载评论中...</div>`;
+    $("playerRelatedPanel").innerHTML = `<div class="empty-tip">加载选集列表中...</div>`;
+    $("playerParts").classList.add("hidden");
+    $("playerLikeBtn").classList.remove("liked");
+    $("playerCoinBtn").classList.remove("liked");
+    $("playerFavBtn").classList.remove("liked");
+    $("playerFollowBtn").classList.remove("following");
+    $("playerFollowBtn").textContent = "♥ 追番";
+
+    const qs = epId && !seasonId
+      ? `ep_id=${encodeURIComponent(epId)}`
+      : `season_id=${encodeURIComponent(seasonId)}`;
+    const res = await apiGet(`/api/anime/season?${qs}`);
+    if (session !== playerSession || !state.playerOpen || !state.playerIsAnime) return;
+    if (res.code !== 0 || !res.data) {
+      $("playerLoading").classList.add("hidden");
+      toast(`获取番剧详情失败: ${res.message || res.code}`);
+      return;
+    }
+
+    const d = res.data;
+    state.playerAnimeData = d;
+    state.playerSeasonId = d.season_id || state.playerSeasonId;
+    state.playerCover = d.cover || "";
+    state.playerUpName = d.up_info?.name || "哔哩哔哩番剧";
+    state.playerUpMid = d.up_info?.mid || "";
+    state.playerFollowing = Boolean(d.followed);
+
+    $("playerUpAvatar").src = proxyImg(d.up_info?.face || d.cover);
+    const metaTags = [...(d.styles || []).slice(0, 3)].join(" · ");
+    const scorePart = d.score ? `★ ${d.score}分` : "";
+    $("playerUpName").textContent = [d.up_info?.name || "哔哩哔哩番剧", scorePart].filter(Boolean).join("  ");
+    $("playerStats").textContent = [
+      `播放 ${fmtNum(d.stat?.view)}`,
+      d.stat?.follow_text || `${fmtNum(d.stat?.favorite)}追番`,
+      metaTags,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    $("playerLikeNum").textContent = fmtNum(d.stat?.like || 0);
+    if ($("playerCoinNum")) $("playerCoinNum").textContent = fmtNum(d.stat?.coin || 0);
+    if ($("playerFavNum")) $("playerFavNum").textContent = fmtNum(d.stat?.favorite || 0);
+    $("playerFollowBtn").classList.toggle("following", state.playerFollowing);
+    $("playerFollowBtn").textContent = state.playerFollowing ? "已追番" : "♥ 追番";
+
+    const descText = (d.evaluate || "").trim();
+    const descEl = $("playerDesc");
+    const descToggle = $("playerDescToggle");
+    descEl.textContent = descText || "暂无简介";
+    descEl.classList.add("collapsed");
+    const isLongDesc = descText.length > 90 || descText.split("\n").length > 2;
+    descToggle.classList.toggle("hidden", !isLongDesc);
+    descToggle.textContent = "展开简介";
+
+    const eps = d.episodes || [];
+    setPlayerRelatedTabLabel(`选集 (${eps.length})`);
+    if (!eps.length) {
+      $("playerLoading").classList.add("hidden");
+      $("playerTitle").textContent = d.title || "番剧";
+      $("playerRelatedPanel").innerHTML = `<div class="empty-tip">暂无可播放正片剧集</div>`;
+      return;
+    }
+
+    let targetEp = null;
+    if (epId) targetEp = eps.find((e) => String(e.ep_id) === String(epId));
+    if (!targetEp && d.last_ep_id) targetEp = eps.find((e) => String(e.ep_id) === String(d.last_ep_id));
+    if (!targetEp) targetEp = eps[0];
+
+    const initResume = fromBack || resumeTime > 0 ? resumeTime : (d.last_ep_id && String(targetEp.ep_id) === String(d.last_ep_id) ? Number(d.last_time || 0) : 0);
+    renderAnimeEpisodesPanel(d, targetEp.ep_id);
+    playAnimeEpisode(targetEp, initResume);
+  }
+
+  function renderAnimeEpisodesPanel(seasonData, activeEpId) {
+    const relEl = $("playerRelatedPanel");
+    if (!relEl) return;
+    const seasons = seasonData.seasons || [];
+    const eps = seasonData.episodes || [];
+    const isCompact = eps.length > 24;
+
+    const seasonHtml =
+      seasons.length > 1
+        ? `<div class="anime-season-pills">${seasons
+            .map(
+              (s) =>
+                `<button class="anime-season-pill ${String(s.season_id) === String(seasonData.season_id) ? "active" : ""}" data-sid="${escapeHtml(s.season_id)}">${escapeHtml(s.season_title || "正片")}</button>`
+            )
+            .join("")}</div>`
+        : "";
+
+    const epListHtml = isCompact
+      ? `<div class="anime-ep-grid">${eps
+          .map((ep) => {
+            const isAct = String(ep.ep_id) === String(activeEpId);
+            const tip = ep.show_title || ep.title;
+            return `<button class="anime-ep-cell ${isAct ? "active" : ""}" data-epid="${escapeHtml(ep.ep_id)}" title="${escapeHtml(tip)}">
+              <span>${escapeHtml(ep.title || ep.show_title)}</span>
+              ${ep.badge ? `<em class="anime-ep-tag">${escapeHtml(ep.badge)}</em>` : ""}
+            </button>`;
+          })
+          .join("")}</div>`
+      : `<div class="anime-ep-list">${eps
+          .map((ep) => {
+            const isAct = String(ep.ep_id) === String(activeEpId);
+            return `<div class="anime-ep-row ${isAct ? "active" : ""}" data-epid="${escapeHtml(ep.ep_id)}">
+              <div class="anime-ep-row-num">${escapeHtml(ep.title || "")}</div>
+              <div class="anime-ep-row-main">
+                <div class="anime-ep-row-title">${escapeHtml(ep.long_title || ep.show_title || `第${ep.title}话`)}</div>
+                ${ep.badge ? `<span class="anime-ep-row-badge">${escapeHtml(ep.badge)}</span>` : ""}
+              </div>
+            </div>`;
+          })
+          .join("")}</div>`;
+
+    relEl.innerHTML = `${seasonHtml}${epListHtml}`;
+
+    relEl.querySelectorAll(".anime-season-pill").forEach((btn) => {
+      btn.onclick = () => {
+        if (String(btn.dataset.sid) === String(seasonData.season_id)) return;
+        openAnimePlayer(btn.dataset.sid, "");
+      };
+    });
+
+    relEl.querySelectorAll("[data-epid]").forEach((el) => {
+      el.onclick = () => {
+        const ep = eps.find((item) => String(item.ep_id) === String(el.dataset.epid));
+        if (!ep) return;
+        relEl.querySelectorAll("[data-epid]").forEach((x) => x.classList.remove("active"));
+        el.classList.add("active");
+        playAnimeEpisode(ep, 0);
+      };
+    });
+
+    requestAnimationFrame(() => {
+      const actEl = relEl.querySelector("[data-epid].active");
+      if (actEl) actEl.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    });
+  }
+
+  function playAnimeEpisode(ep, resumeTime = 0) {
+    if (!ep || !state.playerOpen || !state.playerIsAnime) return;
+    playerSession++;
+    const d = state.playerAnimeData;
+    state.playerEpId = String(ep.ep_id || "");
+    state.playerAid = String(ep.aid || "");
+    state.playerBvid = ep.bvid || "";
+    state.playerCid = String(ep.cid || "");
+    const epLabel = ep.show_title || (ep.title ? `第${ep.title}话` : "");
+    state.playerTitle = d ? `${d.title} ${epLabel}`.trim() : epLabel;
+    $("playerTitle").textContent = state.playerTitle;
+    $("playerCommentsPanel").innerHTML = state.playerAid
+      ? '<div class="empty-tip">加载评论中...</div>'
+      : '<div class="empty-tip">评论暂不可用</div>';
+    if (state.playerAid) loadMainComments(state.playerAid);
+    loadMainVideoStream(state.playerAid, state.playerCid, resumeTime, true, state.playerEpId);
+  }
+
+  function tryPlayNextAnimeEpisode() {
+    if (!state.playerOpen || !state.playerIsAnime || !state.playerAnimeData) return false;
+    const eps = state.playerAnimeData.episodes || [];
+    const idx = eps.findIndex((e) => String(e.ep_id) === String(state.playerEpId));
+    if (idx < 0 || idx + 1 >= eps.length) return false;
+    const nextEp = eps[idx + 1];
+    toast(`即将自动播放：${nextEp.show_title || nextEp.title}`);
+    renderAnimeEpisodesPanel(state.playerAnimeData, nextEp.ep_id);
+    playAnimeEpisode(nextEp, 0);
+    return true;
   }
 
   // ------------------------------------------------------------------
@@ -3889,6 +4984,7 @@
   }
 
   function resetSteinState() {
+    steinRequest++;
     clearSteinCountdown();
     stein.active = false;
     stein.aid = "";
@@ -4004,6 +5100,9 @@
   }
 
   async function loadSteinEdge(edgeId, targetCid = "") {
+    const request = ++steinRequest;
+    mainStreamRequest++;
+    mainMetadataRequest++;
     clearSteinCountdown();
     stein.overlayShown = false;
     stein.activeChoices = [];
@@ -4012,10 +5111,13 @@
     const res = await apiGet(
       `/api/stein/edgeinfo?aid=${encodeURIComponent(stein.aid)}&graph_version=${encodeURIComponent(stein.graphVersion)}&edge_id=${encodeURIComponent(edgeId || "")}`
     );
-    if (!state.playerOpen || !stein.active) return;
+    if (request !== steinRequest || !state.playerOpen || !stein.active) return;
     if (res.code !== 0 || !res.data) {
       toast(res.message || "加载互动剧情失败");
-      if (targetCid) loadMainVideoStream(stein.aid, targetCid);
+      if (targetCid) {
+        state.playerCid = targetCid;
+        loadMainVideoStream(stein.aid, targetCid);
+      }
       return;
     }
 
@@ -4201,8 +5303,9 @@
 
   async function loadMainUserStatus(aid, upMid) {
     if (!state.loggedIn) return;
+    const session = playerSession;
     const res = await apiGet(`/api/video/status?aid=${aid}&up_mid=${upMid}`);
-    if (res.code !== 0 || !state.playerOpen || state.playerAid !== aid) return;
+    if (session !== playerSession || res.code !== 0 || !state.playerOpen || state.playerAid !== aid) return;
     const d = res.data;
     $("playerLikeBtn").classList.toggle("liked", Boolean(d.liked));
     $("playerCoinBtn").classList.toggle("liked", (d.coins || 0) > 0);
@@ -4212,21 +5315,34 @@
     $("playerFollowBtn").textContent = state.playerFollowing ? "已关注" : "+ 关注";
   }
 
-  async function loadMainVideoStream(aid, cid, resumeTime = 0, reloadMeta = null) {
+  async function loadMainVideoStream(aid, cid, resumeTime = 0, reloadMeta = null, epId = "") {
+    const activeEpId = epId || (state.playerIsAnime ? state.playerEpId : "");
+    if (playingMain && (String(playingMain.aid) !== String(aid) || String(playingMain.cid) !== String(cid))) {
+      stopMainPlayback();
+    }
+    const request = ++mainStreamRequest;
     $("playerLoading").classList.remove("hidden");
     const shouldReloadMeta = reloadMeta !== null ? Boolean(reloadMeta) : resumeTime === 0;
     if (shouldReloadMeta) {
       if (mainDanmaku) mainDanmaku.clear();
-      loadDanmakuInto(cid, mainDanmaku, $("mainDanmakuCount"));
-      loadSubtitlesFor("main", aid, cid);
+      // A quality-only switch can reuse the same pending subtitles and danmaku.
+      const metadata = ++mainMetadataRequest;
+      const isCurrent = () => metadata === mainMetadataRequest && state.playerOpen;
+      loadDanmakuInto(cid, mainDanmaku, $("mainDanmakuCount"), isCurrent);
+      loadSubtitlesFor("main", aid, cid, isCurrent);
     }
 
-    const res = await apiGet(buildPlayUrl(aid, cid, state.quality));
-    if (!state.playerOpen || state.playerAid !== aid) return;
+    const res = await apiGet(buildPlayUrl(aid, cid, state.quality, "", null, activeEpId));
+    if (request !== mainStreamRequest || !state.playerOpen ||
+        (activeEpId && String(state.playerEpId) !== String(activeEpId)) ||
+        String(state.playerAid) !== String(aid) || String(state.playerCid) !== String(cid)) return;
     if (res.code !== 0 || !res.data?.url) {
       $("playerLoading").classList.add("hidden");
       toast(`视频流加载失败: ${res.message || res.code}`);
       return;
+    }
+    if (res.data.is_preview) {
+      toast("当前为试看模式（大会员可看完整正片）");
     }
     populateQualitySelect($("playerQualitySelect"), res.data);
     populateAudioSelect($("playerAudioSelect"), res.data);
@@ -4234,13 +5350,15 @@
     delete v.dataset.audioRetried;
     v.playbackRate = Number($("playerSpeedSelect").value || 1);
     setMediaSource(v, $("mainAudio"), res.data, resumeTime, true);
+    playingMain = { aid, cid };
     startHistoryHeartbeat(() => {
-      if (!state.playerOpen || !state.playerAid || !state.playerCid) return null;
-      return { aid: state.playerAid, cid: state.playerCid, progress: v.currentTime, paused: v.paused };
+      if (!state.playerOpen || !playingMain) return null;
+      return { aid, cid, progress: v.currentTime || resumeTime, paused: v.paused };
     });
   }
 
   async function loadMainComments(aid, locateComment = null) {
+    const session = playerSession;
     const reqs = [apiGet(`/api/comments?aid=${aid}&sort=2`)];
     if (locateComment && locateComment.rootRpid) {
       reqs.push(
@@ -4250,7 +5368,7 @@
       );
     }
     const [res, locRes] = await Promise.all(reqs);
-    if (!state.playerOpen || state.playerAid !== aid) return;
+    if (session !== playerSession || !state.playerOpen || state.playerAid !== aid) return;
     if (res.code !== 0 && (!locRes || locRes.code !== 0)) {
       $("playerCommentsPanel").innerHTML = `<div class="empty-tip">评论暂不可用</div>`;
       return;
@@ -4274,18 +5392,17 @@
 
   function closePlayer() {
     if (appFullscreenEl === $("mainVideoStage") || document.fullscreenElement) exitAppFullscreen();
+    playerSession++;
     resetSteinState();
-    if (state.playerAid && state.playerCid) {
-      reportHistoryNow(state.playerAid, state.playerCid, $("mainVideo").currentTime || 0);
-    }
-    stopHistoryHeartbeat();
+    stopMainPlayback();
     state.playerOpen = false;
+    state.playerIsAnime = false;
+    state.playerSeasonId = "";
+    state.playerEpId = "";
+    state.playerAnimeData = null;
+    setPlayerRelatedTabLabel("相关推荐");
     state.playerStack = [];
     syncPlayerBackBtn();
-    clearMediaSource($("mainVideo"), $("mainAudio"));
-    if (mainDanmaku) mainDanmaku.clear();
-    subPlayers.main.seq++;
-    clearSubtitleDisplay("main");
     $("mainSubtitlePopover")?.classList.add("hidden");
     $("playerOverlay").classList.add("hidden");
     syncUpscalerUI();
@@ -4348,8 +5465,10 @@
         state.storyList = [];
         state.storyIndex = 0;
         state.storyDisplayId = 1;
+        if (state.view === "feed") activeGridRequest = null;
         state.feedIdx = 0;
         state.feedFlush = 0;
+        state.feedCache = [];
 
         toast("登录成功，已同步你的推荐");
         setTimeout(() => {
@@ -4423,6 +5542,10 @@
     $("logoutBtn").addEventListener("click", async (e) => {
       e.stopPropagation();
       await apiPost("/api/auth/logout");
+      if (state.view === "feed") activeGridRequest = null;
+      state.feedCache = [];
+      state.feedIdx = 0;
+      state.feedFlush = 0;
       await refreshStatus();
       toast("已退出登录");
       if (state.view === "feed") loadFeed(true);
@@ -4542,7 +5665,7 @@
       const curTime = $("mainVideo").currentTime || 0;
       toast(`正在切换画质: ${e.target.selectedOptions[0].textContent}`);
       if (state.playerAid && state.playerCid) {
-        loadMainVideoStream(state.playerAid, state.playerCid, curTime);
+        loadMainVideoStream(state.playerAid, state.playerCid, curTime, false, state.playerIsAnime ? state.playerEpId : "");
       }
     });
 
@@ -4581,7 +5704,7 @@
       const curTime = $("mainVideo").currentTime || 0;
       toast(`正在切换音质: ${e.target.selectedOptions[0]?.textContent || ""}`);
       if (state.playerAid && state.playerCid) {
-        loadMainVideoStream(state.playerAid, state.playerCid, curTime);
+        loadMainVideoStream(state.playerAid, state.playerCid, curTime, false, state.playerIsAnime ? state.playerEpId : "");
       }
     });
 
@@ -4614,6 +5737,7 @@
       if (state.view === "feed") loadFeed(true);
       else if (state.view === "story") switchView("story", { forceReload: true });
       else if (state.view === "live") loadLiveRooms(true);
+      else if (state.view === "anime") loadAnimeCurrentTab(true);
       else if (state.view === "dynamic") loadDynamic(true);
       else if (state.view === "popular") loadPopular(true);
       else if (state.view === "ranking") fetchRanking(state.rankingRid);
@@ -4627,6 +5751,10 @@
     $("loadMoreBtn").addEventListener("click", () => {
       if (state.view === "feed") loadFeed(false);
       else if (state.view === "live") loadLiveRooms(false);
+      else if (state.view === "anime") {
+        if (state.animeTab === "bangumi" || state.animeTab === "guochuang") loadAnimeIndex(false);
+        else if (state.animeTab === "follows") loadAnimeFollows(false);
+      }
       else if (state.view === "dynamic") loadDynamic(false);
       else if (state.view === "popular") loadPopular(false);
       else if (state.view === "favorites") loadFavList(false);
@@ -4652,9 +5780,13 @@
           }
         }
       }
-      if (el.scrollTop + el.clientHeight >= el.scrollHeight - 280) {
+      if (!$("loadMoreWrap").classList.contains("hidden") && el.scrollTop + el.clientHeight >= el.scrollHeight - 280) {
         if (state.view === "feed") loadFeed(false);
         else if (state.view === "live") loadLiveRooms(false);
+        else if (state.view === "anime") {
+          if (state.animeTab === "bangumi" || state.animeTab === "guochuang") loadAnimeIndex(false);
+          else if (state.animeTab === "follows") loadAnimeFollows(false);
+        }
         else if (state.view === "dynamic") loadDynamic(false);
         else if (state.view === "popular") loadPopular(false);
         else if (state.view === "favorites") loadFavList(false);
@@ -4712,6 +5844,16 @@
       const avMatch = q.match(/^av(\d+)$/i);
       if (avMatch) {
         openPlayer(avMatch[1], "", "");
+        return;
+      }
+      const ssMatch = q.match(/(?:^|\/)ss(\d+)/i);
+      if (ssMatch) {
+        openAnimePlayer(ssMatch[1], "");
+        return;
+      }
+      const epMatch = q.match(/(?:^|\/)ep(\d+)/i);
+      if (epMatch) {
+        openAnimePlayer("", epMatch[1]);
         return;
       }
       recordSearchTerm(q);
@@ -4992,7 +6134,10 @@
     $("mainVideo").addEventListener("waiting", () => $("playerLoading").classList.remove("hidden"));
     $("mainVideo").addEventListener("canplay", () => $("playerLoading").classList.add("hidden"));
     $("mainVideo").addEventListener("timeupdate", () => checkSteinTrigger(false));
-    $("mainVideo").addEventListener("ended", () => checkSteinTrigger(true));
+    $("mainVideo").addEventListener("ended", () => {
+      if (state.playerIsAnime && tryPlayNextAnimeEpisode()) return;
+      checkSteinTrigger(true);
+    });
 
     $("mainDanmakuToggle").addEventListener("click", () => {
       state.dm.enabled = !state.dm.enabled;
@@ -5118,6 +6263,22 @@
     $("playerUpAvatar").addEventListener("click", () => openUpSpace(state.playerUpMid));
     $("playerUpInfo").addEventListener("click", () => openUpSpace(state.playerUpMid));
     $("playerFollowBtn").addEventListener("click", async () => {
+      if (state.playerIsAnime && state.playerSeasonId) {
+        const nextFollow = !state.playerFollowing;
+        const res = await apiPost("/api/anime/follow", {
+          season_id: state.playerSeasonId,
+          follow: nextFollow,
+        });
+        if (res.code === 0) {
+          state.playerFollowing = nextFollow;
+          $("playerFollowBtn").classList.toggle("following", state.playerFollowing);
+          $("playerFollowBtn").textContent = state.playerFollowing ? "已追番" : "♥ 追番";
+          toast(state.playerFollowing ? "追番成功" : "已取消追番");
+        } else {
+          toast(res.message || "请先扫码登录");
+        }
+        return;
+      }
       if (!state.playerUpMid) return;
       const act = state.playerFollowing ? 2 : 1;
       const res = await apiPost("/api/relation/modify", { fid: state.playerUpMid, act });
@@ -5240,7 +6401,9 @@
     $("liveFollowBtn").addEventListener("click", async () => {
       if (!state.liveAnchorUid) return;
       const act = state.liveFollowing ? 2 : 1;
+      const session = liveSession;
       const res = await apiPost("/api/relation/modify", { fid: state.liveAnchorUid, act });
+      if (session !== liveSession) return;
       if (res.code === 0) {
         state.liveFollowing = !state.liveFollowing;
         $("liveFollowBtn").classList.toggle("following", state.liveFollowing);
@@ -5254,7 +6417,9 @@
       e.preventDefault();
       const msg = $("liveChatInput").value.trim();
       if (!msg || !state.liveRoomId) return;
+      const session = liveSession;
       const res = await apiPost("/api/live/send", { room_id: state.liveRoomId, msg });
+      if (session !== liveSession) return;
       if (res.code === 0) {
         $("liveChatInput").value = "";
         if (liveDanmaku && state.dm.enabled) liveDanmaku.pushLocal(msg, "#ffffff", 1, true);
@@ -5271,16 +6436,56 @@
     for (const vSlot of storySlots) {
       vSlot.addEventListener("playing", () => {
         if (vSlot !== activeStoryVideo) return;
+        clearStoryResumeWatchdog();
+        if (storyIdleReleaseTimer) {
+          clearTimeout(storyIdleReleaseTimer);
+          storyIdleReleaseTimer = null;
+        }
+        const wasLongPaused = storyPausedAt > 0 && (Date.now() - storyPausedAt) > 90 * 1000;
+        storyPausedAt = 0;
         $("storyLoading").classList.add("hidden");
         $("storyPauseOverlay")?.classList.add("hidden");
         $("storyPlayPauseBtn").textContent = "暂停";
+        syncStoryVinylSpin(true);
+        if (wasLongPaused && state.view === "story") {
+          purgeStaleStoryCaches();
+          preloadUpcomingStories();
+        }
+      });
+      vSlot.addEventListener("play", () => {
+        if (vSlot !== activeStoryVideo || state.view !== "story") return;
+        const pausedDur = storyPausedAt ? (Date.now() - storyPausedAt) : 0;
+        const urlAge = Date.now() - (vSlot._playFetchedAt || 0);
+        // After long pause (> 15 min) or expired URL, if decoder/buffer is cold or missing, refresh stream seamlessly!
+        if ((pausedDur > 15 * 60 * 1000 || urlAge >= STORY_URL_TTL_MS) && vSlot.readyState < 3) {
+          refreshActiveStoryStream(vSlot.currentTime || 0);
+          return;
+        }
+        armStoryResumeWatchdog(vSlot);
       });
       vSlot.addEventListener("pause", () => {
         if (vSlot !== activeStoryVideo) return;
+        clearStoryResumeWatchdog();
+        storyPausedAt = Date.now();
         $("storyPlayPauseBtn").textContent = "播放";
+        syncStoryVinylSpin(false);
         if (state.view === "story" && vSlot.readyState >= 2) {
           $("storyPauseOverlay")?.classList.remove("hidden");
         }
+        // Release standby GPU decoder & MSE buffer after 90s paused idle so long AFK never leaks or stalls
+        if (storyIdleReleaseTimer) clearTimeout(storyIdleReleaseTimer);
+        storyIdleReleaseTimer = setTimeout(() => {
+          storyIdleReleaseTimer = null;
+          if (state.view === "story" && activeStoryVideo && activeStoryVideo.paused) {
+            clearStandbyStoryVideo();
+          }
+        }, 90000);
+      });
+      vSlot.addEventListener("error", () => {
+        if (vSlot !== activeStoryVideo || state.view !== "story") return;
+        if (!vSlot.src && !dashPlayers.has(vSlot)) return;
+        // Native MP4 / GPU surface reset recovery after long pause
+        refreshActiveStoryStream(vSlot.currentTime || 0);
       });
       vSlot.addEventListener("loadedmetadata", () => {
         if (vSlot !== activeStoryVideo) return;
@@ -5399,7 +6604,7 @@
         if (!target || !target.closest) return false;
         return Boolean(
           target.closest(
-            ".phone-top-bar, .dy-bottom-bar, .dy-bottom-controls, .dy-action-rail, .dy-nav-float, .story-settings-popover, .dy-comment-drawer, .phone-drawer-scrim, button, input, select, a"
+            ".phone-top-bar, .dy-bottom-bar, .dy-bottom-controls, .dy-action-rail, .dy-nav-float, .story-settings-popover, .story-music-popover, .dy-music-pill, .dy-comment-drawer, .phone-drawer-scrim, button, input, select, a"
           )
         );
       };
@@ -5510,8 +6715,15 @@
 
     $("storyPlayPauseBtn").addEventListener("click", () => {
       const curV = getStoryVideo();
-      if (curV.paused) curV.play().catch(() => {});
-      else curV.pause();
+      if (curV.paused) {
+        if (!curV.src && !dashPlayers.has(curV)) {
+          refreshActiveStoryStream(curV.currentTime || 0);
+        } else {
+          curV.play().catch(() => refreshActiveStoryStream(curV.currentTime || 0));
+        }
+      } else {
+        curV.pause();
+      }
     });
 
     $("storyProgressWrap").addEventListener("click", (e) => {
@@ -5526,6 +6738,103 @@
       state.storyAutoNext = !state.storyAutoNext;
       getStoryVideo().loop = !state.storyAutoNext;
       $("storyAutoNextBtn").textContent = state.storyAutoNext ? "连播: 开" : "连播: 关";
+    });
+
+    const syncAutoMusicBtn = () => {
+      const btn = $("storyAutoMusicBtn");
+      if (!btn) return;
+      btn.textContent = state.storyAutoMusic ? "识曲: 开" : "识曲: 关";
+      btn.classList.toggle("active-ctrl", state.storyAutoMusic);
+    };
+    syncAutoMusicBtn();
+    $("storyAutoMusicBtn")?.addEventListener("click", () => {
+      state.storyAutoMusic = !state.storyAutoMusic;
+      localStorage.setItem("bili_story_auto_music", state.storyAutoMusic ? "1" : "0");
+      syncAutoMusicBtn();
+      toast(state.storyAutoMusic ? "已开启短视频自动识曲" : "已关闭短视频自动识曲");
+      if (state.storyAutoMusic && state.view === "story") {
+        const cur = state.storyList[state.storyIndex];
+        if (cur) initStoryMusicForItem(cur, storyPreloadCache.get(cur.aid), storyPlaySeq);
+      } else {
+        cancelStoryMusicRecognition();
+      }
+    });
+
+    const toggleStoryMusicPopover = (e) => {
+      e?.stopPropagation();
+      const pop = $("storyMusicPopover");
+      if (!pop) return;
+      const willOpen = pop.classList.contains("hidden");
+      $("storySettingsPopover")?.classList.add("hidden");
+      if (willOpen) {
+        populateStoryMusicPopover();
+        pop.classList.remove("hidden");
+      } else {
+        pop.classList.add("hidden");
+      }
+    };
+    $("storyMusicPill")?.addEventListener("click", toggleStoryMusicPopover);
+    $("storyMusicDiscBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const pop = $("storyMusicPopover");
+      if (!pop) return;
+      // If no music has been recognized yet (and not already scanning), 1-click triggers live recognition at current timestamp!
+      const isScanning = $("storyMusicPill")?.classList.contains("scanning");
+      if (!state.storyMusicCurrent && !isScanning && pop.classList.contains("hidden")) {
+        const cur = state.storyList[state.storyIndex];
+        if (cur) {
+          $("storySettingsPopover")?.classList.add("hidden");
+          pop.classList.remove("hidden");
+          const curV = getStoryVideo();
+          const curSec = curV ? (curV.currentTime || 0) : 0;
+          runStoryMusicRecognition(cur, storyPreloadCache.get(cur.aid), storyPlaySeq, true, curSec);
+          return;
+        }
+      }
+      toggleStoryMusicPopover(e);
+    });
+    $("closeStoryMusicPopBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      $("storyMusicPopover")?.classList.add("hidden");
+    });
+    $("storyMusicCopyBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const cur = state.storyMusicCurrent;
+      if (!cur?.title) return;
+      const txt = cur.artist ? `${cur.title} - ${cur.artist}` : cur.title;
+      copyText(txt, `已复制：${txt}`);
+    });
+    $("storyMusicSearchBtn")?.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const cur = state.storyMusicCurrent;
+      if (!cur?.title) return;
+      $("storyMusicPopover")?.classList.add("hidden");
+      if (state.phoneMode) await exitPhoneStoryMode(true);
+      const q = cur.artist ? `${cur.title} ${cur.artist}` : cur.title;
+      executeSearch(q);
+    });
+    $("storyMusicMvBtn")?.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const cur = state.storyMusicCurrent;
+      if (!cur || (!cur.mv_bvid && !cur.mv_aid)) return;
+      $("storyMusicPopover")?.classList.add("hidden");
+      if (state.phoneMode) await exitPhoneStoryMode(true);
+      openPlayer(cur.mv_aid || "", cur.mv_bvid || "", "", true);
+    });
+    $("storyMusicRetryBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const cur = state.storyList[state.storyIndex];
+      if (!cur) return;
+      const curV = getStoryVideo();
+      const curSec = curV ? (curV.currentTime || 0) : 0;
+      runStoryMusicRecognition(cur, storyPreloadCache.get(cur.aid), storyPlaySeq, true, curSec);
+    });
+    document.addEventListener("click", (e) => {
+      const pop = $("storyMusicPopover");
+      if (!pop || pop.classList.contains("hidden")) return;
+      if (!e.target.closest("#storyMusicPopover") && !e.target.closest("#storyMusicPill") && !e.target.closest("#storyMusicDiscBtn")) {
+        pop.classList.add("hidden");
+      }
     });
 
     $("storySpeedBtn").addEventListener("click", () => {
@@ -6813,6 +8122,10 @@
     const list = commentDraftImages[scope];
     for (const file of Array.from(files || [])) {
       if (!file || !file.type.startsWith("image/")) continue;
+      if (file.size > 20 * 1024 * 1024) {
+        toast("单张图片不能超过 20MB");
+        continue;
+      }
       if (list.length >= 3) {
         toast("单条评论最多上传 3 张图片");
         break;
@@ -6820,7 +8133,16 @@
       const reader = new FileReader();
       const entry = { previewUrl: "", uploading: true, uploaded: null };
       list.push(entry);
+      const isAttached = () => commentDraftImages[scope] === list && list.includes(entry);
+      const fail = (message) => {
+        if (!isAttached()) return;
+        list.splice(list.indexOf(entry), 1);
+        renderCommentDraftImages(scope);
+        toast(message);
+      };
+      reader.onerror = reader.onabort = () => fail("图片读取失败，请重新选择");
       reader.onload = async () => {
+        if (!isAttached()) return;
         const dataUrl = String(reader.result || "");
         entry.previewUrl = dataUrl;
         renderCommentDraftImages(scope);
@@ -6828,17 +8150,17 @@
           data_url: dataUrl,
           filename: file.name || "comment.png",
         });
+        if (!isAttached()) return;
+        if (res.code !== 0 || !res.data?.img_src) return fail(res.message || "图片上传失败");
         entry.uploading = false;
-        if (res.code === 0 && res.data?.img_src) {
-          entry.uploaded = res.data;
-        } else {
-          const i = list.indexOf(entry);
-          if (i >= 0) list.splice(i, 1);
-          toast(res.message || "图片上传失败");
-        }
+        entry.uploaded = res.data;
         renderCommentDraftImages(scope);
       };
-      reader.readAsDataURL(file);
+      try {
+        reader.readAsDataURL(file);
+      } catch {
+        fail("图片读取失败，请重新选择");
+      }
     }
   }
 
@@ -7046,6 +8368,317 @@
     window.addEventListener("blur", closeGlassSelectMenu);
   }
 
+  function initGlassTooltips() {
+    if (document.getElementById("glassTooltip")) return;
+    const tip = document.createElement("div");
+    tip.id = "glassTooltip";
+    tip.className = "glass-tooltip";
+    tip.setAttribute("role", "tooltip");
+    document.body.appendChild(tip);
+
+    let activeEl = null;
+    let showTimer = null;
+
+    const migrateEl = (el) => {
+      if (!el || el.nodeType !== 1 || !el.hasAttribute("title")) return;
+      const val = (el.getAttribute("title") || "").trim();
+      el.removeAttribute("title");
+      if (val) el.dataset.tooltip = val;
+      else delete el.dataset.tooltip;
+    };
+
+    const migrateTree = (root) => {
+      if (!root || root.nodeType !== 1) return;
+      if (root.hasAttribute("title")) migrateEl(root);
+      root.querySelectorAll?.("[title]").forEach(migrateEl);
+    };
+
+    migrateTree(document.body);
+
+    const obs = new MutationObserver((muts) => {
+      for (const m of muts) {
+        if (m.type === "attributes" && m.attributeName === "title") {
+          migrateEl(m.target);
+          if (m.target === activeEl && tip.classList.contains("visible")) {
+            const nextTxt = m.target.dataset.tooltip || "";
+            if (nextTxt) tip.textContent = nextTxt;
+            else hideTip();
+          }
+        } else if (m.type === "childList" && m.addedNodes.length) {
+          m.addedNodes.forEach((n) => {
+            if (n.nodeType === 1) migrateTree(n);
+          });
+        }
+      }
+    });
+    obs.observe(document.body, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["title"],
+    });
+
+    const hideTip = () => {
+      if (showTimer) {
+        clearTimeout(showTimer);
+        showTimer = null;
+      }
+      activeEl = null;
+      tip.classList.remove("visible", "above", "cinema-dark");
+    };
+
+    const positionTip = (el) => {
+      const host = document.fullscreenElement || document.body;
+      if (tip.parentElement !== host) host.appendChild(tip);
+
+      const text = (el?.dataset?.tooltip || "").trim();
+      if (!text || !el.isConnected) {
+        hideTip();
+        return;
+      }
+      tip.textContent = text;
+      const onDarkSurface = Boolean(
+        el.closest(".story-view, .video-stage, .vp-controls, .story-music-popover, .story-settings-popover, .subtitle-popover, .dm-settings-panel")
+      );
+      tip.classList.toggle("cinema-dark", onDarkSurface);
+
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        hideTip();
+        return;
+      }
+
+      tip.style.left = "0px";
+      tip.style.top = "0px";
+      tip.classList.add("visible");
+      const tw = tip.offsetWidth;
+      const th = tip.offsetHeight;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const gap = 8;
+
+      let left = rect.left + rect.width / 2 - tw / 2;
+      left = Math.max(10, Math.min(vw - tw - 10, left));
+
+      let top = rect.bottom + gap;
+      let above = false;
+      if (top + th > vh - 10 && rect.top - gap - th >= 10) {
+        top = rect.top - gap - th;
+        above = true;
+      } else if (top + th > vh - 10) {
+        top = Math.max(10, vh - th - 10);
+      }
+
+      tip.classList.toggle("above", above);
+      tip.style.left = `${Math.round(left)}px`;
+      tip.style.top = `${Math.round(top)}px`;
+    };
+
+    document.addEventListener(
+      "pointerover",
+      (e) => {
+        const rawTarget = e.target;
+        if (!rawTarget || rawTarget.nodeType !== 1) return;
+        // Migrate any just-set title before browser can queue a native tooltip
+        let walk = rawTarget;
+        let found = null;
+        while (walk && walk !== document.body && walk.nodeType === 1) {
+          if (walk.hasAttribute("title")) migrateEl(walk);
+          if (!found && walk.dataset?.tooltip) found = walk;
+          walk = walk.parentElement;
+        }
+        if (!found) {
+          if (activeEl) hideTip();
+          return;
+        }
+        if (found === activeEl) return;
+        hideTip();
+        activeEl = found;
+        showTimer = setTimeout(() => {
+          showTimer = null;
+          if (activeEl === found) positionTip(found);
+        }, 320);
+      },
+      true
+    );
+
+    document.addEventListener(
+      "pointerout",
+      (e) => {
+        if (!activeEl) return;
+        const related = e.relatedTarget;
+        if (related && activeEl.contains(related)) return;
+        hideTip();
+      },
+      true
+    );
+
+    const instantHideEvents = ["pointerdown", "scroll", "wheel", "keydown", "blur"];
+    instantHideEvents.forEach((ev) => {
+      window.addEventListener(ev, hideTip, { capture: true, passive: true });
+    });
+  }
+
+  function initSelectionSearchBar() {
+    if (document.getElementById("selectionSearchBar")) return;
+    const bar = document.createElement("div");
+    bar.id = "selectionSearchBar";
+    bar.className = "selection-search-bar";
+    bar.innerHTML = `
+      <button type="button" class="sel-bar-btn primary" id="selSearchBiliBtn">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.65" y2="16.65"/></svg>
+        <span>B站搜索</span>
+      </button>
+      <span class="sel-bar-sep"></span>
+      <button type="button" class="sel-bar-btn" id="selCopyTextBtn">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2.5"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        <span>复制</span>
+      </button>
+    `;
+    document.body.appendChild(bar);
+
+    let currentText = "";
+    let showTimer = null;
+
+    const hideBar = () => {
+      if (showTimer) {
+        clearTimeout(showTimer);
+        showTimer = null;
+      }
+      currentText = "";
+      bar.classList.remove("visible", "below", "cinema-dark");
+    };
+
+    const isEditableNode = (node) => {
+      const el = node?.nodeType === 1 ? node : node?.parentElement;
+      if (!el || !el.closest) return false;
+      return Boolean(el.closest("input, textarea, [contenteditable='true']"));
+    };
+
+    const showForSelection = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.rangeCount) {
+        hideBar();
+        return;
+      }
+      if (isEditableNode(document.activeElement) || isEditableNode(sel.anchorNode)) {
+        hideBar();
+        return;
+      }
+      const raw = (sel.toString() || "").replace(/\s+/g, " ").trim();
+      if (!raw || raw.length > 240) {
+        hideBar();
+        return;
+      }
+
+      const range = sel.getRangeAt(0);
+      const rect = range.getBoundingClientRect();
+      if (!rect || (rect.width === 0 && rect.height === 0)) {
+        hideBar();
+        return;
+      }
+
+      const anchorEl = sel.anchorNode?.nodeType === 1 ? sel.anchorNode : sel.anchorNode?.parentElement;
+      const onDarkSurface = Boolean(
+        anchorEl?.closest?.(".story-view, .video-stage, .story-music-popover, .story-settings-popover")
+      );
+      const host = document.fullscreenElement || document.body;
+      if (bar.parentElement !== host) host.appendChild(bar);
+
+      currentText = raw;
+      bar.classList.toggle("cinema-dark", onDarkSurface);
+      bar.style.left = "0px";
+      bar.style.top = "0px";
+      bar.classList.add("visible");
+
+      const bw = bar.offsetWidth;
+      const bh = bar.offsetHeight;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const gap = 9;
+
+      let left = rect.left + rect.width / 2 - bw / 2;
+      left = Math.max(10, Math.min(vw - bw - 10, left));
+
+      let top = rect.top - bh - gap;
+      let below = false;
+      if (top < 10) {
+        top = Math.min(vh - bh - 10, rect.bottom + gap);
+        below = true;
+      }
+
+      bar.classList.toggle("below", below);
+      bar.style.left = `${Math.round(left)}px`;
+      bar.style.top = `${Math.round(top)}px`;
+    };
+
+    // Prevent clicking toolbar buttons from clearing selection before click fires
+    bar.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+
+    bar.querySelector("#selSearchBiliBtn").addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const query = (currentText || (window.getSelection()?.toString() || "").replace(/\s+/g, " ").trim()).slice(0, 80);
+      hideBar();
+      try { window.getSelection()?.removeAllRanges(); } catch {}
+      if (!query) return;
+      if (state.phoneMode) await exitPhoneStoryMode(true);
+      if (state.playerOpen) closePlayer();
+      if (state.liveOpen) closeLivePlayer();
+      const input = $("searchInput");
+      if (input) input.value = query;
+      $("searchForm")?.dispatchEvent(new Event("submit", { cancelable: true }));
+    });
+
+    bar.querySelector("#selCopyTextBtn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      const txt = currentText || (window.getSelection()?.toString() || "").trim();
+      hideBar();
+      try { window.getSelection()?.removeAllRanges(); } catch {}
+      if (txt) copyText(txt, "已复制选中文字");
+    });
+
+    document.addEventListener("mouseup", (e) => {
+      if (e.target?.closest?.("#selectionSearchBar")) return;
+      if (showTimer) clearTimeout(showTimer);
+      showTimer = setTimeout(() => {
+        showTimer = null;
+        showForSelection();
+      }, 24);
+    });
+
+    document.addEventListener("keyup", (e) => {
+      if (e.key === "Escape") {
+        hideBar();
+        return;
+      }
+      if (e.shiftKey || e.key === "Shift") {
+        if (showTimer) clearTimeout(showTimer);
+        showTimer = setTimeout(() => {
+          showTimer = null;
+          showForSelection();
+        }, 40);
+      }
+    });
+
+    document.addEventListener("mousedown", (e) => {
+      if (!e.target?.closest?.("#selectionSearchBar")) hideBar();
+    });
+
+    document.addEventListener("selectionchange", () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !(sel.toString() || "").trim()) {
+        hideBar();
+      }
+    });
+
+    ["scroll", "wheel", "blur"].forEach((ev) => {
+      window.addEventListener(ev, hideBar, { capture: true, passive: true });
+    });
+  }
+
   // ------------------------------------------------------------------
   // Bootstrap
   // ------------------------------------------------------------------
@@ -7054,7 +8687,12 @@
     const pingAlive = () => fetch("/api/ping").catch(() => {});
     setInterval(pingAlive, 5000);
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) pingAlive();
+      if (!document.hidden) {
+        pingAlive();
+        if (state.view === "story") {
+          purgeStaleStoryCaches();
+        }
+      }
     });
     window.addEventListener("focus", pingAlive);
     window.addEventListener("beforeunload", () => {
@@ -7063,13 +8701,17 @@
 
     applyTheme();
     initGlassSelects();
+    initGlassTooltips();
+    initSelectionSearchBar();
     initEvents();
     bindUpdateEvents();
     bindMessageEvents();
     await Promise.all([refreshStatus(), detectHardware4k120Codecs()]);
     refreshMsgUnread();
     setInterval(() => refreshMsgUnread(), 60000);
-    loadFeed(true, state.loggedIn ? 1 : 2);
+    if (state.view === "feed" && !activeGridRequest && !state.feedCache.length) {
+      loadFeed(true, state.loggedIn ? 1 : 2);
+    }
     // Automatically prompt QR login on first open when not yet logged in
     if (!state.loggedIn) {
       openLoginModal();

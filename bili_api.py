@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -63,6 +64,21 @@ def sign_params(
     return f"{query}&sign={sign}"
 
 
+# WBI (Web Bilibili Interface) signing. Several Web APIs (e.g. polymer dynamics)
+# return HTTP 412 / code -352 unless the request carries a valid `w_rid` + `wts`
+# signature (and a buvid3/buvid4 cookie pair).
+_WBI_MIXIN_KEY_ENC_TAB = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+]
+
+
+def _wbi_mixin_key(raw: str) -> str:
+    return "".join(raw[i] for i in _WBI_MIXIN_KEY_ENC_TAB if i < len(raw))[:32]
+
+
 class BiliClient:
     def __init__(self, session_path: Path = SESSION_FILE) -> None:
         self.session_path = session_path
@@ -81,6 +97,10 @@ class BiliClient:
         _direct_adapter = HTTPAdapter(pool_connections=12, pool_maxsize=24)
         self._http_direct.mount("https://", _direct_adapter)
         self._http_direct.mount("http://", _direct_adapter)
+        self._wbi_keys: tuple[str, str] = ("", "")
+        self._wbi_keys_ts: float = 0.0
+        self._wbi_lock = threading.Lock()
+        self._buvid_lock = threading.Lock()
         self._load_session()
 
     def _load_session(self) -> None:
@@ -134,6 +154,7 @@ class BiliClient:
         params: dict[str, Any] | None = None,
         method: str = "GET",
         signed: bool = False,
+        use_wbi: bool = False,
         appkey: str = APP_KEY,
         appsec: str = APP_SEC,
         use_web_ua: bool = False,
@@ -141,6 +162,10 @@ class BiliClient:
         timeout: int = 12,
     ) -> dict[str, Any]:
         params = dict(params or {})
+        if use_wbi:
+            # Signed Web requests need a buvid3/buvid4 pair or Bilibili rejects
+            # them with -352/412 even when the WBI signature is correct.
+            self._ensure_buvid_cookies()
         headers = {
             "User-Agent": WEB_UA if use_web_ua else ANDROID_UA,
             "Accept": "application/json, text/plain, */*",
@@ -152,6 +177,8 @@ class BiliClient:
 
         if signed:
             query_str = sign_params(params, appkey=appkey, appsec=appsec)
+        elif use_wbi:
+            query_str = urllib.parse.urlencode(self._wbi_sign_params(params))
         else:
             query_str = urllib.parse.urlencode(
                 {k: str(v) for k, v in params.items() if v is not None}
@@ -168,7 +195,7 @@ class BiliClient:
         last_err: dict[str, Any] = {"code": -1, "message": "请求失败"}
         req_timeout = (min(4.0, float(timeout)), float(timeout))
         for attempt in range(2):
-            sess = self._http if attempt == 0 else self._http
+            sess = self._http if attempt == 0 else self._http_direct
             try:
                 if method.upper() == "POST":
                     resp = sess.post(full_url, data=post_data, headers=headers, timeout=req_timeout)
@@ -206,6 +233,70 @@ class BiliClient:
                     time.sleep(0.2)
                     continue
         return last_err
+
+    def _ensure_buvid_cookies(self) -> None:
+        """Fetch the anonymous buvid3/buvid4 device cookies required by signed Web APIs."""
+        if self.cookies.get("buvid3"):
+            return
+        with self._buvid_lock:
+            if self.cookies.get("buvid3"):
+                return
+            spi = self._request_json(
+                "https://api.bilibili.com/x/frontend/finger/spi",
+                use_web_ua=True,
+                use_cookie=True,
+                timeout=6,
+            )
+            data = (spi.get("data") or {}) if isinstance(spi, dict) else {}
+            b3 = str(data.get("b_3") or "").strip()
+            b4 = str(data.get("b_4") or "").strip()
+            if b3:
+                self.cookies["buvid3"] = b3
+            if b4:
+                self.cookies["buvid4"] = b4
+            if b3 or b4:
+                self.cookies.setdefault("b_nut", str(int(time.time())))
+
+    def _get_wbi_keys(self) -> tuple[str, str]:
+        """Return (mixin_key) for WBI signing, cached for 30 minutes."""
+        now = time.time()
+        if self._wbi_keys[1] and now - self._wbi_keys_ts < 1800:
+            return self._wbi_keys
+        with self._wbi_lock:
+            if self._wbi_keys[1] and time.time() - self._wbi_keys_ts < 1800:
+                return self._wbi_keys
+            res = self._request_json(
+                "https://api.bilibili.com/x/web-interface/nav",
+                use_web_ua=True,
+                use_cookie=True,
+                timeout=8,
+            )
+            data = (res.get("data") or {}) if isinstance(res, dict) else {}
+            wbi_img = data.get("wbi_img") or {}
+
+            def _filename(u: str) -> str:
+                return str(u or "").rsplit("/", 1)[-1].split(".")[0]
+
+            raw = _filename(wbi_img.get("img_url")) + _filename(wbi_img.get("sub_url"))
+            if len(raw) >= 64:
+                self._wbi_keys = (raw, _wbi_mixin_key(raw))
+                self._wbi_keys_ts = time.time()
+            return self._wbi_keys
+
+    def _wbi_sign_params(self, params: dict[str, Any]) -> dict[str, str]:
+        clean = {k: str(v) for k, v in params.items() if v is not None}
+        clean.pop("w_rid", None)
+        clean["wts"] = str(int(time.time()))
+        _, mixin_key = self._get_wbi_keys()
+        if not mixin_key:
+            return clean
+        filtered = {
+            k: "".join(ch for ch in v if ch not in "!'()*")
+            for k, v in sorted(clean.items())
+        }
+        query = urllib.parse.urlencode(filtered)
+        clean["w_rid"] = hashlib.md5((query + mixin_key).encode("utf-8")).hexdigest()
+        return clean
 
     # ------------------------------------------------------------------
     # Authentication (TV/App QR Login -> returns access_key + Web cookies)
@@ -419,6 +510,7 @@ class BiliClient:
         if not cards and first_err:
             return first_err
 
+        self._enrich_pubdates(cards)
         return {
             "code": 0,
             "data": {
@@ -427,6 +519,43 @@ class BiliClient:
                 "personalized": self.is_logged_in,
             },
         }
+
+    def _enrich_pubdates(self, items: list[dict[str, Any]]) -> None:
+        """Batch-fetch video publish timestamps in 1 lightweight API call for lists lacking pubdate."""
+        missing = [
+            it for it in items
+            if it.get("goto") != "live"
+            and not int(it.get("pubdate") or 0)
+            and str(it.get("aid") or "").isdigit()
+        ]
+        if not missing:
+            return
+        # Batch up to 40 at a time
+        for start in range(0, len(missing), 40):
+            chunk = missing[start : start + 40]
+            res_param = ",".join(f"{it['aid']}:2" for it in chunk)
+            try:
+                res = self._request_json(
+                    "https://api.bilibili.com/medialist/gateway/base/resource/infos",
+                    params={"resources": res_param},
+                    use_web_ua=True,
+                    use_cookie=True,
+                    timeout=5,
+                )
+            except Exception:
+                continue
+            if res.get("code") != 0:
+                continue
+            ts_map: dict[str, int] = {}
+            for row in res.get("data") or []:
+                rid = str(row.get("id") or "")
+                pt = int(row.get("pubtime") or row.get("ctime") or 0)
+                if rid and pt > 0:
+                    ts_map[rid] = pt
+            for it in chunk:
+                pt = ts_map.get(str(it["aid"]), 0)
+                if pt > 0:
+                    it["pubdate"] = pt
 
     def dislike_item(
         self,
@@ -521,6 +650,7 @@ class BiliClient:
                     "desc": it.get("desc", ""),
                     "cover": it.get("cover", ""),
                     "duration_sec": int(player_args.get("duration") or 0),
+                    "pubdate": int(it.get("pubdate") or it.get("ctime") or 0),
                     "owner": {
                         "mid": owner.get("mid", args.get("up_id", 0)),
                         "name": owner.get("name", args.get("up_name", "UP主")),
@@ -592,6 +722,7 @@ class BiliClient:
                         "up_name": (r.get("owner") or {}).get("name", ""),
                         "views": (r.get("stat") or {}).get("view", 0),
                         "danmaku": (r.get("stat") or {}).get("danmaku", 0),
+                        "pubdate": int(r.get("pubdate") or r.get("ctime") or 0),
                     }
                 )
 
@@ -701,9 +832,11 @@ class BiliClient:
         prefer_codecs: str = "",
         exclude_codecs: str = "",
         aqn: int = 0,
-        audio_caps: str = "flac",
+        audio_caps: str = "",
+        ep_id: str = "",
     ) -> dict[str, Any]:
-        if not cid:
+        is_pgc = bool(str(ep_id or "").strip())
+        if not cid and not is_pgc:
             detail = self._request_json(
                 "https://api.bilibili.com/x/web-interface/view",
                 params={"aid": str(aid)},
@@ -712,57 +845,95 @@ class BiliClient:
             )
             if detail.get("code") == 0 and detail.get("data"):
                 cid = str(detail["data"].get("cid", ""))
-        if not cid:
+        if not cid and not is_pgc:
             return {"code": -400, "message": "无法获取视频 cid"}
 
         if force_mp4:
-            mp4_res = self._request_json(
-                "https://api.bilibili.com/x/player/playurl",
-                params={
-                    "avid": str(aid),
-                    "cid": str(cid),
-                    "qn": str(min(qn, 80)),
-                    "fnval": "1",
-                    "platform": "html5",
-                    "high_quality": "1",
-                },
-                use_web_ua=True,
-                use_cookie=True,
-            )
-            durl = (mp4_res.get("data") or {}).get("durl") or []
+            if is_pgc:
+                mp4_res = self._request_json(
+                    "https://api.bilibili.com/pgc/player/web/playurl",
+                    params={
+                        "ep_id": str(ep_id),
+                        "cid": str(cid),
+                        "qn": str(min(qn, 80)),
+                        "fnval": "1",
+                    },
+                    use_web_ua=True,
+                    use_cookie=True,
+                )
+                mp4_dd = mp4_res.get("result") or mp4_res.get("data") or {}
+            else:
+                mp4_res = self._request_json(
+                    "https://api.bilibili.com/x/player/playurl",
+                    params={
+                        "avid": str(aid),
+                        "cid": str(cid),
+                        "qn": str(min(qn, 80)),
+                        "fnval": "1",
+                        "platform": "html5",
+                        "high_quality": "1",
+                    },
+                    use_web_ua=True,
+                    use_cookie=True,
+                )
+                mp4_dd = mp4_res.get("data") or {}
+            durl = mp4_dd.get("durl") or []
             if mp4_res.get("code") == 0 and durl and durl[0].get("url"):
-                q_val = int(mp4_res["data"].get("quality", 64) or 64)
+                q_val = int(mp4_dd.get("quality", 64) or 64)
                 return {
                     "code": 0,
                     "data": {
                         "aid": str(aid),
                         "cid": str(cid),
+                        "ep_id": str(ep_id or ""),
                         "quality": q_val,
-                        "accept_quality": mp4_res["data"].get("accept_quality", [q_val]),
-                        "accept_description": mp4_res["data"].get("accept_description", [f"{q_val}P"]),
+                        "accept_quality": mp4_dd.get("accept_quality", [q_val]),
+                        "accept_description": mp4_dd.get("accept_description", [f"{q_val}P"]),
                         "available_qualities": [q_val],
                         "mode": "mp4",
                         "mpd_url": "",
                         "url": durl[0]["url"],
                         "audio_url": "",
+                        "is_preview": bool(mp4_dd.get("is_preview")),
                     },
                 }
             return mp4_res
 
         # 1. Request full DASH (fnval=4048 + fourk=1) for all mobile/PC qualities (up to 4K/8K/HDR/1080P60/1080P+)
-        dash_res = self._request_json(
-            "https://api.bilibili.com/x/player/playurl",
-            params={
-                "avid": str(aid),
-                "cid": str(cid),
+        if is_pgc:
+            pgc_params: dict[str, Any] = {
+                "ep_id": str(ep_id),
                 "qn": str(qn),
                 "fnval": "4048",
                 "fnver": "0",
                 "fourk": "1",
-            },
-            use_web_ua=True,
-            use_cookie=True,
-        )
+            }
+            if cid:
+                pgc_params["cid"] = str(cid)
+            if aid:
+                pgc_params["avid"] = str(aid)
+            dash_res = self._request_json(
+                "https://api.bilibili.com/pgc/player/web/playurl",
+                params=pgc_params,
+                use_web_ua=True,
+                use_cookie=True,
+            )
+            dash_dd = dash_res.get("result") or dash_res.get("data")
+        else:
+            dash_res = self._request_json(
+                "https://api.bilibili.com/x/player/playurl",
+                params={
+                    "avid": str(aid),
+                    "cid": str(cid),
+                    "qn": str(qn),
+                    "fnval": "4048",
+                    "fnver": "0",
+                    "fourk": "1",
+                },
+                use_web_ua=True,
+                use_cookie=True,
+            )
+            dash_dd = dash_res.get("data")
 
         accept_q = []
         accept_desc = []
@@ -807,8 +978,8 @@ class BiliClient:
                 return 60
             return 30
 
-        if dash_res.get("code") == 0 and dash_res.get("data"):
-            dd = dash_res["data"]
+        if dash_res.get("code") == 0 and dash_dd:
+            dd = dash_dd
             accept_q = dd.get("accept_quality") or []
             accept_desc = dd.get("accept_description") or []
             dash = dd.get("dash") or {}
@@ -875,7 +1046,7 @@ class BiliClient:
             if isinstance(flac_obj, dict) and isinstance(flac_obj.get("audio"), dict):
                 fa = dict(flac_obj["audio"])
                 fa["_id"] = int(fa.get("id") or 30251)
-                if "flac" in audio_cap_set or not audio_cap_set:
+                if "flac" in audio_cap_set:
                     audio_pool.append(fa)
 
             dolby_obj = dash.get("dolby")
@@ -942,11 +1113,14 @@ class BiliClient:
         mpd_key = ""
         chosen_codecid = int((chosen_v or {}).get("codecid", 0) or 0)
         chosen_audio_id = int((chosen_a or {}).get("_id") or (chosen_a or {}).get("id") or 0)
-        if chosen_v and chosen_a and dash_video_url and dash_res.get("code") == 0 and dash_res.get("data"):
-            dd = dash_res["data"]
+        if chosen_v and chosen_a and dash_video_url and dash_res.get("code") == 0 and dash_dd:
+            dd = dash_dd
             dash = dd.get("dash") or {}
             dur = float(dash.get("duration") or (dd.get("timelength", 0) / 1000.0) or 60)
-            mpd_key = f"{aid}_{cid}_{dash_actual_qn}_{chosen_codecid}_{chosen_audio_id}"
+            ep_part = f"ep{ep_id}_" if is_pgc else ""
+            ver = getattr(self, "_mpd_ver", 0) + 1
+            self._mpd_ver = ver
+            mpd_key = f"{ep_part}{aid}_{cid}_{dash_actual_qn}_{chosen_codecid}_{chosen_audio_id}_v{ver}"
             self._mpd_cache = getattr(self, "_mpd_cache", {})
             self._dash_tracks = getattr(self, "_dash_tracks", {})
             self._dash_tracks[mpd_key] = (
@@ -961,7 +1135,7 @@ class BiliClient:
             mpd_url = f"/api/mpd?key={urllib.parse.quote(mpd_key)}"
 
         # 2. If guest mode caused DASH to cap at <= 32 while user wants >= 64, try HTML5 progressive MP4 (often gives 720P)
-        if (not self.cookie_header) and qn >= 64 and dash_actual_qn < 64:
+        if (not is_pgc) and (not self.cookie_header) and qn >= 64 and dash_actual_qn < 64:
             mp4_res = self._request_json(
                 "https://api.bilibili.com/x/player/playurl",
                 params={
@@ -1001,6 +1175,8 @@ class BiliClient:
                 "data": {
                     "aid": str(aid),
                     "cid": str(cid),
+                    "ep_id": str(ep_id or ""),
+                    "is_preview": bool((dash_dd or {}).get("is_preview")) if is_pgc else False,
                     "quality": dash_actual_qn,
                     "accept_quality": accept_q,
                     "accept_description": accept_desc,
@@ -1024,7 +1200,13 @@ class BiliClient:
                 },
             }
 
-        # 3. Final fallback: progressive MP4
+        # 3. Keep episode playback on the PGC endpoint, including its preview limits.
+        if is_pgc:
+            if dash_res.get("code") != 0:
+                return dash_res
+            return self.get_play_url(aid=aid, cid=cid, ep_id=ep_id, qn=qn, force_mp4=True)
+
+        # Ordinary video fallback: progressive MP4
         mp4_res = self._request_json(
             "https://api.bilibili.com/x/player/playurl",
             params={
@@ -1160,6 +1342,7 @@ class BiliClient:
                     "danmaku": _fmt_num(stat.get("danmaku", 0)),
                     "duration": _fmt_dur(it.get("duration", 0)),
                     "duration_sec": it.get("duration", 0),
+                    "pubdate": int(it.get("pubdate") or it.get("ctime") or 0),
                     "up_id": owner.get("mid", 0),
                     "up_name": owner.get("name", ""),
                     "tname": it.get("tname", ""),
@@ -1333,6 +1516,7 @@ class BiliClient:
                         "views": _fmt_num(it.get("play", 0)),
                         "danmaku": _fmt_num(it.get("danmaku", 0)),
                         "duration": str(it.get("duration") or ""),
+                        "pubdate": int(it.get("ptime") or it.get("pubdate") or 0),
                         "up_id": it.get("mid", 0),
                         "up_name": str(it.get("author") or ""),
                         "tname": str(it.get("tname") or ""),
@@ -1341,6 +1525,7 @@ class BiliClient:
                         "feedback_reasons": [],
                     }
                 )
+            self._enrich_pubdates(items)
             return {"code": 0, "data": {"items": items}}
 
         # Fallback: Web search API
@@ -1378,6 +1563,7 @@ class BiliClient:
                     "views": _fmt_num(it.get("play", 0)),
                     "danmaku": _fmt_num(it.get("video_review", 0)),
                     "duration": it.get("duration", ""),
+                    "pubdate": int(it.get("pubdate") or 0),
                     "up_id": it.get("mid", 0),
                     "up_name": it.get("author", ""),
                     "tname": it.get("typename", ""),
@@ -1463,6 +1649,7 @@ class BiliClient:
                     "views": _fmt_num(stat.get("view", 0)),
                     "danmaku": _fmt_num(stat.get("danmaku", 0)),
                     "duration": _fmt_dur(it.get("duration", 0)),
+                    "pubdate": int(it.get("pubdate") or it.get("ctime") or 0),
                     "up_id": owner.get("mid", 0),
                     "up_name": owner.get("name", ""),
                     "tname": it.get("tname", ""),
@@ -1526,6 +1713,7 @@ class BiliClient:
                     "feedback_reasons": [],
                 }
             )
+        self._enrich_pubdates(items)
         return {"code": 0, "data": {"items": items}}
 
     # ------------------------------------------------------------------
@@ -1595,6 +1783,7 @@ class BiliClient:
             params=params,
             use_web_ua=True,
             use_cookie=True,
+            use_wbi=True,
             timeout=8,
         )
         if res.get("code") != 0 or not res.get("data"):
@@ -1668,7 +1857,7 @@ class BiliClient:
         if not u.startswith("https://"):
             return {"code": -400, "message": "无效的字幕地址"}
         host = (urllib.parse.urlparse(u).hostname or "").lower()
-        if not (host.endswith("hdslb.com") or host.endswith("bilibili.com")):
+        if not any(host == d or host.endswith("." + d) for d in ("hdslb.com", "bilibili.com", "biliimg.com")):
             return {"code": -403, "message": "不允许的字幕域名"}
 
         cache = getattr(self, "_subtitle_cache", None)
@@ -1784,6 +1973,7 @@ class BiliClient:
                     "feedback_reasons": [],
                 }
             )
+        self._enrich_pubdates(items)
         return {"code": 0, "data": {"items": items}}
 
     # ------------------------------------------------------------------
@@ -1795,12 +1985,23 @@ class BiliClient:
         params: dict[str, Any] = {"type": "video"}
         if offset:
             params["offset"] = offset
-        res = self._request_json(
-            "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all",
-            params=params,
-            use_web_ua=True,
-            use_cookie=True,
-        )
+        # The polymer Web API is WBI-protected; Bilibili occasionally answers a
+        # freshly signed request with an empty `code:0` payload under risk control,
+        # so retry once before showing an empty timeline.
+        res: dict[str, Any] = {"code": -1, "message": "请求失败"}
+        for attempt in range(2):
+            res = self._request_json(
+                "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all",
+                params=params,
+                use_web_ua=True,
+                use_cookie=True,
+                use_wbi=True,
+            )
+            data = res.get("data") or {}
+            if res.get("code") == 0 and (data.get("items") or data.get("has_more")):
+                break
+            if attempt == 0:
+                time.sleep(0.45)
         if res.get("code") != 0:
             return res
         data = res.get("data") or {}
@@ -1829,7 +2030,9 @@ class BiliClient:
                     "up_id": author.get("mid", 0),
                     "up_name": author.get("name", ""),
                     "tname": "",
-                    "rcmd_reason": author.get("pub_time", "最新动态"),
+                    "pubdate": int(author.get("pub_ts") or 0),
+                    "pub_text": str(author.get("pub_time") or ""),
+                    "rcmd_reason": "",
                     "dislike_reasons": [],
                     "feedback_reasons": [],
                 }
@@ -1905,6 +2108,7 @@ class BiliClient:
                     "views": _fmt_num(cnt.get("play", 0)),
                     "danmaku": _fmt_num(cnt.get("danmaku", 0)),
                     "duration": _fmt_dur(it.get("duration", 0)),
+                    "pubdate": int(it.get("pubtime") or it.get("ctime") or 0),
                     "up_id": upper.get("mid", 0),
                     "up_name": upper.get("name", ""),
                     "tname": "",
@@ -2287,6 +2491,7 @@ class BiliClient:
                     "views": _fmt_num(it.get("play", 0)),
                     "danmaku": _fmt_num(it.get("danmaku", 0)),
                     "duration": _fmt_dur(it.get("duration", 0)),
+                    "pubdate": int(it.get("ctime") or it.get("pubdate") or 0),
                     "up_id": mid,
                     "up_name": it.get("author") or up_name or "",
                     "tname": it.get("tname", ""),
@@ -2396,7 +2601,7 @@ class BiliClient:
                     "attention": card.get("attention", 0),
                     "likes": (card.get("likes") or {}).get("like_num", 0),
                     "level": (card.get("level_info") or {}).get("current_level", 0),
-                    "following": bool(card.get("relation", {}).get("is_follow")),
+                    "following": bool((card.get("relation") or {}).get("is_follow")),
                 },
                 "items": items,
                 "total": total,
@@ -2409,12 +2614,23 @@ class BiliClient:
         params: dict[str, Any] = {"host_mid": str(mid)}
         if offset:
             params["offset"] = offset
-        res = self._request_json(
-            "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space",
-            params=params,
-            use_web_ua=True,
-            use_cookie=True,
-        )
+        # WBI signature + buvid cookies are mandatory here; unsigned requests are
+        # rejected with HTTP 412 ("request was banned"). Retry once on empty
+        # `code:0` / risk-control responses for the same reason as the feed above.
+        res: dict[str, Any] = {"code": -1, "message": "请求失败"}
+        for attempt in range(2):
+            res = self._request_json(
+                "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space",
+                params=params,
+                use_web_ua=True,
+                use_cookie=True,
+                use_wbi=True,
+            )
+            data = res.get("data") or {}
+            if res.get("code") == 0 and (data.get("items") or data.get("has_more")):
+                break
+            if attempt == 0:
+                time.sleep(0.45)
         if res.get("code") != 0:
             return res
 
@@ -2773,7 +2989,7 @@ class BiliClient:
         # Game category detector for matching co-streams/unofficial casters accurately
         GAME_KEYWORDS: dict[str, tuple[str, ...]] = {
             "cs": ("cs2", "csgo", "cs:go", "反恐精英", "major", "pgl", "blast", "iem", "esl", "cac", "完美世界"),
-            "lol": ("英雄联盟", "lol", "lpl", "lck", "lec", "lcs", "msi", "德玛西亚杯", "德杯", "解说主持杯", "主持杯", "全球总决赛"),
+            "lol": ("英雄联盟", "lol", "lpl", "lck", "lec", "lcs", "msi", "德玛西亚杯", "德杯", "解说主持杯", "主持杯"),
             "val": ("无畏契约", "valorant", "vct", "瓦罗兰特", "源能"),
             "idv": ("第五人格", "ivl", "coa", "深渊的呼唤"),
             "dota": ("dota2", "dota", "刀塔", "ti", "梦幻联赛"),
@@ -2786,6 +3002,10 @@ class BiliClient:
             "delta": ("三角洲",),
         }
 
+        # Generic terms shared by several titles (e.g. OWCS and LoL both use
+        # "全球总决赛") are only used as a fallback after specific game names.
+        GENERIC_GAME_HINTS: dict[str, str] = {"全球总决赛": "lol"}
+
         def _detect_game(text: str) -> str:
             low = (text or "").lower()
             for gkey, kws in GAME_KEYWORDS.items():
@@ -2795,6 +3015,9 @@ class BiliClient:
                             return gkey
                     elif kw in low:
                         return gkey
+            for kw, gkey in GENERIC_GAME_HINTS.items():
+                if kw in low:
+                    return gkey
             return ""
 
         def _team_in_title(team_name: str, title_low: str) -> bool:
@@ -2848,18 +3071,22 @@ class BiliClient:
                 )
 
                 best_score = 0
+                best_strong = False
                 for sid, items in by_season.items():
                     stitle = str((items[0].get("season") or {}).get("title") or "")
                     stitle_low = stitle.lower()
                     season_game = _detect_game(stitle)
 
                     score = 0
+                    strong = False
                     # Game compatibility
                     if room_game and season_game:
                         if room_game == season_game:
                             score += 4
+                            strong = True
                         else:
-                            score -= 10
+                            # Explicitly incompatible game: never attach this season.
+                            continue
 
                     # Season title distinctive tokens (e.g. major, pgl, 新加坡, 主持杯, 源能, 电竞大师赛)
                     season_tokens = re.findall(r"[a-z]{3,}|[\u4e00-\u9fff]{2,}", stitle_low)
@@ -2870,9 +3097,11 @@ class BiliClient:
                         if tok.isascii():
                             if re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", title_low):
                                 score += 7
+                                strong = True
                                 break
                         elif tok in title_low:
                             score += 7
+                            strong = True
                             break
 
                     # Team names playing near today (±48h) or live in this season
@@ -2885,8 +3114,10 @@ class BiliClient:
                     team_hits = sum(1 for tn in near_teams if _team_in_title(tn, title_low))
                     if team_hits >= 2:
                         score += 14
+                        strong = True
                     elif team_hits == 1:
                         score += 6
+                        strong = True
 
                     if has_event_hint:
                         score += 3
@@ -2895,12 +3126,13 @@ class BiliClient:
                     if any(int(x.get("contest_status") or 0) == 2 for x in items):
                         score += 1
 
-                    if score > best_score:
+                    if score > best_score or (score == best_score and strong and not best_strong):
                         best_score = score
                         best_sid = sid
+                        best_strong = strong
 
                 # Require sufficient confidence so ordinary ranked streams aren't cluttered
-                if best_score >= 7:
+                if best_score >= 7 and best_strong:
                     matched = True
                 else:
                     best_sid = 0
@@ -3524,6 +3756,465 @@ class BiliClient:
             use_web_ua=True,
             use_cookie=True,
         )
+
+    # ------------------------------------------------------------------
+    # Anime / Bangumi & Guochuang (PGC)
+    # ------------------------------------------------------------------
+    def get_anime_index(
+        self,
+        season_type: int = 1,
+        order: int = 3,
+        page: int = 1,
+        is_finish: int = -1,
+        season_status: int = -1,
+        pagesize: int = 24,
+    ) -> dict[str, Any]:
+        st = int(season_type or 1)
+        params: dict[str, Any] = {
+            "season_type": str(st),
+            "st": str(st),
+            "type": "1",
+            "order": str(order),
+            "sort": "0",
+            "page": str(max(1, int(page or 1))),
+            "pagesize": str(max(1, min(30, int(pagesize or 24)))),
+        }
+        if int(is_finish) in (0, 1):
+            params["is_finish"] = str(is_finish)
+        if int(season_status) > 0:
+            params["season_status"] = str(season_status)
+
+        res = self._request_json(
+            "https://api.bilibili.com/pgc/season/index/result",
+            params=params,
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0:
+            return res
+        d = res.get("data") or {}
+        items = []
+        for it in d.get("list") or []:
+            first_ep = it.get("first_ep") or {}
+            items.append(
+                {
+                    "season_id": str(it.get("season_id") or ""),
+                    "media_id": str(it.get("media_id") or ""),
+                    "ep_id": str(first_ep.get("ep_id") or ""),
+                    "title": it.get("title") or "",
+                    "subtitle": it.get("subTitle") or "",
+                    "cover": it.get("cover") or "",
+                    "score": str(it.get("score") or ""),
+                    "index_show": it.get("index_show") or "",
+                    "badge": it.get("badge") or "",
+                    "order_text": it.get("order") or "",
+                    "is_finish": int(it.get("is_finish") or 0),
+                    "season_type": int(it.get("season_type") or st),
+                }
+            )
+        return {
+            "code": 0,
+            "data": {
+                "items": items,
+                "has_next": bool(d.get("has_next")),
+                "total": int(d.get("total") or 0),
+            },
+        }
+
+    def get_anime_timeline(self, types: int = 1) -> dict[str, Any]:
+        # types: 1 = 番剧, 4 = 国创, 0 = 番剧 + 国创合并
+        type_list = [1, 4] if int(types or 0) == 0 else [int(types)]
+        day_map: dict[str, dict[str, Any]] = {}
+        day_order: list[str] = []
+        for t in type_list:
+            res = self._request_json(
+                "https://api.bilibili.com/pgc/web/timeline",
+                params={"types": str(t), "before": "3", "after": "3"},
+                use_web_ua=True,
+                use_cookie=True,
+            )
+            if res.get("code") != 0:
+                if len(type_list) == 1:
+                    return res
+                continue
+            for day in res.get("result") or []:
+                date_key = str(day.get("date") or "")
+                if not date_key:
+                    continue
+                if date_key not in day_map:
+                    day_order.append(date_key)
+                    day_map[date_key] = {
+                        "date": date_key,
+                        "day_of_week": int(day.get("day_of_week") or 1),
+                        "is_today": bool(day.get("is_today")),
+                        "episodes": [],
+                    }
+                for ep in day.get("episodes") or []:
+                    day_map[date_key]["episodes"].append(
+                        {
+                            "season_id": str(ep.get("season_id") or ""),
+                            "ep_id": str(ep.get("episode_id") or ""),
+                            "title": ep.get("title") or "",
+                            "cover": ep.get("cover") or ep.get("square_cover") or "",
+                            "ep_cover": ep.get("ep_cover") or "",
+                            "pub_index": ep.get("pub_index") or "",
+                            "pub_time": ep.get("pub_time") or "",
+                            "pub_ts": int(ep.get("pub_ts") or 0),
+                            "published": bool(ep.get("published")),
+                            "delay": bool(ep.get("delay")),
+                            "delay_reason": ep.get("delay_reason") or "",
+                            "kind": "国创" if t == 4 else "番剧",
+                        }
+                    )
+        days = []
+        for dk in day_order:
+            d_obj = day_map[dk]
+            d_obj["episodes"].sort(key=lambda x: (x.get("pub_time") or "", x.get("title") or ""))
+            days.append(d_obj)
+        return {"code": 0, "data": {"days": days}}
+
+    def get_anime_follows(self, pn: int = 1, ps: int = 24, follow_type: int = 1) -> dict[str, Any]:
+        if not self.mid or not self.cookie_header:
+            return {"code": -101, "message": "请先扫码登录查看我的追番"}
+        res = self._request_json(
+            "https://api.bilibili.com/x/space/bangumi/follow/list",
+            params={
+                "vmid": str(self.mid),
+                "type": str(follow_type),
+                "pn": str(max(1, int(pn or 1))),
+                "ps": str(max(1, min(30, int(ps or 24)))),
+            },
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0:
+            return res
+        d = res.get("data") or {}
+        items = []
+        for it in d.get("list") or []:
+            new_ep = it.get("new_ep") or {}
+            items.append(
+                {
+                    "season_id": str(it.get("season_id") or ""),
+                    "media_id": str(it.get("media_id") or ""),
+                    "ep_id": str(new_ep.get("id") or ""),
+                    "title": it.get("title") or "",
+                    "subtitle": it.get("progress") or it.get("evaluate") or "",
+                    "cover": it.get("cover") or "",
+                    "score": "",
+                    "index_show": new_ep.get("index_show") or (f"全{it.get('total_count')}话" if it.get("total_count") else ""),
+                    "badge": it.get("badge") or "",
+                    "order_text": it.get("progress") or it.get("season_type_name") or "",
+                    "is_finish": int(it.get("is_finish") or 0),
+                    "season_type": int(it.get("season_type") or 1),
+                }
+            )
+        total = int(d.get("total") or 0)
+        has_more = (int(pn) * int(ps)) < total
+        return {"code": 0, "data": {"items": items, "has_next": has_more, "total": total}}
+
+    def get_anime_season(self, season_id: str = "", ep_id: str = "") -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if ep_id:
+            params["ep_id"] = str(ep_id)
+        elif season_id:
+            params["season_id"] = str(season_id)
+        else:
+            return {"code": -400, "message": "缺少 season_id 或 ep_id"}
+
+        res = self._request_json(
+            "https://api.bilibili.com/pgc/view/web/season",
+            params=params,
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0 or not res.get("result"):
+            return res
+        r = res["result"]
+        user_st = r.get("user_status") or {}
+        progress = user_st.get("progress") or {}
+        rating = r.get("rating") or {}
+        stat = r.get("stat") or {}
+        up_info = r.get("up_info") or {}
+
+        episodes = []
+        for ep in r.get("episodes") or []:
+            ep_num = str(ep.get("title") or "")
+            long_t = str(ep.get("long_title") or "")
+            dur_ms = int(ep.get("duration") or 0)
+            episodes.append(
+                {
+                    "ep_id": str(ep.get("id") or ep.get("ep_id") or ""),
+                    "aid": str(ep.get("aid") or ""),
+                    "bvid": ep.get("bvid") or "",
+                    "cid": str(ep.get("cid") or ""),
+                    "title": ep_num,
+                    "long_title": long_t,
+                    "show_title": ep.get("show_title") or (f"第{ep_num}话 {long_t}".strip() if ep_num.isdigit() else f"{ep_num} {long_t}".strip()),
+                    "cover": ep.get("cover") or r.get("cover") or "",
+                    "badge": ep.get("badge") or "",
+                    "duration_sec": dur_ms // 1000 if dur_ms > 1000 else dur_ms,
+                }
+            )
+
+        seasons = [
+            {
+                "season_id": str(s.get("season_id") or ""),
+                "season_title": s.get("season_title") or "",
+                "badge": s.get("badge") or "",
+            }
+            for s in (r.get("seasons") or [])
+            if s.get("season_id")
+        ]
+
+        return {
+            "code": 0,
+            "data": {
+                "season_id": str(r.get("season_id") or ""),
+                "media_id": str(r.get("media_id") or ""),
+                "title": r.get("title") or "",
+                "season_title": r.get("season_title") or "",
+                "cover": r.get("cover") or "",
+                "evaluate": r.get("evaluate") or "",
+                "styles": r.get("styles") or [],
+                "areas": [a.get("name") for a in (r.get("areas") or []) if a.get("name")],
+                "score": rating.get("score") or "",
+                "score_count": rating.get("count") or 0,
+                "stat": {
+                    "view": stat.get("views") or 0,
+                    "danmaku": stat.get("danmakus") or 0,
+                    "coin": stat.get("coins") or 0,
+                    "favorite": stat.get("favorites") or 0,
+                    "like": stat.get("likes") or 0,
+                    "follow_text": stat.get("follow_text") or "",
+                },
+                "followed": bool(user_st.get("follow") == 1),
+                "last_ep_id": str(progress.get("last_ep_id") or ""),
+                "last_time": int(progress.get("last_time") or 0),
+                "new_ep_desc": (r.get("new_ep") or {}).get("desc") or "",
+                "up_info": {
+                    "mid": str(up_info.get("mid") or ""),
+                    "name": up_info.get("uname") or "哔哩哔哩番剧",
+                    "face": up_info.get("avatar") or r.get("square_cover") or r.get("cover") or "",
+                },
+                "seasons": seasons,
+                "episodes": episodes,
+            },
+        }
+
+    def follow_anime(self, season_id: str, follow: bool = True) -> dict[str, Any]:
+        if not self.cookie_header:
+            return {"code": -101, "message": "请先扫码登录再追番"}
+        csrf = self._get_csrf()
+        if not csrf:
+            return {"code": -111, "message": "缺少登录态校验信息，请重新登录"}
+        url = (
+            "https://api.bilibili.com/pgc/web/follow/add"
+            if follow
+            else "https://api.bilibili.com/pgc/web/follow/del"
+        )
+        return self._request_json(
+            url,
+            params={"season_id": str(season_id), "csrf": csrf},
+            method="POST",
+            use_web_ua=True,
+            use_cookie=True,
+        )
+
+    # ------------------------------------------------------------------
+    # Short-Video Music Recognition (Bilibili BGM + Shazam Fingerprint)
+    # ------------------------------------------------------------------
+    def _get_music_cache(self) -> OrderedDict:
+        cache = getattr(self, "_music_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._music_cache = cache
+        return cache
+
+    def _put_music_cache(self, key: str, value: dict[str, Any]) -> None:
+        if not key:
+            return
+        cache = self._get_music_cache()
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > 120:
+            cache.popitem(last=False)
+
+    def get_video_bgm(self, aid: str, cid: str = "") -> dict[str, Any]:
+        aid_s = str(aid or "").strip()
+        cid_s = str(cid or "").strip()
+        if not aid_s:
+            return {"code": -400, "message": "缺少 aid"}
+
+        cache_key = f"{aid_s}_{cid_s}"
+        cached = self._get_music_cache().get(cache_key)
+        if cached and cached.get("found"):
+            return {"code": 0, "data": cached}
+
+        if not cid_s:
+            view = self._request_json(
+                "https://api.bilibili.com/x/web-interface/view",
+                params={"aid": aid_s},
+                use_web_ua=True,
+                use_cookie=True,
+                timeout=8,
+            )
+            if view.get("code") == 0 and view.get("data"):
+                cid_s = str(view["data"].get("cid") or "")
+
+        if not cid_s:
+            return {"code": 0, "data": {"found": False}}
+
+        pv2 = self._request_json(
+            "https://api.bilibili.com/x/player/v2",
+            params={"aid": aid_s, "cid": cid_s},
+            use_web_ua=True,
+            use_cookie=True,
+            timeout=8,
+        )
+        bgm = ((pv2.get("data") or {}).get("bgm_info") or {}) if pv2.get("code") == 0 else {}
+        music_id = str(bgm.get("music_id") or "").strip()
+        raw_title = str(bgm.get("music_title") or "").strip()
+        jump_url = str(bgm.get("jump_url") or "").strip()
+
+        if not music_id and not raw_title:
+            return {"code": 0, "data": {"found": False}}
+
+        # Clean Bilibili prefix like "发现《Song Name》"
+        clean_title = re.sub(r"^发现[《「『](.+)[》」』]$", r"\1", raw_title).strip() or raw_title
+        info: dict[str, Any] = {
+            "found": True,
+            "source": "bilibili",
+            "music_id": music_id,
+            "title": clean_title,
+            "artist": "",
+            "album": "",
+            "cover": "",
+            "mv_aid": "",
+            "mv_bvid": "",
+            "jump_url": jump_url,
+            "listen_pv": 0,
+            "music_relation": 0,
+        }
+
+        if music_id:
+            det = self._request_json(
+                "https://api.bilibili.com/x/copyright-music-publicity/bgm/detail",
+                params={"music_id": music_id},
+                use_web_ua=True,
+                use_cookie=True,
+                timeout=8,
+            )
+            if det.get("code") == 0 and det.get("data"):
+                dd = det["data"]
+                info["title"] = str(dd.get("music_title") or info["title"]).strip()
+                info["artist"] = str(dd.get("origin_artist") or dd.get("origin_artist_list") or "").strip()
+                info["album"] = str(dd.get("album") or "").strip()
+                info["cover"] = str(dd.get("mv_cover") or "").strip()
+                mv_aid = dd.get("mv_aid") or 0
+                info["mv_aid"] = str(mv_aid) if mv_aid else ""
+                info["mv_bvid"] = str(dd.get("mv_bvid") or "").strip()
+                info["listen_pv"] = int(dd.get("listen_pv") or 0)
+                info["music_relation"] = int(dd.get("music_relation") or 0)
+
+        self._put_music_cache(f"{aid_s}_{cid_s}", info)
+        return {"code": 0, "data": info}
+
+    def recognize_music_shazam(
+        self,
+        signature_uri: str,
+        sample_ms: int = 5000,
+        aid: str = "",
+        cid: str = "",
+    ) -> dict[str, Any]:
+        sig = str(signature_uri or "").strip()
+        if not sig.startswith("data:audio/vnd.shazam.sig;base64,"):
+            return {"code": -400, "message": "无效的音频声纹数据"}
+
+        now_ms = int(time.time() * 1000)
+        url = (
+            "https://amp.shazam.com/discovery/v5/zh-CN/CN/iphone/-/tag/"
+            f"{str(uuid.uuid4()).upper()}/{str(uuid.uuid4()).upper()}"
+        )
+        payload = {
+            "geolocation": {"altitude": 300, "latitude": 39.9, "longitude": 116.4},
+            "signature": {
+                "samplems": max(1500, min(15000, int(sample_ms or 5000))),
+                "timestamp": now_ms,
+                "uri": sig,
+            },
+            "timestamp": now_ms,
+            "timezone": "Asia/Shanghai",
+        }
+        headers = {
+            "User-Agent": "Shazam/15.20.0 (iPhone; iOS 17.4; Scale/3.00)",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        }
+        params = {
+            "sync": "true",
+            "webv3": "true",
+            "sampling": "true",
+            "connected": "",
+            "shazamapiversion": "v3",
+            "sharehub": "true",
+            "video": "v3",
+        }
+        try:
+            r = self._http.post(
+                url, params=params, json=payload, headers=headers, timeout=12
+            )
+            data = r.json()
+        except requests.exceptions.ProxyError:
+            try:
+                r = self._http_direct.post(
+                    url, params=params, json=payload, headers=headers, timeout=12
+                )
+                data = r.json()
+            except Exception as exc:
+                return {"code": -502, "message": f"识曲服务连接失败: {exc}"}
+        except Exception as exc:
+            return {"code": -502, "message": f"识曲服务请求失败: {exc}"}
+
+        track = data.get("track")
+        if not isinstance(track, dict) or not track.get("title"):
+            return {"code": 0, "data": {"found": False}}
+
+        images = track.get("images") or {}
+        cover = str(images.get("coverarthq") or images.get("coverart") or "").strip()
+        album = ""
+        lyrics_preview = ""
+        for sec in track.get("sections") or []:
+            if not isinstance(sec, dict):
+                continue
+            if sec.get("type") == "SONG":
+                for m in sec.get("metadata") or []:
+                    if isinstance(m, dict) and m.get("title") in ("专辑", "Album"):
+                        album = str(m.get("text") or "").strip()
+            elif sec.get("type") == "LYRICS" and not lyrics_preview:
+                lines = [str(x).strip() for x in (sec.get("text") or []) if str(x).strip()]
+                if lines:
+                    lyrics_preview = " / ".join(lines[:3])
+
+        genre = str((track.get("genres") or {}).get("primary") or "").strip()
+        info = {
+            "found": True,
+            "source": "shazam",
+            "track_id": str(track.get("key") or ""),
+            "title": str(track.get("title") or "").strip(),
+            "artist": str(track.get("subtitle") or "").strip(),
+            "album": album,
+            "genre": genre,
+            "cover": cover,
+            "jump_url": str(track.get("url") or "").strip(),
+            "lyrics_preview": lyrics_preview,
+            "mv_aid": "",
+            "mv_bvid": "",
+        }
+        if aid and cid:
+            self._put_music_cache(f"{aid}_{cid}", info)
+        return {"code": 0, "data": info}
 
     def get_mpd(self, key: str) -> str:
         cache = getattr(self, "_mpd_cache", {})
