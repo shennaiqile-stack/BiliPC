@@ -39,7 +39,7 @@ ROOT_DIR = DATA_DIR
 STATIC_DIR = BUNDLE_DIR / "static"
 CUSTOM_BG_GLOB = "custom_bg.*"
 
-APP_VERSION = "1.0.9"
+APP_VERSION = "1.0.10"
 GITHUB_REPO = "shennaiqile-stack/BiliPC"
 ALLOWED_UPDATE_HOSTS = (
     "github.com",

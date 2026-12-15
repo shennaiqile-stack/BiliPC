@@ -107,6 +107,12 @@
           </span>
           <span class="nav-label">历史记录</span>
         </button>
+        <button class="nav-item" data-view="settings">
+          <span class="nav-ico">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </span>
+          <span class="nav-label">设置</span>
+        </button>
       </nav>
 
       <div class="sidebar-footer">
@@ -121,14 +127,10 @@
           </button>
         </div>
 
-        <div class="sidebar-actions">
-          <button class="ghost-btn" id="themeToggleBtn" title="切换深浅色主题">深色外观</button>
-          <button class="ghost-btn" id="bgSettingsBtn" title="自定义主页背景">背景</button>
-        </div>
         <button class="sidebar-version-btn" id="checkUpdateBtn" title="检查 GitHub 新版本">
           <span class="ver-left">
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span id="appVersionLabel">v1.0.9</span>
+            <span id="appVersionLabel">v1.0.10</span>
           </span>
           <span class="ver-right">
             <span id="updateStatusText">检查更新</span>
@@ -176,6 +178,14 @@
           <div class="space-banner hidden" id="spaceBanner"></div>
         </div>
 
+        <div class="feed-pull-refresh" id="feedPullRefresh" aria-hidden="true">
+          <div class="feed-pull-pill">
+            <svg class="feed-pull-arrow" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>
+            <span class="feed-pull-spinner"></span>
+            <span class="feed-pull-text" id="feedPullText">下拉刷新推荐</span>
+          </div>
+        </div>
+
         <div class="video-grid" id="videoGrid"></div>
         <div class="load-more-wrap" id="loadMoreWrap">
           <button class="secondary-btn" id="loadMoreBtn">加载更多</button>
@@ -217,6 +227,293 @@
 
         <!-- 通知流（回复 / @ / 赞 / 系统通知） -->
         <div class="msg-feed-list hidden" id="msgFeedList"></div>
+      </main>
+
+      <!-- 视图 D：统一设置页 -->
+      <main class="content-scroll settings-view hidden" id="settingsView">
+        <div class="settings-container">
+          <!-- 外观与显示 -->
+          <section class="settings-section">
+            <div class="settings-section-title">外观与显示</div>
+            <div class="settings-card">
+              <div class="settings-row">
+                <div class="settings-info">
+                  <div class="settings-label">外观主题</div>
+                  <div class="settings-desc">切换深色或浅色液态玻璃外观</div>
+                </div>
+                <div class="settings-control">
+                  <div class="settings-seg" id="setThemeSeg">
+                    <button type="button" class="settings-seg-btn" data-theme-val="dark">深色外观</button>
+                    <button type="button" class="settings-seg-btn" data-theme-val="light">浅色外观</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-row col-layout">
+                <div class="settings-row-top">
+                  <div class="settings-info">
+                    <div class="settings-label">界面字体大小</div>
+                    <div class="settings-desc">全局缩放视频标题、评论区、侧边栏与消息文本大小，不影响视频画面</div>
+                  </div>
+                  <div class="settings-control">
+                    <span class="settings-val-pill" id="setFontScaleVal">110%</span>
+                    <button type="button" class="ghost-btn" id="setFontScaleResetBtn">重置</button>
+                  </div>
+                </div>
+                <div class="settings-slider-bar">
+                  <input type="range" class="settings-slider" id="setFontScaleRange" min="90" max="145" step="1" value="110" />
+                  <div class="settings-preset-row" id="setFontPresets">
+                    <button type="button" class="settings-preset-btn" data-scale="95">紧凑</button>
+                    <button type="button" class="settings-preset-btn" data-scale="110">标准</button>
+                    <button type="button" class="settings-preset-btn" data-scale="120">舒适</button>
+                    <button type="button" class="settings-preset-btn" data-scale="130">大号</button>
+                    <button type="button" class="settings-preset-btn" data-scale="140">超大</button>
+                  </div>
+                </div>
+                <div class="settings-font-preview">
+                  <div class="settings-font-preview-title">预览：BiliPC 桌面端界面文字清晰度与排版效果</div>
+                  <div class="settings-font-preview-sub">UP主名称 · 12.8万播放 · 评论与导航字号同步缩放</div>
+                </div>
+              </div>
+
+              <div class="settings-row col-layout">
+                <div class="settings-row-top">
+                  <div class="settings-info">
+                    <div class="settings-label">首页文字对比度自动调节</div>
+                    <div class="settings-desc">自动采样主页背景壁纸亮度与复杂度，动态增强首页标题、元数据与卡片可读性</div>
+                  </div>
+                  <button type="button" class="settings-switch" id="setAutoContrastSwitch" aria-label="首页文字对比度自动调节"></button>
+                </div>
+                <div class="settings-contrast-badge" id="setAutoContrastStatus">正在检测当前对比度...</div>
+              </div>
+
+              <div class="settings-row col-layout">
+                <div class="settings-row-top">
+                  <div class="settings-info">
+                    <div class="settings-label">自定义主页背景</div>
+                    <div class="settings-desc">上传本地图片作为液态玻璃背景，并实时调节透明度与毛玻璃模糊度</div>
+                  </div>
+                  <div class="settings-control">
+                    <button type="button" class="primary-btn" id="setBgUploadBtn">上传壁纸</button>
+                    <button type="button" class="ghost-btn" id="setBgModalBtn">预设与高级</button>
+                    <button type="button" class="ghost-btn" id="setBgClearBtn">恢复默认</button>
+                  </div>
+                </div>
+                <div class="settings-bg-sliders">
+                  <div class="settings-mini-slider">
+                    <div class="settings-mini-slider-head">
+                      <span>背景遮罩强度</span>
+                      <span id="setBgDimVal">45%</span>
+                    </div>
+                    <input type="range" class="settings-slider" id="setBgDimRange" min="0" max="90" step="1" value="45" />
+                  </div>
+                  <div class="settings-mini-slider">
+                    <div class="settings-mini-slider-head">
+                      <span>背景模糊度</span>
+                      <span id="setBgBlurVal">8px</span>
+                    </div>
+                    <input type="range" class="settings-slider" id="setBgBlurRange" min="0" max="32" step="1" value="8" />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 播放与画质 -->
+          <section class="settings-section">
+            <div class="settings-section-title">播放与画质</div>
+            <div class="settings-card">
+              <div class="settings-row">
+                <div class="settings-info">
+                  <div class="settings-label">默认视频清晰度</div>
+                  <div class="settings-desc">优先请求的最高分辨率（大会员清晰度需已登录对应账号）</div>
+                </div>
+                <select class="select-pill settings-select" id="setQualitySelect">
+                  <option value="127">8K 超高清</option>
+                  <option value="126">杜比视界</option>
+                  <option value="120">4K 超清 (最高120帧)</option>
+                  <option value="116">1080P 60帧</option>
+                  <option value="112">1080P 高码率</option>
+                  <option value="80">1080P 高清</option>
+                  <option value="64">720P 高清</option>
+                  <option value="32">480P 清晰</option>
+                  <option value="16">360P 流畅</option>
+                </select>
+              </div>
+
+              <div class="settings-row">
+                <div class="settings-info">
+                  <div class="settings-label">默认音质</div>
+                  <div class="settings-desc">支持 Hi-Res 无损、杜比全景声与高品质音频自动优选</div>
+                </div>
+                <select class="select-pill settings-select" id="setAudioSelect">
+                  <option value="0">自动最高 (Hi-Res / 杜比)</option>
+                  <option value="30251">Hi-Res 无损</option>
+                  <option value="30250">杜比全景声</option>
+                  <option value="30280">192K 高品质</option>
+                  <option value="30232">132K 标准</option>
+                  <option value="30216">64K 流畅</option>
+                </select>
+              </div>
+
+              <div class="settings-row">
+                <div class="settings-info">
+                  <div class="settings-label">AI 实时超分 (WebGL2)</div>
+                  <div class="settings-desc">GPU 实时锐化与动漫线条重建，可在任意播放器内随时切换</div>
+                </div>
+                <select class="select-pill settings-select" id="setUpscaleSelect">
+                  <option value="off">关闭</option>
+                  <option value="cas_std">标准超分</option>
+                  <option value="cas_high">强力超清</option>
+                  <option value="anime">动漫线条重建</option>
+                </select>
+              </div>
+
+              <div class="settings-row">
+                <div class="settings-info">
+                  <div class="settings-label">默认开启多语字幕</div>
+                  <div class="settings-desc">视频包含官方/AI 字幕时自动加载显示</div>
+                </div>
+                <button type="button" class="settings-switch" id="setSubEnabledSwitch" aria-label="默认开启多语字幕"></button>
+              </div>
+
+              <div class="settings-row">
+                <div class="settings-info">
+                  <div class="settings-label">字幕字号与底框</div>
+                  <div class="settings-desc">调整播放器与短视频字幕大小及半透明背景</div>
+                </div>
+                <div class="settings-control">
+                  <div class="settings-seg" id="setSubSizeSeg">
+                    <button type="button" class="settings-seg-btn" data-sub-size="sm">小</button>
+                    <button type="button" class="settings-seg-btn" data-sub-size="md">中</button>
+                    <button type="button" class="settings-seg-btn" data-sub-size="lg">大</button>
+                  </div>
+                  <button type="button" class="settings-switch" id="setSubBgSwitch" title="字幕半透明底框" aria-label="字幕半透明底框"></button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 弹幕设置 -->
+          <section class="settings-section">
+            <div class="settings-section-title">弹幕偏好</div>
+            <div class="settings-card">
+              <div class="settings-row">
+                <div class="settings-info">
+                  <div class="settings-label">默认开启弹幕</div>
+                  <div class="settings-desc">控制横屏视频、短视频与直播间默认弹幕状态（快捷键 D）</div>
+                </div>
+                <button type="button" class="settings-switch" id="setDmEnabledSwitch" aria-label="默认开启弹幕"></button>
+              </div>
+
+              <div class="settings-dm-grid">
+                <div class="settings-mini-slider">
+                  <div class="settings-mini-slider-head">
+                    <span>弹幕字号缩放</span>
+                    <span id="setDmSizeVal">100%</span>
+                  </div>
+                  <input type="range" class="settings-slider" id="setDmSizeRange" min="65" max="140" step="5" value="100" />
+                </div>
+                <div class="settings-mini-slider">
+                  <div class="settings-mini-slider-head">
+                    <span>弹幕不透明度</span>
+                    <span id="setDmOpacityVal">88%</span>
+                  </div>
+                  <input type="range" class="settings-slider" id="setDmOpacityRange" min="20" max="100" step="5" value="88" />
+                </div>
+                <div class="settings-mini-slider">
+                  <div class="settings-mini-slider-head">
+                    <span>显示区域</span>
+                  </div>
+                  <select class="select-pill settings-select" id="setDmAreaSelect" style="min-width:0;width:100%;">
+                    <option value="0.25">顶部 1/4 屏</option>
+                    <option value="0.5">上半屏 (1/2)</option>
+                    <option value="0.75">3/4 屏</option>
+                    <option value="1">全屏显示</option>
+                  </select>
+                </div>
+                <div class="settings-mini-slider">
+                  <div class="settings-mini-slider-head">
+                    <span>弹幕速度</span>
+                  </div>
+                  <select class="select-pill settings-select" id="setDmSpeedSelect" style="min-width:0;width:100%;">
+                    <option value="75">较慢</option>
+                    <option value="100">标准</option>
+                    <option value="130">较快</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="settings-row">
+                <div class="settings-info">
+                  <div class="settings-label">屏蔽彩色弹幕</div>
+                  <div class="settings-desc">将彩色弹幕统一显示为纯净白色，减少画面视觉干扰</div>
+                </div>
+                <button type="button" class="settings-switch" id="setDmBlockColorSwitch" aria-label="屏蔽彩色弹幕"></button>
+              </div>
+            </div>
+          </section>
+
+          <!-- 短视频与交互 -->
+          <section class="settings-section">
+            <div class="settings-section-title">短视频与交互</div>
+            <div class="settings-card">
+              <div class="settings-row">
+                <div class="settings-info">
+                  <div class="settings-label">短视频播完自动连播下一条</div>
+                  <div class="settings-desc">开启后自动下滑到下一条，关闭则单条循环播放</div>
+                </div>
+                <button type="button" class="settings-switch" id="setStoryAutoNextSwitch" aria-label="短视频自动连播"></button>
+              </div>
+
+              <div class="settings-row">
+                <div class="settings-info">
+                  <div class="settings-label">短视频自动识别背景音乐</div>
+                  <div class="settings-desc">结合 B 站曲库与声纹引擎自动识别当前视频 BGM</div>
+                </div>
+                <button type="button" class="settings-switch" id="setStoryAutoMusicSwitch" aria-label="短视频自动识别音乐"></button>
+              </div>
+
+              <div class="settings-row">
+                <div class="settings-info">
+                  <div class="settings-label">小屏短视频窗口置顶</div>
+                  <div class="settings-desc">进入手机小屏模式时默认置顶窗口，方便边工作边刷视频</div>
+                </div>
+                <button type="button" class="settings-switch" id="setPhoneTopmostSwitch" aria-label="小屏模式置顶"></button>
+              </div>
+            </div>
+          </section>
+
+          <!-- 数据与关于 -->
+          <section class="settings-section">
+            <div class="settings-section-title">数据与关于</div>
+            <div class="settings-card">
+              <div class="settings-row">
+                <div class="settings-info">
+                  <div class="settings-label">搜索历史记录</div>
+                  <div class="settings-desc" id="setSearchHistDesc">管理本地保存的搜索历史词条</div>
+                </div>
+                <button type="button" class="ghost-btn" id="setClearSearchHistBtn">清空搜索历史</button>
+              </div>
+
+              <div class="settings-row">
+                <div class="settings-info">
+                  <div class="settings-label">版本与更新</div>
+                  <div class="settings-desc" id="setVersionDesc">当前版本 v1.0.10</div>
+                </div>
+                <button type="button" class="ghost-btn" id="setCheckUpdateBtn">检查更新</button>
+              </div>
+
+              <div class="settings-row">
+                <div class="settings-info">
+                  <div class="settings-label">恢复默认设置</div>
+                  <div class="settings-desc">重置外观、字号、对比度、画质、弹幕与字幕等本地偏好（不会退出登录）</div>
+                </div>
+                <button type="button" class="settings-danger-btn" id="setResetAllBtn">恢复默认</button>
+              </div>
+            </div>
+          </section>
+        </div>
       </main>
 
       <!-- 视图 B：抖音 PC 风格沉浸式短视频剧场 -->
@@ -264,6 +561,16 @@
               ></video>
               <video
                 id="storyVideoAlt"
+                class="story-video-standby"
+                playsinline
+                loop
+                preload="auto"
+                muted
+                disablepictureinpicture
+                controlsList="nodownload nofullscreen noremoteplayback"
+              ></video>
+              <video
+                id="storyVideoPrev"
                 class="story-video-standby"
                 playsinline
                 loop

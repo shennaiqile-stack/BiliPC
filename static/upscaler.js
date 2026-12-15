@@ -152,6 +152,7 @@
       this.video = video;
       this.mode = "off";
       this.split = false;
+      this.suspended = false;
       this.rafId = null;
       this.rvfcId = null;
       this.lastVW = 0;
@@ -160,19 +161,59 @@
       this.program = null;
       this.texture = null;
       this.supported = false;
+      this._ro = null;
 
       this._initGL();
       window.addEventListener("resize", () => this.resize());
+      this._observeParent();
+    }
+
+    _observeParent() {
+      if (this._ro) {
+        try { this._ro.disconnect(); } catch {}
+        this._ro = null;
+      }
+      const parent = this.video?.parentElement;
+      if (parent && typeof ResizeObserver === "function") {
+        this._ro = new ResizeObserver(() => {
+          if (this.mode !== "off" && !this.suspended) {
+            this.resize(true);
+          }
+        });
+        this._ro.observe(parent);
+      }
+    }
+
+    setSuspended(flag) {
+      const next = Boolean(flag);
+      if (next === this.suspended) return;
+      this.suspended = next;
+      if (this.suspended) {
+        this._cancelLoop();
+        this.canvas.classList.add("hidden");
+        return;
+      }
+      if (!this.supported || this.mode === "off") return;
+      this.lastVW = 0;
+      this.lastVH = 0;
+      this.resize(true);
+      if (!this.rafId && !this.rvfcId) this._loop();
     }
 
     setVideo(newVideo) {
-      if (!newVideo || newVideo === this.video) return;
+      if (!newVideo) return;
+      const changed = newVideo !== this.video;
       this._cancelLoop();
       this.video = newVideo;
+      if (changed) this._observeParent();
       this.lastVW = 0;
       this.lastVH = 0;
-      this.resize();
-      if (this.supported && this.mode !== "off") this._loop();
+      if (!this.supported || this.mode === "off" || this.suspended) {
+        this.canvas.classList.add("hidden");
+        return;
+      }
+      this.resize(true);
+      if (!this.rafId && !this.rvfcId) this._loop();
     }
 
     _initGL() {
@@ -248,7 +289,7 @@
     setMode(mode, split = this.split) {
       this.mode = mode || "off";
       this.split = Boolean(split);
-      if (!this.supported || this.mode === "off") {
+      if (!this.supported || this.mode === "off" || this.suspended) {
         this.canvas.classList.add("hidden");
         this._cancelLoop();
         return;
@@ -258,29 +299,41 @@
       }
       this.lastVW = 0;
       this.lastVH = 0;
-      this.resize();
+      this.resize(true);
       if (!this.rafId && !this.rvfcId) this._loop();
     }
 
-    resize() {
-      if (!this.gl || this.mode === "off") return;
-      const parent = this.video.parentElement;
+    resize(redrawNow = false) {
+      if (!this.gl || this.mode === "off" || this.suspended) return;
+      const parent = this.video?.parentElement;
       if (!parent) return;
       const vw = this.video.videoWidth;
       const vh = this.video.videoHeight;
-      if (!vw || !vh) return;
+      if (!vw || !vh) {
+        this.canvas.classList.add("hidden");
+        return;
+      }
 
       const rect = parent.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
 
       const videoAspect = vw / vh;
       const boxAspect = rect.width / rect.height;
+      const objFit = (window.getComputedStyle?.(this.video)?.objectFit || "contain").toLowerCase();
       let drawW = rect.width;
       let drawH = rect.height;
-      if (videoAspect > boxAspect) {
-        drawH = rect.width / videoAspect;
+      if (objFit === "cover") {
+        if (videoAspect > boxAspect) {
+          drawW = rect.height * videoAspect;
+        } else {
+          drawH = rect.width / videoAspect;
+        }
       } else {
-        drawW = rect.height * videoAspect;
+        if (videoAspect > boxAspect) {
+          drawH = rect.width / videoAspect;
+        } else {
+          drawW = rect.height * videoAspect;
+        }
       }
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -289,23 +342,32 @@
 
       this.canvas.style.width = `${drawW}px`;
       this.canvas.style.height = `${drawH}px`;
+      let bufferReset = false;
       if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
         this.canvas.width = targetW;
         this.canvas.height = targetH;
+        bufferReset = true;
       }
       this.gl.viewport(0, 0, targetW, targetH);
+      if ((bufferReset || redrawNow) && this.video.readyState >= 2) {
+        this._drawFrame(true);
+      }
     }
 
-    _drawFrame() {
-      const v = this.video;
-      if (v.readyState < 2 || !v.videoWidth || !v.videoHeight) {
+    _drawFrame(fromResize = false) {
+      if (this.mode === "off" || this.suspended) {
         this.canvas.classList.add("hidden");
         return;
       }
-      if (v.videoWidth !== this.lastVW || v.videoHeight !== this.lastVH) {
+      const v = this.video;
+      if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) {
+        this.canvas.classList.add("hidden");
+        return;
+      }
+      if (!fromResize && (v.videoWidth !== this.lastVW || v.videoHeight !== this.lastVH)) {
         this.lastVW = v.videoWidth;
         this.lastVH = v.videoHeight;
-        this.resize();
+        this.resize(false);
       }
 
       const gl = this.gl;
@@ -328,11 +390,12 @@
     }
 
     _loop() {
+      if (this.mode === "off" || this.suspended) return;
       const v = this.video;
       if (v && typeof v.requestVideoFrameCallback === "function") {
         const onFrame = () => {
           this.rvfcId = null;
-          if (this.mode === "off" || this.video !== v) return;
+          if (this.mode === "off" || this.suspended || this.video !== v) return;
           this._drawFrame();
           this.rvfcId = v.requestVideoFrameCallback(onFrame);
         };
@@ -340,7 +403,7 @@
         return;
       }
       const render = () => {
-        if (this.mode === "off") {
+        if (this.mode === "off" || this.suspended) {
           this.rafId = null;
           return;
         }

@@ -83,7 +83,7 @@
     prevView: "feed",
     loggedIn: false,
     user: null,
-    appVersion: "1.0.9",
+    appVersion: "1.0.10",
     imgOrigin: "",
     updateInfo: null,
     updatePollTimer: null,
@@ -93,6 +93,8 @@
     audioCaps: "flac", // auto-calibrated via MediaSource.isTypeSupported at startup
     hiResCodecOrder: "13,12,7", // auto-calibrated via MediaCapabilities at startup for 4K 120fps HW decode
     theme: localStorage.getItem("bili_theme") || "dark",
+    fontScale: Math.min(145, Math.max(90, Number(localStorage.getItem("bili_font_scale_v2") || 110) || 110)),
+    autoContrast: localStorage.getItem("bili_auto_contrast") !== "0",
     upscaleMode: localStorage.getItem("bili_upscale") || "off",
     upscaleSplit: false,
     dm: loadDmCfg(),
@@ -158,7 +160,7 @@
     storyIndex: 0,
     storyDisplayId: 1,
     storyFetching: false,
-    storyAutoNext: true,
+    storyAutoNext: localStorage.getItem("bili_story_auto_next") !== "0",
     storyAutoMusic: localStorage.getItem("bili_story_auto_music") !== "0",
     storyMusicCurrent: null,
     storySpeeds: [1.0, 1.25, 1.5, 2.0, 0.75],
@@ -370,6 +372,8 @@
   function setMediaSource(videoEl, audioEl, playData, resumeTime = 0, autoplay = true, isStandby = false, excludedCodecs = [], urlRefreshed = false) {
     const myGen = String(++mediaGenSeq);
     videoEl.dataset.mediaGen = myGen;
+    delete videoEl.dataset.framePrimed;
+    delete videoEl.dataset.priming;
     videoEl._playMeta = playData || null;
     videoEl._playFetchedAt = Number(playData?._fetchedAt || Date.now());
     destroyDashPlayer(videoEl);
@@ -400,14 +404,20 @@
       player.on(window.dashjs.MediaPlayer.events.ERROR, async () => {
         if (fellBack || !playData.aid || videoEl.dataset.mediaGen !== myGen) return;
         fellBack = true;
-        // CRITICAL: check LIVE standby identity (a promoted standby slot is now activeStoryVideo!)
-        const currentlyStandby = videoEl === standbyStoryVideo;
+        // CRITICAL: check LIVE standby identity (a promoted standby/prev slot is now activeStoryVideo!)
+        const currentlyStandby = videoEl === standbyStoryVideo || videoEl === prevStoryVideo;
         if (currentlyStandby) {
           // Don't burn connections retrying standby errors; discard cleanly
           destroyDashPlayer(videoEl);
-          standbyStoryAid = "";
-          standbyStoryQn = 0;
-          standbyStoryFetchedAt = 0;
+          if (videoEl === standbyStoryVideo) {
+            standbyStoryAid = "";
+            standbyStoryQn = 0;
+            standbyStoryFetchedAt = 0;
+          } else if (videoEl === prevStoryVideo) {
+            prevStoryAid = "";
+            prevStoryQn = 0;
+            prevStoryFetchedAt = 0;
+          }
           return;
         }
         const wasPlaying = !videoEl.paused || autoplay;
@@ -510,6 +520,8 @@
   function clearMediaSource(videoEl, audioEl) {
     // Invalidate metadata listeners and in-flight DASH fallback requests before teardown.
     delete videoEl.dataset.mediaGen;
+    delete videoEl.dataset.framePrimed;
+    delete videoEl.dataset.priming;
     videoEl._playMeta = null;
     destroyDashPlayer(videoEl);
     videoEl.pause();
@@ -802,7 +814,7 @@
     let isVert = false;
     if (v && v.videoWidth > 0 && v.videoHeight > 0) {
       isVert = v.videoHeight > v.videoWidth * 1.1;
-    } else {
+    } else if (!videoEl || v === activeStoryVideo) {
       const cur = state.storyList[state.storyIndex];
       const dim = cur?.dimension;
       if (dim && dim.width > 0 && dim.height > 0) {
@@ -811,7 +823,10 @@
         isVert = true;
       }
     }
-    wrap.classList.toggle("is-vertical-video", isVert);
+    if (v) v.classList.toggle("is-vertical-video", isVert);
+    if (!videoEl || v === activeStoryVideo) {
+      wrap.classList.toggle("is-vertical-video", isVert);
+    }
   }
 
   // ------------------------------------------------------------------
@@ -1307,11 +1322,133 @@
   }
 
   // ------------------------------------------------------------------
-  // Theme & User Status
+  // Theme, Font Scale, Auto Home Text Contrast & User Status
   // ------------------------------------------------------------------
+  let bgSampleCache = { key: "", meanLum: 0.12, stdLum: 0.05 };
+  let autoContrastSeq = 0;
+
+  function applyFontScale() {
+    const clamped = Math.min(145, Math.max(90, Math.round(Number(state.fontScale) || 110)));
+    state.fontScale = clamped;
+    document.documentElement.style.setProperty("--ui-font-scale", String((clamped / 100).toFixed(3)));
+    localStorage.setItem("bili_font_scale_v2", String(clamped));
+    const range = $("setFontScaleRange");
+    const valEl = $("setFontScaleVal");
+    if (range) range.value = String(clamped);
+    if (valEl) valEl.textContent = `${clamped}%`;
+    document.querySelectorAll("#setFontPresets .settings-preset-btn").forEach((btn) => {
+      btn.classList.toggle("active", Number(btn.dataset.scale) === clamped);
+    });
+  }
+
+  function applyAutoHomeContrast() {
+    const root = document.documentElement;
+    const statusEl = $("setAutoContrastStatus");
+    const sw = $("setAutoContrastSwitch");
+    localStorage.setItem("bili_auto_contrast", state.autoContrast ? "1" : "0");
+    if (sw) sw.classList.toggle("on", state.autoContrast);
+
+    if (!state.autoContrast) {
+      root.removeAttribute("data-auto-contrast");
+      if (statusEl) statusEl.textContent = "已关闭 · 使用主题默认文字与卡片配色";
+      return;
+    }
+
+    const bg = state.bg || DEFAULT_BG_CFG;
+    const isLight = state.theme === "light";
+    const dimAlpha = Math.min(1, Math.max(0, Number(bg.dim || 0) / 100));
+    const blurAmt = Math.max(0, Number(bg.blur || 0));
+
+    const applyFromStats = (meanLum, stdLum, sourceLabel) => {
+      const scrimLum = isLight ? 0.95 : 0.03;
+      const effLum = meanLum * (1 - dimAlpha) + scrimLum * dimAlpha;
+      const effBusy = stdLum * (1 - dimAlpha) * (1 - Math.min(0.65, blurAmt / 36));
+      let mode = "";
+      let desc = "";
+
+      if (bg.preset === "default") {
+        mode = "";
+        desc = isLight
+          ? "浅色默认外观 · 当前对比度良好"
+          : "深色默认外观 · 当前对比度良好";
+      } else if (!isLight) {
+        if (effLum > 0.28 || effBusy > 0.14) {
+          mode = "high-dark";
+          desc = `${sourceLabel}偏亮或画面较复杂（亮度 ${Math.round(effLum * 100)}%）· 已自动强力增强首页文字与卡片对比度`;
+        } else {
+          mode = "boost-dark";
+          desc = `${sourceLabel}已启用（亮度 ${Math.round(effLum * 100)}%）· 已自动微调深色文字清晰度`;
+        }
+      } else {
+        if (effLum < 0.68 || effBusy > 0.14) {
+          mode = "high-light";
+          desc = `${sourceLabel}偏暗或画面较复杂（亮度 ${Math.round(effLum * 100)}%）· 已自动强力增强浅色文字与卡片对比度`;
+        } else {
+          mode = "boost-light";
+          desc = `${sourceLabel}已启用（亮度 ${Math.round(effLum * 100)}%）· 已自动微调浅色可读性`;
+        }
+      }
+
+      if (mode) root.setAttribute("data-auto-contrast", mode);
+      else root.removeAttribute("data-auto-contrast");
+      if (statusEl) statusEl.textContent = desc;
+    };
+
+    if (bg.preset === "custom" && bg.hasCustomImg) {
+      const cacheKey = `custom:${bg.imgTs || 1}`;
+      if (bgSampleCache.key === cacheKey) {
+        applyFromStats(bgSampleCache.meanLum, bgSampleCache.stdLum, "自定义壁纸");
+        return;
+      }
+      const seq = ++autoContrastSeq;
+      const img = new Image();
+      img.onload = () => {
+        if (seq !== autoContrastSeq || !state.autoContrast) return;
+        try {
+          const c = document.createElement("canvas");
+          c.width = 32;
+          c.height = 32;
+          const ctx = c.getContext("2d", { willReadFrequently: true });
+          ctx.drawImage(img, 0, 0, 32, 32);
+          const data = ctx.getImageData(0, 0, 32, 32).data;
+          let sum = 0;
+          let sumSq = 0;
+          const n = 32 * 32;
+          for (let i = 0; i < data.length; i += 4) {
+            const lum = (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) / 255;
+            sum += lum;
+            sumSq += lum * lum;
+          }
+          const mean = sum / n;
+          const std = Math.sqrt(Math.max(0, sumSq / n - mean * mean));
+          bgSampleCache = { key: cacheKey, meanLum: mean, stdLum: std };
+          applyFromStats(mean, std, "自定义壁纸");
+        } catch {
+          applyFromStats(0.45, 0.18, "自定义壁纸");
+        }
+      };
+      img.onerror = () => {
+        if (seq !== autoContrastSeq || !state.autoContrast) return;
+        applyFromStats(0.35, 0.15, "自定义壁纸");
+      };
+      img.src = `/api/bg/image?t=${bg.imgTs || 1}`;
+      return;
+    }
+
+    if (bg.preset === "aurora" || bg.preset === "sunset" || bg.preset === "ocean") {
+      applyFromStats(0.24, 0.14, "渐变壁纸");
+    } else {
+      applyFromStats(isLight ? 0.94 : 0.05, 0.02, "默认主题");
+    }
+  }
+
   function applyTheme() {
     document.documentElement.setAttribute("data-theme", state.theme);
-    $("themeToggleBtn").textContent = state.theme === "dark" ? "深色外观" : "浅色外观";
+    const tBtn = $("themeToggleBtn");
+    if (tBtn) tBtn.textContent = state.theme === "dark" ? "深色外观" : "浅色外观";
+    document.querySelectorAll("#setThemeSeg .settings-seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.themeVal === state.theme);
+    });
     localStorage.setItem("bili_theme", state.theme);
     applyBgUI();
   }
@@ -1363,12 +1500,23 @@
     $("bgUiAlphaRange").value = String(bg.uiAlpha);
     $("bgUiAlphaVal").textContent = `${bg.uiAlpha}%`;
 
+    // Sync inline Settings page background controls
+    const sBlur = $("setBgBlurRange");
+    const sBlurV = $("setBgBlurVal");
+    const sDim = $("setBgDimRange");
+    const sDimV = $("setBgDimVal");
+    if (sBlur) sBlur.value = String(bg.blur);
+    if (sBlurV) sBlurV.textContent = `${bg.blur}px`;
+    if (sDim) sDim.value = String(bg.dim);
+    if (sDimV) sDimV.textContent = `${bg.dim}%`;
+
     document.querySelectorAll("#bgPresetGrid .bg-preset-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.preset === bg.preset);
     });
     document.querySelectorAll("#bgSizeGroup .dm-seg-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.size === bg.size);
     });
+    applyAutoHomeContrast();
   }
 
   async function refreshStatus() {
@@ -1413,6 +1561,7 @@
     messages: "消息中心",
     watch_later: "稍后再看",
     history: "历史记录",
+    settings: "设置",
     search: "搜索结果",
     space: "UP 主空间",
   };
@@ -1446,24 +1595,35 @@
 
     const isStory = view === "story";
     const isMessages = view === "messages";
+    const isSettings = view === "settings";
     document.querySelector(".topbar")?.classList.toggle("hidden", isStory);
-    $("gridView").classList.toggle("hidden", isStory || isMessages);
+    $("refreshBtn")?.classList.toggle("hidden", view !== "feed");
+    $("gridView").classList.toggle("hidden", isStory || isMessages || isSettings);
     $("storyView").classList.toggle("hidden", !isStory);
     $("messagesView").classList.toggle("hidden", !isMessages);
+    $("settingsView")?.classList.toggle("hidden", !isSettings);
     $("subBar").classList.add("hidden");
     $("animeFilterBar")?.classList.add("hidden");
     $("spaceBanner").classList.add("hidden");
     $("videoGrid")?.classList.remove("anime-poster-grid", "anime-timeline-grid");
     if (view !== "space") resetSpaceHeaderDock(false);
     if (!isStory) {
-      triggerAnim(isMessages ? $("messagesView") : $("gridView"), "view-enter");
+      triggerAnim(isMessages ? $("messagesView") : (isSettings ? $("settingsView") : $("gridView")), "view-enter");
     }
     if (view !== "feed") $("gridView").scrollTop = 0;
+    if (isSettings) {
+      pauseStoryVideo();
+      syncUpscalerUI();
+      syncSettingsPageUI();
+      return;
+    }
 
     if (isStory) {
       if (state.storyList.length === 0 || opts.forceReload) {
-        clearStandbyStoryVideo();
+        clearStandbyStoryVideo(true);
         clearMediaSource(getStoryVideo(), $("storyAudio"));
+        resetIdleStorySlots();
+        if (storyUpscaler) storyUpscaler.setSuspended(false);
         state.storyList = [];
         state.storyIndex = 0;
         state.storyDisplayId = 1;
@@ -3232,7 +3392,7 @@
   }
 
   // ------------------------------------------------------------------
-  // Short Video (Douyin-PC Style + Dual-Video Ping-Pong Pre-Decoding)
+  // Short Video (Douyin-PC Style + 3-Slot Ring Buffer Pre-Decoding: Prev / Active / Next)
   // ------------------------------------------------------------------
   const storyPreloadCache = new Map();
   const STORY_URL_TTL_MS = 20 * 60 * 1000; // Refresh cached Bilibili CDN signed URLs after 20 min idle
@@ -3241,6 +3401,10 @@
   let standbyStoryAid = "";
   let standbyStoryQn = 0;
   let standbyStoryFetchedAt = 0;
+  let prevStoryVideo = null;
+  let prevStoryAid = "";
+  let prevStoryQn = 0;
+  let prevStoryFetchedAt = 0;
   let storyIdleReleaseTimer = null;
   let storyResumeWatchdog = null;
   let storyPausedAt = 0;
@@ -3263,7 +3427,10 @@
       }
     }
     if (standbyStoryAid && (!standbyStoryFetchedAt || (Date.now() - standbyStoryFetchedAt) >= STORY_URL_TTL_MS)) {
-      clearStandbyStoryVideo();
+      clearStandbyStoryVideo(false);
+    }
+    if (prevStoryAid && (!prevStoryFetchedAt || (Date.now() - prevStoryFetchedAt) >= STORY_URL_TTL_MS)) {
+      clearPrevStoryVideo();
     }
   }
 
@@ -3332,17 +3499,92 @@
     if (!activeStoryVideo) {
       activeStoryVideo = $("storyVideo");
       standbyStoryVideo = $("storyVideoAlt");
+      prevStoryVideo = $("storyVideoPrev");
     }
     return activeStoryVideo;
   }
 
-  function clearStandbyStoryVideo() {
+  function clearPrevStoryVideo() {
+    prevStoryAid = "";
+    prevStoryQn = 0;
+    prevStoryFetchedAt = 0;
+    if (prevStoryVideo) {
+      prevStoryVideo.classList.remove("swipe-slot-active", "slot-animating");
+      prevStoryVideo.style.transform = "translate3d(0, 0, 0)";
+      clearMediaSource(prevStoryVideo, null);
+    }
+  }
+
+  function clearStandbyStoryVideo(includePrev = false) {
     standbyStoryAid = "";
     standbyStoryQn = 0;
     standbyStoryFetchedAt = 0;
     if (standbyStoryVideo) {
+      standbyStoryVideo.classList.remove("swipe-slot-active", "slot-animating");
+      standbyStoryVideo.style.transform = "translate3d(0, 0, 0)";
       clearMediaSource(standbyStoryVideo, null);
     }
+    if (includePrev) {
+      clearPrevStoryVideo();
+    }
+  }
+
+  function primeStandbyVideoFrame(v) {
+    if (!v || v === activeStoryVideo || state.view !== "story") return;
+    if (v.dataset.framePrimed === "1" || v.dataset.priming === "1") return;
+    const gen = v.dataset.mediaGen;
+    if (!gen) return;
+    v.dataset.priming = "1";
+    v.muted = true;
+    const finishPrime = () => {
+      delete v.dataset.priming;
+      if (v.dataset.mediaGen !== gen) return;
+      v.dataset.framePrimed = "1";
+      syncStoryVideoOrientation(v);
+      if (v !== activeStoryVideo && !v.classList.contains("swipe-slot-active")) {
+        try {
+          const dp = dashPlayers.get(v);
+          if (dp) dp.pause();
+          v.pause();
+        } catch {}
+      }
+    };
+    if (typeof v.requestVideoFrameCallback === "function") {
+      v.requestVideoFrameCallback(() => finishPrime());
+    } else {
+      setTimeout(finishPrime, 60);
+    }
+    try {
+      const dp = dashPlayers.get(v);
+      if (dp) dp.play();
+      const p = v.play();
+      if (p && p.catch) p.catch(() => finishPrime());
+    } catch {
+      finishPrime();
+    }
+  }
+
+  function parkStoryVideo(v) {
+    if (!v) return;
+    v.muted = true;
+    v.classList.add("story-video-standby");
+    v.classList.remove("swipe-slot-active", "slot-animating");
+    v.style.transform = "translate3d(0, 0, 0)";
+    v.dataset.framePrimed = "1";
+    try {
+      const dp = dashPlayers.get(v);
+      if (dp) {
+        dp.pause();
+        dp.updateSettings({
+          streaming: {
+            scheduling: { scheduleWhilePaused: false },
+            buffer: { bufferTimeAtTopQuality: 4, stableBufferTime: 4, bufferToKeep: 4 },
+          },
+        });
+      }
+    } catch {}
+    // Keep warm decoded GPU frame untouched (NEVER seek raw currentTime=0 on paused DASH or Chromium blanks the texture!)
+    try { v.pause(); } catch {}
   }
 
   function warmStandbyStoryVideo(item, playData) {
@@ -3357,13 +3599,29 @@
     standbyStoryFetchedAt = Number(playData._fetchedAt || Date.now());
     standbyStoryVideo.muted = true;
     standbyStoryVideo.loop = !state.storyAutoNext;
-    standbyStoryVideo.poster = item.cover ? proxyImg(item.cover, "@540w_960h_1c.webp") : "";
+    standbyStoryVideo.removeAttribute("poster");
     setMediaSource(standbyStoryVideo, null, playData, 0, false, true);
+  }
+
+  function warmPrevStoryVideo(item, playData) {
+    if (!item || !item.aid || !playData || state.view !== "story") return;
+    getStoryVideo();
+    if (!prevStoryVideo) return;
+    // Never contend with active video until it has buffered ahead and is playing smoothly
+    if (activeStoryVideo && (activeStoryVideo.readyState < 3 || activeStoryVideo.paused)) return;
+    if (prevStoryAid === item.aid && prevStoryQn === state.quality && (Date.now() - prevStoryFetchedAt) < STORY_URL_TTL_MS) return;
+    prevStoryAid = item.aid;
+    prevStoryQn = state.quality;
+    prevStoryFetchedAt = Number(playData._fetchedAt || Date.now());
+    prevStoryVideo.muted = true;
+    prevStoryVideo.loop = !state.storyAutoNext;
+    prevStoryVideo.removeAttribute("poster");
+    setMediaSource(prevStoryVideo, null, playData, 0, false, true);
   }
 
   function cleanupOldPreloads() {
     const keepAids = new Set();
-    for (let i = Math.max(0, state.storyIndex - 1); i <= Math.min(state.storyList.length - 1, state.storyIndex + 3); i++) {
+    for (let i = Math.max(0, state.storyIndex - 2); i <= Math.min(state.storyList.length - 1, state.storyIndex + 3); i++) {
       keepAids.add(state.storyList[i].aid);
     }
     for (const [aid, entry] of storyPreloadCache.entries()) {
@@ -3400,10 +3658,10 @@
       };
       storyPreloadCache.set(item.aid, entry);
 
-      // Preload cover & avatar thumbnails (exact URLs used by stage & previews)
+      // Preload exact blurred backdrop & avatar thumbnails so side letterbox margins refresh instantaneously on swipe
       if (item.cover) {
         const img = new Image();
-        img.src = proxyImg(item.cover, "@540w_960h_1c.webp");
+        img.src = proxyImg(item.cover, "@200w_356h_1c.webp");
       }
       if (item.owner?.face) {
         const img2 = new Image();
@@ -3431,10 +3689,13 @@
               audio_url: playRes.data.audio_url || "",
             }).catch(() => {});
           }
-          // Pre-decode the immediate next video in the standby <video> for 0ms swipe!
+          // Pre-decode the immediate next or prev video in the corresponding ring-buffer <video> for 0ms swipe!
           const immediateNext = state.storyList[state.storyIndex + 1];
+          const immediatePrev = state.storyList[state.storyIndex - 1];
           if (immediateNext && immediateNext.aid === item.aid) {
             warmStandbyStoryVideo(item, playRes.data);
+          } else if (immediatePrev && immediatePrev.aid === item.aid) {
+            warmPrevStoryVideo(item, playRes.data);
           }
         } else {
           // Remove failed preload so switching to this video retries cleanly
@@ -3451,8 +3712,11 @@
         }).catch(() => {});
       }
       const immediateNext = state.storyList[state.storyIndex + 1];
+      const immediatePrev = state.storyList[state.storyIndex - 1];
       if (immediateNext && immediateNext.aid === item.aid) {
         warmStandbyStoryVideo(item, entry.playData);
+      } else if (immediatePrev && immediatePrev.aid === item.aid) {
+        warmPrevStoryVideo(item, entry.playData);
       }
     }
   }
@@ -3481,8 +3745,28 @@
         }
       }
     }
-    // Keep queue well-stocked (at least 4 upcoming videos)
-    if (state.storyList.length > 0 && state.storyIndex >= state.storyList.length - 4) {
+    // If previous slot isn't already holding storyIndex - 1 (e.g. after consecutive upward swipes), warm it gently after 380ms
+    const prevIdx = state.storyIndex - 1;
+    if (prevIdx >= 0) {
+      const prevTarget = state.storyList[prevIdx];
+      if (prevTarget && !isPrevReadyFor(prevTarget)) {
+        preloadTimers.push(
+          setTimeout(() => {
+            if (state.view === "story" && state.storyList[state.storyIndex - 1]?.aid === prevTarget.aid && !isPrevReadyFor(prevTarget)) {
+              preloadStoryItem(prevTarget, true);
+            }
+          }, 380)
+        );
+      }
+    }
+    // Keep queue well-stocked (at least 8 upcoming videos, even during rapid scrolling)
+    ensureStoryQueueStocked();
+  }
+
+  function ensureStoryQueueStocked() {
+    if (state.view !== "story" || state.storyList.length === 0 || state.storyFetching) return;
+    const remainingAhead = state.storyList.length - 1 - state.storyIndex;
+    if (remainingAhead <= 8) {
       const lastAid = state.storyList[state.storyList.length - 1]?.aid || "0";
       loadStoryBatch(lastAid, false);
     }
@@ -3580,6 +3864,10 @@
       $("storyTitle").textContent = "未能获取到短视频，请点击右上角换一换重试";
     } else if (state.view === "story") {
       scheduleStoryPreload(false);
+      // If user is scrolling fast and queue still has <= 8 videos ahead, immediately fetch another batch
+      if (incoming.length > 0 && (state.storyList.length - 1 - state.storyIndex) <= 8) {
+        setTimeout(() => ensureStoryQueueStocked(), 180);
+      }
     }
   }
 
@@ -3592,6 +3880,7 @@
     const a = $("storyAudio");
     if (v && !v.paused) v.pause();
     if (standbyStoryVideo && !standbyStoryVideo.paused) standbyStoryVideo.pause();
+    if (prevStoryVideo && !prevStoryVideo.paused) prevStoryVideo.pause();
     if (a && !a.paused) a.pause();
     cancelStoryMusicRecognition();
     $("storyMusicPopover")?.classList.add("hidden");
@@ -3656,7 +3945,7 @@
     }, 4000);
   }
 
-  async function playCurrentStory() {
+  async function playCurrentStory(alreadyPromoted = false) {
     const item = state.storyList[state.storyIndex];
     if (!item) return;
     const mySeq = ++storyPlaySeq;
@@ -3680,7 +3969,8 @@
     updateStoryCounter();
     updateStoryNeighborPreviews();
     if (storyDanmaku) storyDanmaku.clear();
-    $("storyBackdrop").style.backgroundImage = `url("${proxyImg(item.cover, "@200w_356h_1c.webp")}")`;
+    $("storyBackdrop").style.backgroundImage = item.cover ? `url("${proxyImg(item.cover, "@200w_356h_1c.webp")}")` : "";
+    ensureStoryQueueStocked();
     $("storyUpAvatar").src = proxyImg(item.owner?.face || item.cover, "@96w_96h_1c.webp");
     $("storyUpName").textContent = `@${item.owner?.name || "UP主"}`;
     const storyPub = fmtVideoPubDate(item.pubdate);
@@ -3719,19 +4009,21 @@
       storyIdleReleaseTimer = null;
     }
 
-    // Only promote standby video when it has genuinely decoded at least the first frame (readyState >= 2) AND its CDN URL is still fresh
-    const preDecodedHit = Boolean(
-      standbyStoryVideo &&
-      standbyStoryAid === item.aid &&
-      standbyStoryQn === state.quality &&
-      standbyStoryFetchedAt &&
-      (Date.now() - standbyStoryFetchedAt) < STORY_URL_TTL_MS &&
-      standbyStoryVideo.readyState >= 2
-    );
+    // Only promote standby/prev video when it has genuinely decoded at least the first frame (readyState >= 2) AND its CDN URL is still fresh
+    const preDecodedNextHit = !alreadyPromoted && isStandbyReadyFor(item);
+    const preDecodedPrevHit = !alreadyPromoted && !preDecodedNextHit && isPrevReadyFor(item);
+    const preDecodedHit = alreadyPromoted || preDecodedNextHit || preDecodedPrevHit;
 
-    // If standby is NOT ready for this video, immediately tear down standby to free all HTTP connections!
+    // If neither standby nor prev matched, tear down any stale or still-downloading neighbor slots (keep already-parked decoded neighbors!)
     if (!preDecodedHit) {
-      clearStandbyStoryVideo();
+      const expectedNextAid = state.storyList[state.storyIndex + 1]?.aid || "";
+      if (!standbyStoryAid || standbyStoryAid !== expectedNextAid || !standbyStoryVideo || standbyStoryVideo.readyState < 2) {
+        clearStandbyStoryVideo(false);
+      }
+      const expectedPrevAid = state.storyList[state.storyIndex - 1]?.aid || "";
+      if (prevStoryAid && (prevStoryAid !== expectedPrevAid || !prevStoryVideo || prevStoryVideo.readyState < 2)) {
+        clearPrevStoryVideo();
+      }
     }
 
     // Ensure current item metadata is loaded (instant if already in preload cache and fresh!)
@@ -3767,6 +4059,7 @@
     }
 
     if (!entry.playUrl) {
+      hideFallbackStoryCards();
       $("storyLoading").classList.add("hidden");
       toast("视频流获取失败，请尝试切换下一条");
       return;
@@ -3779,24 +4072,44 @@
 
     let video = getStoryVideo();
     if (preDecodedHit) {
-      // Zero-load ping-pong swap: promote already-decoded standby video to active!
-      const oldActive = activeStoryVideo;
-      activeStoryVideo = standbyStoryVideo;
-      standbyStoryVideo = oldActive;
-      standbyStoryAid = "";
-      standbyStoryQn = 0;
-      standbyStoryFetchedAt = 0;
-
-      standbyStoryVideo.classList.add("story-video-standby");
-      activeStoryVideo.classList.remove("story-video-standby");
-      clearMediaSource(standbyStoryVideo, null);
+      if (!alreadyPromoted) {
+        // Zero-load ring-buffer swap: promote already-decoded standby or prev video to active!
+        const oldActive = activeStoryVideo;
+        if (preDecodedPrevHit) {
+          activeStoryVideo = prevStoryVideo;
+          prevStoryVideo = oldActive;
+          prevStoryAid = "";
+          prevStoryQn = 0;
+          prevStoryFetchedAt = 0;
+          clearMediaSource(prevStoryVideo, null);
+          prevStoryVideo.classList.add("story-video-standby");
+          prevStoryVideo.classList.remove("swipe-slot-active", "slot-animating");
+          prevStoryVideo.style.transform = "translate3d(0, 0, 0)";
+        } else {
+          activeStoryVideo = standbyStoryVideo;
+          standbyStoryVideo = oldActive;
+          standbyStoryAid = "";
+          standbyStoryQn = 0;
+          standbyStoryFetchedAt = 0;
+          clearMediaSource(standbyStoryVideo, null);
+          standbyStoryVideo.classList.add("story-video-standby");
+          standbyStoryVideo.classList.remove("swipe-slot-active", "slot-animating");
+          standbyStoryVideo.style.transform = "translate3d(0, 0, 0)";
+        }
+        activeStoryVideo.classList.remove("story-video-standby", "swipe-slot-active", "slot-animating");
+        activeStoryVideo.style.transform = "translate3d(0, 0, 0)";
+      }
 
       video = activeStoryVideo;
+      hideFallbackStoryCards();
       const promotedDp = dashPlayers.get(video);
       if (promotedDp) {
         try {
           promotedDp.updateSettings({
-            streaming: { buffer: { bufferTimeAtTopQuality: 14, stableBufferTime: 12 } },
+            streaming: {
+              scheduling: { scheduleWhilePaused: true },
+              buffer: { bufferTimeAtTopQuality: 14, stableBufferTime: 12 },
+            },
           });
         } catch {}
       }
@@ -3804,11 +4117,20 @@
         storyDanmaku.setVideo(video);
         storyDanmaku.resize();
       }
-      if (storyUpscaler) storyUpscaler.setVideo(video);
+      if (storyUpscaler) {
+        storyUpscaler.setVideo(video);
+        storyUpscaler.setSuspended(false);
+      }
       video.loop = !state.storyAutoNext;
       video.muted = state.storyMuted;
       video.playbackRate = state.storySpeeds[state.storySpeedIdx];
       $("storyLoading").classList.add("hidden");
+      if (video.ended || (video.duration > 1 && video.duration - video.currentTime < 0.25)) {
+        try {
+          if (promotedDp) promotedDp.seek(0);
+          else video.currentTime = 0;
+        } catch {}
+      }
       if (promotedDp) {
         try { promotedDp.play(); } catch {}
       }
@@ -3818,7 +4140,11 @@
         storyDanmaku.setVideo(video);
         storyDanmaku.resize();
       }
-      video.poster = item.cover ? proxyImg(item.cover, "@540w_960h_1c.webp") : "";
+      if (storyUpscaler) {
+        storyUpscaler.setVideo(video);
+        storyUpscaler.setSuspended(false);
+      }
+      video.removeAttribute("poster");
       video.loop = !state.storyAutoNext;
       video.muted = state.storyMuted;
       video.playbackRate = state.storySpeeds[state.storySpeedIdx];
@@ -4178,25 +4504,70 @@
   }
 
   let storySwipeAnimating = false;
+  let storyDragOffsetY = 0;
+
+  function isStandbyReadyFor(item) {
+    return Boolean(
+      item &&
+      standbyStoryVideo &&
+      standbyStoryAid === item.aid &&
+      standbyStoryQn === state.quality &&
+      standbyStoryFetchedAt &&
+      (Date.now() - standbyStoryFetchedAt) < STORY_URL_TTL_MS &&
+      standbyStoryVideo.readyState >= 2 &&
+      standbyStoryVideo.videoWidth > 0
+    );
+  }
+
+  function isPrevReadyFor(item) {
+    return Boolean(
+      item &&
+      prevStoryVideo &&
+      prevStoryAid === item.aid &&
+      prevStoryQn === state.quality &&
+      prevStoryFetchedAt &&
+      (Date.now() - prevStoryFetchedAt) < STORY_URL_TTL_MS &&
+      prevStoryVideo.readyState >= 2 &&
+      prevStoryVideo.videoWidth > 0
+    );
+  }
+
+  function hideFallbackStoryCards() {
+    for (const id of ["storyPrevPreview", "storyNextPreview"]) {
+      const card = $(id);
+      if (!card) continue;
+      card.classList.remove("slot-animating");
+      card.style.visibility = "hidden";
+      card.style.transform = id === "storyPrevPreview" ? "translate3d(0, -100%, 0)" : "translate3d(0, 100%, 0)";
+    }
+  }
+
+  function resetIdleStorySlots() {
+    getStoryVideo();
+    for (const v of [standbyStoryVideo, prevStoryVideo]) {
+      if (!v || v === activeStoryVideo) continue;
+      v.classList.add("story-video-standby");
+      v.classList.remove("swipe-slot-active", "slot-animating");
+      v.style.transform = "translate3d(0, 0, 0)";
+    }
+    if (activeStoryVideo) {
+      activeStoryVideo.classList.remove("story-video-standby", "swipe-slot-active", "slot-animating");
+      activeStoryVideo.style.transform = "translate3d(0, 0, 0)";
+    }
+    hideFallbackStoryCards();
+  }
 
   function updateStoryNeighborPreviews() {
-    const setCard = (prefix, item) => {
-      const card = $(`story${prefix}Preview`);
+    const fillCard = (prefix, item) => {
       const img = $(`story${prefix}Cover`);
       const up = $(`story${prefix}Up`);
       const title = $(`story${prefix}Title`);
-      if (!card) return;
-      if (!item) {
-        card.style.visibility = "hidden";
-        return;
-      }
-      card.style.visibility = "visible";
-      if (img) img.src = item.cover ? proxyImg(item.cover, "@540w_960h_1c.webp") : "";
-      if (up) up.textContent = `@${item.owner?.name || item.up_name || "UP主"}`;
-      if (title) title.textContent = item.title || "";
+      if (img) img.removeAttribute("src");
+      if (up) up.textContent = item ? `@${item.owner?.name || item.up_name || "UP主"}` : "";
+      if (title) title.textContent = item ? (item.title || "") : "";
     };
-    setCard("Prev", state.storyList[state.storyIndex - 1] || null);
-    setCard("Next", state.storyList[state.storyIndex + 1] || null);
+    fillCard("Prev", state.storyList[state.storyIndex - 1] || null);
+    fillCard("Next", state.storyList[state.storyIndex + 1] || null);
   }
 
   function stepStory(delta, fromDrag = false) {
@@ -4220,23 +4591,222 @@
       return;
     }
 
-    updateStoryNeighborPreviews();
-    storySwipeAnimating = true;
-    const targetPct = delta > 0 ? "-100%" : "100%";
-    track.classList.add("animating");
-    if (!fromDrag) {
-      track.style.transform = "translate3d(0, 0, 0)";
-      void track.offsetWidth;
-    }
-    track.style.transform = `translate3d(0, ${targetPct}, 0)`;
+    getStoryVideo();
+    const curItem = state.storyList[state.storyIndex] || null;
+    const nextItem = state.storyList[next];
+    const stageH = track.clientHeight || window.innerHeight;
+    const startDy = fromDrag ? storyDragOffsetY : 0;
+    storyDragOffsetY = 0;
 
-    setTimeout(() => {
-      track.classList.remove("animating");
-      track.style.transform = "translate3d(0, 0, 0)";
-      state.storyIndex = next;
-      storySwipeAnimating = false;
-      playCurrentStory();
-    }, 270);
+    // Immediately keep infinite queue stocked even during rapid scrolling
+    if ((state.storyList.length - 1 - next) <= 8) {
+      const lastAid = state.storyList[state.storyList.length - 1]?.aid || "0";
+      if (!state.storyFetching) loadStoryBatch(lastAid, false);
+    }
+
+    // Suspend WebGL upscaler BEFORE moving video slots so frozen canvas never overlaps or flashes
+    if (storyUpscaler) storyUpscaler.setSuspended(true);
+    // Refresh blurred side backdrop IMMEDIATELY at swipe start using preloaded @200w_356h_1c.webp
+    if (nextItem?.cover) {
+      $("storyBackdrop").style.backgroundImage = `url("${proxyImg(nextItem.cover, "@200w_356h_1c.webp")}")`;
+    }
+
+    const useLiveNext = delta > 0 && isStandbyReadyFor(nextItem);
+    const useLivePrev = delta < 0 && isPrevReadyFor(nextItem);
+    const incomingVideo = useLiveNext ? standbyStoryVideo : (useLivePrev ? prevStoryVideo : null);
+    const incomingCard = !incomingVideo ? $(delta > 0 ? "storyNextPreview" : "storyPrevPreview") : null;
+    const outgoingVideo = activeStoryVideo;
+
+    if (!incomingVideo && nextItem) {
+      preloadStoryItem(nextItem, false);
+      updateStoryNeighborPreviews();
+    }
+
+    // Enforce strict non-overlapping layer state: hide unused slot & unused fallback cards BEFORE animating
+    for (const v of [standbyStoryVideo, prevStoryVideo]) {
+      if (!v || v === incomingVideo || v === outgoingVideo) continue;
+      v.classList.add("story-video-standby");
+      v.classList.remove("swipe-slot-active", "slot-animating");
+      v.style.transform = "translate3d(0, 0, 0)";
+    }
+    hideFallbackStoryCards();
+
+    const initIncomingY = delta > 0 ? stageH : -stageH;
+    const targetOutgoingY = delta > 0 ? -stageH : stageH;
+
+    // Position outgoing & incoming layers at their exact starting coordinates WITHOUT transition first
+    outgoingVideo.classList.remove("slot-animating", "story-video-standby", "swipe-slot-active");
+    outgoingVideo.style.transform = `translate3d(0, ${startDy}px, 0)`;
+    outgoingVideo.muted = true; // clean audio handoff without overlap
+
+    const incomingLayer = incomingVideo || incomingCard;
+    if (incomingVideo) {
+      syncStoryVideoOrientation(incomingVideo);
+      incomingVideo.classList.remove("slot-animating");
+      incomingVideo.classList.add("swipe-slot-active");
+      incomingVideo.style.transform = `translate3d(0, ${initIncomingY + startDy}px, 0)`;
+      // Start live playback (muted) right as it slides in so live frames are ALREADY running on arrival!
+      const inDp = dashPlayers.get(incomingVideo);
+      if (inDp) {
+        try {
+          inDp.updateSettings({
+            streaming: {
+              scheduling: { scheduleWhilePaused: true },
+              buffer: { bufferTimeAtTopQuality: 14, stableBufferTime: 12 },
+            },
+          });
+          if (incomingVideo.ended || (incomingVideo.duration > 1 && incomingVideo.duration - incomingVideo.currentTime < 0.25)) {
+            inDp.seek(0);
+          }
+          inDp.play();
+        } catch {}
+      } else if (incomingVideo.ended) {
+        try { incomingVideo.currentTime = 0; } catch {}
+      }
+      incomingVideo.muted = true;
+      incomingVideo.loop = !state.storyAutoNext;
+      incomingVideo.playbackRate = state.storySpeeds[state.storySpeedIdx];
+      incomingVideo.play().catch(() => {});
+    } else if (incomingCard) {
+      incomingCard.classList.remove("slot-animating");
+      incomingCard.style.visibility = "visible";
+      incomingCard.style.transform = `translate3d(0, ${initIncomingY + startDy}px, 0)`;
+    }
+
+    // Commit starting coordinates in 1 synchronous reflow, then launch GPU-composited slide straight to final resting position (0,0,0)
+    void track.offsetHeight;
+
+    storySwipeAnimating = true;
+    outgoingVideo.classList.add("slot-animating");
+    outgoingVideo.style.transform = `translate3d(0, ${targetOutgoingY}px, 0)`;
+    if (incomingLayer) {
+      incomingLayer.classList.add("slot-animating");
+      incomingLayer.style.transform = "translate3d(0, 0, 0)";
+    }
+
+    const canParkOutgoing = () => Boolean(
+      curItem &&
+      outgoingVideo &&
+      outgoingVideo.readyState >= 2 &&
+      outgoingVideo.videoWidth > 0 &&
+      !$("storyAudio")?.dataset?.active &&
+      (dashPlayers.has(outgoingVideo) || outgoingVideo.src)
+    );
+
+    let finished = false;
+    const finishTransition = () => {
+      if (finished) return;
+      finished = true;
+      if (incomingLayer) {
+        incomingLayer.removeEventListener("transitionend", onEnd);
+        incomingLayer.classList.remove("slot-animating");
+      }
+      outgoingVideo.classList.remove("slot-animating");
+
+      const keepOut = canParkOutgoing();
+      const outFetchedAt = Number(outgoingVideo._playFetchedAt || Date.now());
+
+      if (useLiveNext && incomingVideo === standbyStoryVideo) {
+        // Incoming video is ALREADY at translate3d(0,0,0), opacity:1, position:absolute, playing — ZERO move, ZERO flash!
+        const recycledSlot = prevStoryVideo;
+        activeStoryVideo = standbyStoryVideo;
+        prevStoryVideo = outgoingVideo;
+        standbyStoryVideo = recycledSlot;
+
+        standbyStoryAid = "";
+        standbyStoryQn = 0;
+        standbyStoryFetchedAt = 0;
+
+        activeStoryVideo.classList.remove("story-video-standby", "swipe-slot-active", "slot-animating");
+        activeStoryVideo.style.transform = "translate3d(0, 0, 0)";
+
+        if (keepOut) {
+          prevStoryAid = curItem.aid;
+          prevStoryQn = state.quality;
+          prevStoryFetchedAt = outFetchedAt;
+          parkStoryVideo(prevStoryVideo);
+        } else {
+          clearPrevStoryVideo();
+        }
+        clearStandbyStoryVideo(false);
+
+        activeStoryVideo.muted = state.storyMuted;
+        $("storyPauseOverlay")?.classList.add("hidden");
+        syncStoryVideoOrientation(activeStoryVideo);
+
+        state.storyIndex = next;
+        storySwipeAnimating = false;
+        playCurrentStory(true);
+      } else if (useLivePrev && incomingVideo === prevStoryVideo) {
+        // Incoming prev video is ALREADY at translate3d(0,0,0), opacity:1, position:absolute, playing — ZERO move, ZERO flash!
+        const recycledSlot = standbyStoryVideo;
+        activeStoryVideo = prevStoryVideo;
+        standbyStoryVideo = outgoingVideo;
+        prevStoryVideo = recycledSlot;
+
+        prevStoryAid = "";
+        prevStoryQn = 0;
+        prevStoryFetchedAt = 0;
+
+        activeStoryVideo.classList.remove("story-video-standby", "swipe-slot-active", "slot-animating");
+        activeStoryVideo.style.transform = "translate3d(0, 0, 0)";
+
+        if (keepOut) {
+          standbyStoryAid = curItem.aid;
+          standbyStoryQn = state.quality;
+          standbyStoryFetchedAt = outFetchedAt;
+          parkStoryVideo(standbyStoryVideo);
+        } else {
+          clearStandbyStoryVideo(false);
+        }
+        clearPrevStoryVideo();
+
+        activeStoryVideo.muted = state.storyMuted;
+        $("storyPauseOverlay")?.classList.add("hidden");
+        syncStoryVideoOrientation(activeStoryVideo);
+
+        state.storyIndex = next;
+        storySwipeAnimating = false;
+        playCurrentStory(true);
+      } else {
+        // Fallback: keep incomingCard cleanly covering (0,0,0) until activeStoryVideo paints its first frame!
+        if (keepOut && delta > 0 && prevStoryVideo) {
+          const freshSlot = prevStoryVideo;
+          clearMediaSource(freshSlot, $("storyAudio"));
+          prevStoryVideo = outgoingVideo;
+          prevStoryAid = curItem.aid;
+          prevStoryQn = state.quality;
+          prevStoryFetchedAt = outFetchedAt;
+          parkStoryVideo(prevStoryVideo);
+          activeStoryVideo = freshSlot;
+        } else if (keepOut && delta < 0 && standbyStoryVideo) {
+          const freshSlot = standbyStoryVideo;
+          clearMediaSource(freshSlot, $("storyAudio"));
+          standbyStoryVideo = outgoingVideo;
+          standbyStoryAid = curItem.aid;
+          standbyStoryQn = state.quality;
+          standbyStoryFetchedAt = outFetchedAt;
+          parkStoryVideo(standbyStoryVideo);
+          activeStoryVideo = freshSlot;
+        } else {
+          clearMediaSource(outgoingVideo, $("storyAudio"));
+          activeStoryVideo = outgoingVideo;
+        }
+        activeStoryVideo.classList.remove("story-video-standby", "swipe-slot-active", "slot-animating");
+        activeStoryVideo.style.transform = "translate3d(0, 0, 0)";
+        state.storyIndex = next;
+        storySwipeAnimating = false;
+        playCurrentStory(false);
+      }
+    };
+
+    const onEnd = (ev) => {
+      if (ev.target === incomingLayer && ev.propertyName === "transform") {
+        finishTransition();
+      }
+    };
+    if (incomingLayer) incomingLayer.addEventListener("transitionend", onEnd);
+    setTimeout(finishTransition, 320);
   }
 
   async function loadDanmakuInto(cid, engine, countEl = null, isStillCurrent = null) {
@@ -4336,12 +4906,28 @@
     }
     const resolvedUpMid = String(upMid || (scope === "story" ? state.storyUpMid : state.playerUpMid) || "");
     const isUp = (mid) => Boolean(resolvedUpMid && mid && String(mid) === resolvedUpMid);
+    const renderMedalHtml = (m) => {
+      if (!m || !m.name) return "";
+      const c1 = escapeHtml(m.color || "#5c968e");
+      const c2 = escapeHtml(m.color_end || m.color || "#5c968e");
+      const cb = escapeHtml(m.color_border || m.color || "#5c968e");
+      return `<span class="comment-medal" style="--medal-start:${c1};--medal-end:${c2};--medal-border:${cb}" title="${escapeHtml(m.name)} Lv.${Number(m.level || 0)}"><span class="comment-medal-name">${escapeHtml(m.name)}</span><span class="comment-medal-lv">${Number(m.level || 0)}</span></span>`;
+    };
+    const renderCardBgHtml = (cb) => {
+      if (!cb || !cb.image) return "";
+      const numHtml =
+        cb.is_fan && cb.num_desc
+          ? `<span class="comment-cardbg-num" style="color:${escapeHtml(cb.color || "#b8c7d8")}">${cb.num_prefix ? `<span class="comment-cardbg-prefix">${escapeHtml(cb.num_prefix)}</span>` : ""}<span>${escapeHtml(cb.num_desc)}</span></span>`
+          : "";
+      return `<div class="comment-cardbg" title="${escapeHtml(cb.name || "")}"><img class="comment-cardbg-img" src="${proxyImg(cb.image)}" loading="lazy" alt="" />${numHtml}</div>`;
+    };
     container.innerHTML = "";
     const frag = document.createDocumentFragment();
 
     for (const r of replies) {
+      const hasCardBg = Boolean(r.cardbg && r.cardbg.image);
       const itemEl = document.createElement("div");
-      itemEl.className = `comment-item${r.is_located ? " located" : ""}`;
+      itemEl.className = `comment-item${r.is_located ? " located" : ""}${hasCardBg ? " has-cardbg" : ""}`;
       if (r.rpid) itemEl.dataset.rpid = String(r.rpid);
 
       const buildSubReplyInner = (sr) => {
@@ -4352,12 +4938,14 @@
           : `<span class="sub-reply-avatar sub-reply-avatar-fallback${srMid ? " clickable" : ""}" data-mid="${srMid}">${escapeHtml((sr.uname || "?").slice(0, 1))}</span>`;
         const likeTxt = Number(sr.like || 0) > 0 ? `<span class="sub-reply-like">赞 ${fmtNum(sr.like)}</span>` : "";
         const upTag = isUp(sr.mid) ? `<span class="comment-up-tag">UP</span>` : "";
+        const srMedalHtml = renderMedalHtml(sr.medal);
         return `
           ${avHtml}
           <div class="sub-reply-body">
             <div class="sub-reply-head">
               <span class="comment-sub-user${srMid ? " clickable" : ""}" data-mid="${srMid}"${srMid ? ' title="点击进入 TA 的主页"' : ""}>${escapeHtml(sr.uname)}</span>
               ${upTag}
+              ${srMedalHtml}
             </div>
             <div class="sub-reply-text">${renderRichCommentHtml(sr.message, sr.emotes)}</div>
             <div class="sub-reply-meta">
@@ -4389,14 +4977,18 @@
       const rt = fmtCommentTime(r.ctime);
       const rMid = escapeHtml(r.mid || "");
       const rootUpTag = isUp(r.mid) ? `<span class="comment-up-tag">UP</span>` : "";
+      const rootMedalHtml = renderMedalHtml(r.medal);
+      const rootCardBgHtml = renderCardBgHtml(r.cardbg);
 
       itemEl.innerHTML = `
+        ${rootCardBgHtml}
         <img class="comment-avatar${rMid ? " clickable" : ""}" data-mid="${rMid}" src="${proxyImg(r.avatar)}" loading="lazy" alt=""${rMid ? ' title="点击进入 TA 的主页"' : ""} />
         <div class="comment-body">
           <div class="comment-head">
             <span class="comment-user${rMid ? " clickable" : ""}" data-mid="${rMid}"${rMid ? ' title="点击进入 TA 的主页"' : ""}>${escapeHtml(r.uname)}</span>
             ${rootUpTag}
             <span class="comment-lv">LV${r.level || 0}</span>
+            ${rootMedalHtml}
             ${r.is_located ? `<span class="comment-located-tag">消息定位</span>` : ""}
           </div>
           <div class="comment-text">${renderRichCommentHtml(r.message, r.emotes)}</div>
@@ -5551,13 +6143,13 @@
       if (state.view === "feed") loadFeed(true);
     });
 
-    $("themeToggleBtn").addEventListener("click", () => {
+    $("themeToggleBtn")?.addEventListener("click", () => {
       state.theme = state.theme === "dark" ? "light" : "dark";
       applyTheme();
     });
 
     // Background settings modal controls
-    $("bgSettingsBtn").addEventListener("click", () => {
+    $("bgSettingsBtn")?.addEventListener("click", () => {
       applyBgUI();
       $("bgSettingsModal").classList.remove("hidden");
     });
@@ -5690,7 +6282,7 @@
       delete getStoryVideo().dataset.audioRetried;
       setMediaSource(getStoryVideo(), $("storyAudio"), playRes.data, curTime, true);
       // Clear cached upcoming streams so future preloads use the new preferred quality
-      clearStandbyStoryVideo();
+      clearStandbyStoryVideo(true);
       storyPreloadCache.clear();
       preloadUpcomingStories();
     });
@@ -5728,7 +6320,7 @@
       populateAudioSelect($("storyAudioSelect"), playRes.data);
       delete getStoryVideo().dataset.audioRetried;
       setMediaSource(getStoryVideo(), $("storyAudio"), playRes.data, curTime, true);
-      clearStandbyStoryVideo();
+      clearStandbyStoryVideo(true);
       storyPreloadCache.clear();
       preloadUpcomingStories();
     });
@@ -5795,6 +6387,191 @@
       else if (state.view === "space" && state.spaceTab === "dynamics") loadSpaceDynamics(false);
       }
     });
+
+    // Home Feed Pull-Down-to-Refresh (supports both mouse/touch drag-down and top wheel/trackpad overscroll)
+    (() => {
+      const gridEl = $("gridView");
+      const pullEl = $("feedPullRefresh");
+      const pullTextEl = $("feedPullText");
+      if (!gridEl || !pullEl || !pullTextEl) return;
+
+      let pullPid = null;
+      let startX = 0;
+      let startY = 0;
+      let isPulling = false;
+      let pullDist = 0;
+      let isRefreshing = false;
+      let wheelAccum = 0;
+      let wheelResetTimer = null;
+      let lastRefreshTs = 0;
+      let suppressClickUntil = 0;
+
+      const PULL_TRIGGER = 56;
+      const WHEEL_TRIGGER = 170;
+
+      const canPullFeed = () =>
+        state.view === "feed" &&
+        !isRefreshing &&
+        !state.playerOpen &&
+        !state.liveOpen &&
+        (gridEl.scrollTop || 0) <= 1;
+
+      const resetPullUI = () => {
+        gridEl.classList.remove("is-pulling");
+        pullEl.classList.remove("pulling", "ready", "refreshing");
+        pullEl.style.height = "";
+        pullEl.style.opacity = "";
+        pullEl.style.marginBottom = "";
+        pullTextEl.textContent = "下拉刷新推荐";
+      };
+
+      const triggerPullRefresh = async () => {
+        const now = Date.now();
+        if (isRefreshing || now - lastRefreshTs < 1200) {
+          resetPullUI();
+          return;
+        }
+        isRefreshing = true;
+        lastRefreshTs = now;
+        wheelAccum = 0;
+        if (wheelResetTimer) {
+          clearTimeout(wheelResetTimer);
+          wheelResetTimer = null;
+        }
+        pullEl.classList.remove("pulling", "ready");
+        pullEl.style.height = "";
+        pullEl.style.opacity = "";
+        pullEl.style.marginBottom = "";
+        pullEl.classList.add("refreshing");
+        pullTextEl.textContent = "正在刷新推荐...";
+        try {
+          await loadFeed(true);
+        } finally {
+          setTimeout(() => {
+            isRefreshing = false;
+            resetPullUI();
+          }, 220);
+        }
+      };
+
+      gridEl.addEventListener("pointerdown", (e) => {
+        if (!canPullFeed()) return;
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        if (e.target?.closest?.("button, input, select, a, .card-more-btn, .card-menu")) return;
+        pullPid = e.pointerId;
+        startX = e.clientX;
+        startY = e.clientY;
+        isPulling = false;
+        pullDist = 0;
+      });
+
+      window.addEventListener("pointermove", (e) => {
+        if (pullPid === null || e.pointerId !== pullPid) return;
+        if (!canPullFeed()) {
+          pullPid = null;
+          if (isPulling) {
+            isPulling = false;
+            resetPullUI();
+          }
+          return;
+        }
+        const dx = e.clientX - startX;
+        const dy = e.clientY - startY;
+        if (!isPulling) {
+          if (dy > 12 && dy > Math.abs(dx) * 1.25) {
+            isPulling = true;
+            gridEl.classList.add("is-pulling");
+            pullEl.classList.add("pulling");
+          } else if (dy < -8) {
+            pullPid = null;
+            return;
+          } else {
+            return;
+          }
+        }
+        e.preventDefault();
+        // Smooth rubber-band damping
+        pullDist = Math.min(76, Math.max(0, (dy - 10) * 0.48));
+        pullEl.style.height = `${pullDist}px`;
+        pullEl.style.opacity = String(Math.min(1, pullDist / 38));
+        pullEl.style.marginBottom = pullDist > 8 ? "6px" : "0";
+        const ready = pullDist >= PULL_TRIGGER;
+        pullEl.classList.toggle("ready", ready);
+        pullTextEl.textContent = ready ? "松手立即换一批" : "下拉刷新推荐";
+      });
+
+      const endPullDrag = (e) => {
+        if (pullPid === null || (e && e.pointerId !== pullPid)) return;
+        pullPid = null;
+        if (!isPulling) return;
+        isPulling = false;
+        gridEl.classList.remove("is-pulling");
+        suppressClickUntil = Date.now() + 260;
+        if (pullDist >= PULL_TRIGGER && canPullFeed()) {
+          triggerPullRefresh();
+        } else {
+          resetPullUI();
+        }
+      };
+
+      window.addEventListener("pointerup", endPullDrag);
+      window.addEventListener("pointercancel", endPullDrag);
+
+      gridEl.addEventListener(
+        "click",
+        (e) => {
+          if (Date.now() < suppressClickUntil) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+          }
+        },
+        true
+      );
+
+      // Prevent native browser ghost image dragging across the app (fixes pull-to-refresh & swipe on thumbnails)
+      document.addEventListener("dragstart", (e) => {
+        if (e.target && (e.target.tagName === "IMG" || e.target.closest?.("img, .video-card, .anime-card, #storyStage"))) {
+          e.preventDefault();
+        }
+      });
+
+      // Trackpad / mouse wheel upward overscroll at top of Home Feed
+      gridEl.addEventListener(
+        "wheel",
+        (e) => {
+          if (!canPullFeed() || isPulling) return;
+          if (e.deltaY < 0) {
+            if (Date.now() - lastRefreshTs < 1400) return;
+            wheelAccum += Math.min(85, Math.abs(e.deltaY));
+            const h = Math.min(64, (wheelAccum / WHEEL_TRIGGER) * 58);
+            pullEl.classList.add("pulling");
+            pullEl.style.height = `${h}px`;
+            pullEl.style.opacity = String(Math.min(1, h / 34));
+            pullEl.style.marginBottom = h > 8 ? "6px" : "0";
+            const ready = wheelAccum >= WHEEL_TRIGGER;
+            pullEl.classList.toggle("ready", ready);
+            pullTextEl.textContent = ready ? "正在刷新推荐..." : "继续上滚刷新推荐";
+            if (wheelResetTimer) clearTimeout(wheelResetTimer);
+            if (ready) {
+              triggerPullRefresh();
+            } else {
+              wheelResetTimer = setTimeout(() => {
+                wheelAccum = 0;
+                if (!isRefreshing && !isPulling) resetPullUI();
+              }, 420);
+            }
+          } else if (wheelAccum > 0) {
+            wheelAccum = 0;
+            if (wheelResetTimer) {
+              clearTimeout(wheelResetTimer);
+              wheelResetTimer = null;
+            }
+            if (!isRefreshing && !isPulling) resetPullUI();
+          }
+        },
+        { passive: true }
+      );
+    })();
 
     // Search History & Live Suggestions Dropdown
     const SEARCH_HIST_KEY = "bili_search_history";
@@ -6430,8 +7207,8 @@
       }
     });
 
-    // Story Mode dual video slots & controls
-    const storySlots = [$("storyVideo"), $("storyVideoAlt")].filter(Boolean);
+    // Story Mode 3-slot ring buffer & controls (active / next / prev)
+    const storySlots = [$("storyVideo"), $("storyVideoAlt"), $("storyVideoPrev")].filter(Boolean);
     getStoryVideo();
     for (const vSlot of storySlots) {
       vSlot.addEventListener("playing", () => {
@@ -6443,6 +7220,7 @@
         }
         const wasLongPaused = storyPausedAt > 0 && (Date.now() - storyPausedAt) > 90 * 1000;
         storyPausedAt = 0;
+        hideFallbackStoryCards();
         $("storyLoading").classList.add("hidden");
         $("storyPauseOverlay")?.classList.add("hidden");
         $("storyPlayPauseBtn").textContent = "暂停";
@@ -6477,7 +7255,7 @@
         storyIdleReleaseTimer = setTimeout(() => {
           storyIdleReleaseTimer = null;
           if (state.view === "story" && activeStoryVideo && activeStoryVideo.paused) {
-            clearStandbyStoryVideo();
+            clearStandbyStoryVideo(true);
           }
         }, 90000);
       });
@@ -6488,8 +7266,12 @@
         refreshActiveStoryStream(vSlot.currentTime || 0);
       });
       vSlot.addEventListener("loadedmetadata", () => {
-        if (vSlot !== activeStoryVideo) return;
         syncStoryVideoOrientation(vSlot);
+      });
+      vSlot.addEventListener("loadeddata", () => {
+        if (vSlot !== activeStoryVideo) {
+          primeStandbyVideoFrame(vSlot);
+        }
       });
       vSlot.addEventListener("waiting", () => {
         if (vSlot !== activeStoryVideo) return;
@@ -6497,6 +7279,7 @@
       });
       vSlot.addEventListener("canplay", () => {
         if (vSlot !== activeStoryVideo) return;
+        if (vSlot.videoWidth > 0) hideFallbackStoryCards();
         $("storyLoading").classList.add("hidden");
       });
       vSlot.addEventListener("timeupdate", () => {
@@ -6631,18 +7414,72 @@
             isDragging = true;
             if (typeof cancelStoryHold2x === "function") cancelStoryHold2x();
             stage.classList.add("swiping");
-            track.classList.remove("animating");
+            if (storyUpscaler) storyUpscaler.setSuspended(true);
+            hideFallbackStoryCards();
+            getStoryVideo();
+            if (activeStoryVideo) activeStoryVideo.classList.remove("slot-animating");
           } else {
             return;
           }
         }
         e.preventDefault();
+        const stageH = track.clientHeight || window.innerHeight;
         // Apply rubber-band resistance at top/bottom bounds
         const atFirst = state.storyIndex <= 0 && dy > 0;
         const atLast = state.storyIndex >= state.storyList.length - 1 && dy < 0;
         const visualDy = (atFirst || atLast) ? dy * 0.28 : dy;
         lastDy = dy;
-        track.style.transform = `translate3d(0, ${visualDy}px, 0)`;
+        storyDragOffsetY = visualDy;
+
+        if (activeStoryVideo) {
+          activeStoryVideo.style.transform = `translate3d(0, ${visualDy}px, 0)`;
+        }
+        // Only reveal the single neighbor matching current drag direction (hide opposite so 2 videos NEVER overlap)
+        const nextItem = state.storyList[state.storyIndex + 1] || null;
+        const prevItem = state.storyList[state.storyIndex - 1] || null;
+        const nextCard = $("storyNextPreview");
+        const prevCard = $("storyPrevPreview");
+
+        if (visualDy < 0 && nextItem) {
+          if (prevStoryVideo && prevStoryVideo !== activeStoryVideo) {
+            prevStoryVideo.classList.remove("swipe-slot-active", "slot-animating");
+            prevStoryVideo.style.transform = "translate3d(0, 0, 0)";
+          }
+          if (prevCard) prevCard.style.visibility = "hidden";
+          if (isStandbyReadyFor(nextItem)) {
+            if (nextCard) nextCard.style.visibility = "hidden";
+            standbyStoryVideo.classList.remove("slot-animating");
+            standbyStoryVideo.classList.add("swipe-slot-active");
+            standbyStoryVideo.style.transform = `translate3d(0, ${stageH + visualDy}px, 0)`;
+          } else if (nextCard) {
+            if (standbyStoryVideo) standbyStoryVideo.classList.remove("swipe-slot-active");
+            nextCard.classList.remove("slot-animating");
+            nextCard.style.visibility = "visible";
+            nextCard.style.transform = `translate3d(0, ${stageH + visualDy}px, 0)`;
+          }
+        } else if (visualDy > 0 && prevItem) {
+          if (standbyStoryVideo && standbyStoryVideo !== activeStoryVideo) {
+            standbyStoryVideo.classList.remove("swipe-slot-active", "slot-animating");
+            standbyStoryVideo.style.transform = "translate3d(0, 0, 0)";
+          }
+          if (nextCard) nextCard.style.visibility = "hidden";
+          if (isPrevReadyFor(prevItem)) {
+            if (prevCard) prevCard.style.visibility = "hidden";
+            prevStoryVideo.classList.remove("slot-animating");
+            prevStoryVideo.classList.add("swipe-slot-active");
+            prevStoryVideo.style.transform = `translate3d(0, ${-stageH + visualDy}px, 0)`;
+          } else if (prevCard) {
+            if (prevStoryVideo) prevStoryVideo.classList.remove("swipe-slot-active");
+            prevCard.classList.remove("slot-animating");
+            prevCard.style.visibility = "visible";
+            prevCard.style.transform = `translate3d(0, ${-stageH + visualDy}px, 0)`;
+          }
+        } else {
+          if (standbyStoryVideo && standbyStoryVideo !== activeStoryVideo) standbyStoryVideo.classList.remove("swipe-slot-active");
+          if (prevStoryVideo && prevStoryVideo !== activeStoryVideo) prevStoryVideo.classList.remove("swipe-slot-active");
+          if (nextCard) nextCard.style.visibility = "hidden";
+          if (prevCard) prevCard.style.visibility = "hidden";
+        }
       });
 
       const finishSwipe = (e) => {
@@ -6671,9 +7508,34 @@
           } else if (trigger && delta < 0 && state.storyIndex <= 0) {
             toast("已经是第一条短视频了");
           }
-          track.classList.add("animating");
-          track.style.transform = "translate3d(0, 0, 0)";
-          setTimeout(() => track.classList.remove("animating"), 280);
+          const stageH = track.clientHeight || window.innerHeight;
+          storyDragOffsetY = 0;
+          if (activeStoryVideo) {
+            activeStoryVideo.classList.add("slot-animating");
+            activeStoryVideo.style.transform = "translate3d(0, 0, 0)";
+          }
+          if (standbyStoryVideo?.classList.contains("swipe-slot-active")) {
+            standbyStoryVideo.classList.add("slot-animating");
+            standbyStoryVideo.style.transform = `translate3d(0, ${stageH}px, 0)`;
+          }
+          if (prevStoryVideo?.classList.contains("swipe-slot-active")) {
+            prevStoryVideo.classList.add("slot-animating");
+            prevStoryVideo.style.transform = `translate3d(0, ${-stageH}px, 0)`;
+          }
+          const nextCard = $("storyNextPreview");
+          const prevCard = $("storyPrevPreview");
+          if (nextCard && nextCard.style.visibility === "visible") {
+            nextCard.classList.add("slot-animating");
+            nextCard.style.transform = `translate3d(0, ${stageH}px, 0)`;
+          }
+          if (prevCard && prevCard.style.visibility === "visible") {
+            prevCard.classList.add("slot-animating");
+            prevCard.style.transform = `translate3d(0, ${-stageH}px, 0)`;
+          }
+          setTimeout(() => {
+            resetIdleStorySlots();
+            if (storyUpscaler) storyUpscaler.setSuspended(false);
+          }, 290);
         }
       };
 
@@ -6734,10 +7596,13 @@
       curV.currentTime = ratio * curV.duration;
     });
 
+    $("storyAutoNextBtn").textContent = state.storyAutoNext ? "连播: 开" : "连播: 关";
     $("storyAutoNextBtn").addEventListener("click", () => {
       state.storyAutoNext = !state.storyAutoNext;
+      localStorage.setItem("bili_story_auto_next", state.storyAutoNext ? "1" : "0");
       getStoryVideo().loop = !state.storyAutoNext;
       $("storyAutoNextBtn").textContent = state.storyAutoNext ? "连播: 开" : "连播: 关";
+      syncSettingsPageUI();
     });
 
     const syncAutoMusicBtn = () => {
@@ -6896,7 +7761,12 @@
           loadStoryComments(curItem.aid);
         }
       }
-      if (storyDanmaku) setTimeout(() => storyDanmaku.resize(), 60);
+      const resizeAfterDrawer = () => {
+        if (storyDanmaku) storyDanmaku.resize();
+        if (storyUpscaler) storyUpscaler.resize(true);
+      };
+      setTimeout(resizeAfterDrawer, 60);
+      setTimeout(resizeAfterDrawer, 260);
     };
     $("storyCommentToggleBtn").addEventListener("click", () => toggleStoryDrawer());
     $("closeStoryDrawerBtn").addEventListener("click", () => toggleStoryDrawer(false));
@@ -8680,6 +9550,276 @@
   }
 
   // ------------------------------------------------------------------
+  // Unified Settings Page (设置页)
+  // ------------------------------------------------------------------
+  function syncSettingsPageUI() {
+    document.querySelectorAll("#setThemeSeg .settings-seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.themeVal === state.theme);
+    });
+    const fRange = $("setFontScaleRange");
+    const fVal = $("setFontScaleVal");
+    if (fRange) fRange.value = String(state.fontScale);
+    if (fVal) fVal.textContent = `${state.fontScale}%`;
+    document.querySelectorAll("#setFontPresets .settings-preset-btn").forEach((btn) => {
+      btn.classList.toggle("active", Number(btn.dataset.scale) === state.fontScale);
+    });
+    $("setAutoContrastSwitch")?.classList.toggle("on", state.autoContrast);
+
+    const sBlur = $("setBgBlurRange");
+    const sBlurV = $("setBgBlurVal");
+    const sDim = $("setBgDimRange");
+    const sDimV = $("setBgDimVal");
+    if (sBlur) sBlur.value = String(state.bg.blur);
+    if (sBlurV) sBlurV.textContent = `${state.bg.blur}px`;
+    if (sDim) sDim.value = String(state.bg.dim);
+    if (sDimV) sDimV.textContent = `${state.bg.dim}%`;
+
+    const qSel = $("setQualitySelect");
+    if (qSel) qSel.value = String(state.quality);
+    const aSel = $("setAudioSelect");
+    if (aSel) aSel.value = String(state.audioQuality);
+    const uSel = $("setUpscaleSelect");
+    if (uSel) uSel.value = state.upscaleMode || "off";
+
+    $("setSubEnabledSwitch")?.classList.toggle("on", Boolean(state.sub.enabled));
+    document.querySelectorAll("#setSubSizeSeg .settings-seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.subSize === (state.sub.size || "md"));
+    });
+    $("setSubBgSwitch")?.classList.toggle("on", Boolean(state.sub.bg));
+
+    $("setDmEnabledSwitch")?.classList.toggle("on", Boolean(state.dm.enabled));
+    const dmSz = $("setDmSizeRange");
+    const dmSzV = $("setDmSizeVal");
+    if (dmSz) dmSz.value = String(state.dm.fontScale || 100);
+    if (dmSzV) dmSzV.textContent = `${state.dm.fontScale || 100}%`;
+    const dmOp = $("setDmOpacityRange");
+    const dmOpV = $("setDmOpacityVal");
+    const opPct = Math.round(Number(state.dm.opacity ?? 88));
+    if (dmOp) dmOp.value = String(opPct);
+    if (dmOpV) dmOpV.textContent = `${opPct}%`;
+    const dmArea = $("setDmAreaSelect");
+    if (dmArea) dmArea.value = String(state.dm.areaRatio ?? 0.75);
+    const dmSpd = $("setDmSpeedSelect");
+    if (dmSpd) {
+      const sp = Number(state.dm.speedScale || 100);
+      dmSpd.value = sp <= 85 ? "75" : (sp >= 115 ? "130" : "100");
+    }
+    $("setDmBlockColorSwitch")?.classList.toggle("on", Boolean(state.dm.blockColor));
+
+    $("setStoryAutoNextSwitch")?.classList.toggle("on", Boolean(state.storyAutoNext));
+    $("setStoryAutoMusicSwitch")?.classList.toggle("on", Boolean(state.storyAutoMusic));
+    $("setPhoneTopmostSwitch")?.classList.toggle("on", Boolean(state.phoneTopmost));
+
+    const verDesc = $("setVersionDesc");
+    if (verDesc) verDesc.textContent = `当前版本 v${state.appVersion || "1.0.10"}`;
+    const histDesc = $("setSearchHistDesc");
+    if (histDesc) {
+      try {
+        const arr = JSON.parse(localStorage.getItem("bili_search_history") || "[]");
+        const cnt = Array.isArray(arr) ? arr.length : 0;
+        histDesc.textContent = cnt > 0 ? `当前已保存 ${cnt} 条本地搜索历史` : "当前暂无搜索历史记录";
+      } catch {
+        histDesc.textContent = "管理本地保存的搜索历史词条";
+      }
+    }
+    applyAutoHomeContrast();
+  }
+
+  function initSettingsPage() {
+    document.querySelectorAll("#setThemeSeg .settings-seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.themeVal;
+        if (!next || next === state.theme) return;
+        state.theme = next;
+        applyTheme();
+      });
+    });
+
+    $("setFontScaleRange")?.addEventListener("input", (e) => {
+      state.fontScale = Number(e.target.value || 110);
+      applyFontScale();
+    });
+    $("setFontScaleResetBtn")?.addEventListener("click", () => {
+      state.fontScale = 110;
+      applyFontScale();
+      toast("界面字体已恢复默认 (110%)");
+    });
+    document.querySelectorAll("#setFontPresets .settings-preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.fontScale = Number(btn.dataset.scale || 110);
+        applyFontScale();
+      });
+    });
+
+    $("setAutoContrastSwitch")?.addEventListener("click", () => {
+      state.autoContrast = !state.autoContrast;
+      applyAutoHomeContrast();
+      toast(state.autoContrast ? "已开启首页文字对比度自动调节" : "已关闭首页文字对比度自动调节");
+    });
+
+    $("setBgUploadBtn")?.addEventListener("click", () => $("bgFileInput")?.click());
+    $("setBgModalBtn")?.addEventListener("click", () => {
+      applyBgUI();
+      $("bgSettingsModal")?.classList.remove("hidden");
+    });
+    $("setBgClearBtn")?.addEventListener("click", async () => {
+      await apiPost("/api/bg/clear");
+      state.bg = { ...DEFAULT_BG_CFG };
+      bgSampleCache = { key: "", meanLum: 0.12, stdLum: 0.05 };
+      applyBgUI();
+      toast("背景外观已恢复默认");
+    });
+    $("setBgDimRange")?.addEventListener("input", (e) => {
+      state.bg.dim = Number(e.target.value);
+      applyBgUI();
+    });
+    $("setBgBlurRange")?.addEventListener("input", (e) => {
+      state.bg.blur = Number(e.target.value);
+      applyBgUI();
+    });
+
+    $("setQualitySelect")?.addEventListener("change", (e) => {
+      const qn = Number(e.target.value || 80);
+      state.quality = qn;
+      localStorage.setItem("bili_qn", String(qn));
+      clearStandbyStoryVideo(true);
+      storyPreloadCache.clear();
+      toast(`默认清晰度已设为 ${QN_LABELS[qn] || `${qn}P`}`);
+    });
+
+    $("setAudioSelect")?.addEventListener("change", (e) => {
+      const aqn = Number(e.target.value || 0);
+      state.audioQuality = aqn;
+      localStorage.setItem("bili_aqn", String(aqn));
+      clearStandbyStoryVideo(true);
+      storyPreloadCache.clear();
+      toast(`默认音质已更新：${e.target.selectedOptions[0]?.textContent || ""}`);
+    });
+
+    $("setUpscaleSelect")?.addEventListener("change", (e) => {
+      state.upscaleMode = e.target.value || "off";
+      syncUpscalerUI();
+      toast(`AI 实时超分：${e.target.selectedOptions[0]?.textContent || state.upscaleMode}`);
+    });
+
+    $("setSubEnabledSwitch")?.addEventListener("click", () => {
+      state.sub.enabled = !state.sub.enabled;
+      saveSubSettings();
+      syncSubtitleUI("main");
+      syncSubtitleUI("story");
+      syncSettingsPageUI();
+    });
+    document.querySelectorAll("#setSubSizeSeg .settings-seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.sub.size = btn.dataset.subSize || "md";
+        saveSubSettings();
+        syncSubtitleUI("main");
+        syncSubtitleUI("story");
+        syncSettingsPageUI();
+      });
+    });
+    $("setSubBgSwitch")?.addEventListener("click", () => {
+      state.sub.bg = !state.sub.bg;
+      saveSubSettings();
+      syncSubtitleUI("main");
+      syncSubtitleUI("story");
+      syncSettingsPageUI();
+    });
+
+    $("setDmEnabledSwitch")?.addEventListener("click", () => {
+      state.dm.enabled = !state.dm.enabled;
+      syncDanmakuUI();
+      syncSettingsPageUI();
+    });
+    $("setDmSizeRange")?.addEventListener("input", (e) => {
+      state.dm.fontScale = Number(e.target.value || 100);
+      syncDanmakuUI();
+      const v = $("setDmSizeVal");
+      if (v) v.textContent = `${state.dm.fontScale}%`;
+    });
+    $("setDmOpacityRange")?.addEventListener("input", (e) => {
+      const pct = Number(e.target.value || 88);
+      state.dm.opacity = Math.max(20, Math.min(100, pct));
+      syncDanmakuUI();
+      const v = $("setDmOpacityVal");
+      if (v) v.textContent = `${state.dm.opacity}%`;
+    });
+    $("setDmAreaSelect")?.addEventListener("change", (e) => {
+      state.dm.areaRatio = Number(e.target.value || 0.75);
+      syncDanmakuUI();
+    });
+    $("setDmSpeedSelect")?.addEventListener("change", (e) => {
+      state.dm.speedScale = Number(e.target.value || 100);
+      syncDanmakuUI();
+    });
+    $("setDmBlockColorSwitch")?.addEventListener("click", () => {
+      state.dm.blockColor = !state.dm.blockColor;
+      syncDanmakuUI();
+      syncSettingsPageUI();
+    });
+
+    $("setStoryAutoNextSwitch")?.addEventListener("click", () => {
+      state.storyAutoNext = !state.storyAutoNext;
+      localStorage.setItem("bili_story_auto_next", state.storyAutoNext ? "1" : "0");
+      const v = getStoryVideo();
+      if (v) v.loop = !state.storyAutoNext;
+      const btn = $("storyAutoNextBtn");
+      if (btn) btn.textContent = state.storyAutoNext ? "连播: 开" : "连播: 关";
+      syncSettingsPageUI();
+    });
+    $("setStoryAutoMusicSwitch")?.addEventListener("click", () => {
+      state.storyAutoMusic = !state.storyAutoMusic;
+      localStorage.setItem("bili_story_auto_music", state.storyAutoMusic ? "1" : "0");
+      const btn = $("storyAutoMusicBtn");
+      if (btn) btn.textContent = state.storyAutoMusic ? "识曲: 开" : "识曲: 关";
+      syncSettingsPageUI();
+    });
+    $("setPhoneTopmostSwitch")?.addEventListener("click", () => {
+      togglePhoneTopmost();
+      syncSettingsPageUI();
+    });
+
+    $("setClearSearchHistBtn")?.addEventListener("click", () => {
+      try { localStorage.removeItem("bili_search_history"); } catch {}
+      syncSettingsPageUI();
+      toast("已清空搜索历史");
+    });
+    $("setCheckUpdateBtn")?.addEventListener("click", () => {
+      checkForUpdates(true);
+    });
+    $("setResetAllBtn")?.addEventListener("click", async () => {
+      state.theme = "dark";
+      state.fontScale = 110;
+      state.autoContrast = true;
+      state.quality = 80;
+      state.audioQuality = 0;
+      state.upscaleMode = "off";
+      state.dm = { ...DEFAULT_DM_CFG };
+      state.sub = { enabled: false, prefLan: "", size: "md", bg: true };
+      state.storyAutoNext = true;
+      state.storyAutoMusic = true;
+      state.phoneTopmost = false;
+      localStorage.setItem("bili_qn", "80");
+      localStorage.setItem("bili_aqn", "0");
+      localStorage.setItem("bili_story_auto_next", "1");
+      localStorage.setItem("bili_story_auto_music", "1");
+      localStorage.setItem("bili_phone_topmost", "0");
+      saveSubSettings();
+      applyFontScale();
+      applyTheme();
+      syncDanmakuUI();
+      syncUpscalerUI();
+      syncSubtitleUI("main");
+      syncSubtitleUI("story");
+      syncPhoneModeUI();
+      syncSettingsPageUI();
+      toast("所有常规设置已恢复默认值");
+    });
+
+    syncSettingsPageUI();
+  }
+
+  // ------------------------------------------------------------------
   // Bootstrap
   // ------------------------------------------------------------------
   async function boot() {
@@ -8699,11 +9839,13 @@
       if (navigator.sendBeacon) navigator.sendBeacon("/api/bye");
     });
 
+    applyFontScale();
     applyTheme();
     initGlassSelects();
     initGlassTooltips();
     initSelectionSearchBar();
     initEvents();
+    initSettingsPage();
     bindUpdateEvents();
     bindMessageEvents();
     await Promise.all([refreshStatus(), detectHardware4k120Codecs()]);

@@ -1239,6 +1239,60 @@ class BiliClient:
             }
         return dash_res if dash_res.get("code") != 0 else mp4_res
 
+    @staticmethod
+    def _extract_comment_badges(member: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        def _int_hex(val: Any, fallback: str) -> str:
+            try:
+                n = int(val)
+                if n > 0:
+                    return f"#{n & 0xFFFFFF:06x}"
+            except (TypeError, ValueError):
+                pass
+            return fallback
+
+        medal = None
+        fd = member.get("fans_detail")
+        if isinstance(fd, dict) and fd.get("medal_name"):
+            medal = {
+                "name": str(fd.get("medal_name") or "").strip(),
+                "level": int(fd.get("level") or 0),
+                "color": _int_hex(fd.get("medal_color"), "#5c968e"),
+                "color_end": _int_hex(fd.get("medal_color_end") or fd.get("medal_color"), "#5c968e"),
+                "color_border": _int_hex(fd.get("medal_color_border") or fd.get("medal_color"), "#5c968e"),
+            }
+
+        cardbg = None
+        us = member.get("user_sailing") or {}
+        us2 = member.get("user_sailing_v2") or {}
+        raw_cb = us.get("cardbg") if isinstance(us, dict) else None
+        if not isinstance(raw_cb, dict) or not raw_cb.get("image"):
+            raw_cb = us2.get("card_bg") if isinstance(us2, dict) else None
+        if isinstance(raw_cb, dict) and raw_cb.get("image"):
+            img_url = str(raw_cb.get("image") or "").strip()
+            if img_url.startswith("//"):
+                img_url = "https:" + img_url
+            elif img_url.startswith("http://"):
+                img_url = "https://" + img_url[7:]
+            fan = raw_cb.get("fan") if isinstance(raw_cb.get("fan"), dict) else {}
+            num_desc = str(fan.get("num_desc") or "").strip()
+            num_prefix = str(fan.get("num_prefix") or ("NO." if num_desc else "")).strip()
+            color = str(fan.get("color") or "").strip()
+            if not color:
+                cf = fan.get("color_format") if isinstance(fan.get("color_format"), dict) else {}
+                cols = cf.get("colors") if isinstance(cf.get("colors"), list) else []
+                if cols and isinstance(cols[0], str):
+                    c0 = cols[0].strip()
+                    color = c0[:7] if c0.startswith("#") and len(c0) >= 7 else c0
+            cardbg = {
+                "name": str(raw_cb.get("name") or "").strip(),
+                "image": img_url,
+                "is_fan": bool(fan.get("is_fan") and num_desc),
+                "num_prefix": num_prefix,
+                "num_desc": num_desc,
+                "color": color or "#b8c7d8",
+            }
+        return medal, cardbg
+
     def get_comments(self, aid: str, pn: int = 1, sort: int = 2) -> dict[str, Any]:
         # sort: 2 = hot, 0 = latest
         res = self._request_json(
@@ -1274,12 +1328,14 @@ class BiliClient:
             for sr in (r.get("replies") or [])[:3]:
                 sm = sr.get("member") or {}
                 sc = sr.get("content") or {}
+                sr_medal, _ = self._extract_comment_badges(sm)
                 sub_replies.append(
                     {
                         "rpid": str(sr.get("rpid", "")),
                         "mid": str(sm.get("mid") or ""),
                         "uname": sm.get("uname", ""),
                         "avatar": sm.get("avatar", ""),
+                        "medal": sr_medal,
                         "message": sc.get("message", ""),
                         "emotes": extract_emotes(sc),
                         "like": sr.get("like", 0),
@@ -1291,6 +1347,7 @@ class BiliClient:
                 for p in (content.get("pictures") or [])
                 if p.get("img_src")
             ]
+            r_medal, r_cardbg = self._extract_comment_badges(member)
             replies.append(
                 {
                     "rpid": str(r.get("rpid", "")),
@@ -1298,6 +1355,8 @@ class BiliClient:
                     "uname": member.get("uname", ""),
                     "avatar": member.get("avatar", ""),
                     "level": (member.get("level_info") or {}).get("current_level", 0),
+                    "medal": r_medal,
+                    "cardbg": r_cardbg,
                     "message": content.get("message", ""),
                     "emotes": extract_emotes(content),
                     "pictures": pics,
@@ -2262,12 +2321,14 @@ class BiliClient:
                 for k, v in (content.get("emote") or {}).items()
                 if isinstance(v, dict) and v.get("url")
             }
+            sr_medal, _ = self._extract_comment_badges(member)
             replies.append(
                 {
                     "rpid": str(r.get("rpid", "")),
                     "mid": str(member.get("mid") or ""),
                     "uname": member.get("uname", ""),
                     "avatar": member.get("avatar", ""),
+                    "medal": sr_medal,
                     "message": content.get("message", ""),
                     "emotes": emotes,
                     "like": r.get("like", 0),
@@ -3563,12 +3624,14 @@ class BiliClient:
             sm = sr.get("member") or {}
             sc = sr.get("content") or {}
             sr_id = str(sr.get("rpid") or "")
+            sr_medal, _ = self._extract_comment_badges(sm)
             sub_replies.append(
                 {
                     "rpid": sr_id,
                     "mid": str(sm.get("mid") or ""),
                     "uname": sm.get("uname", ""),
                     "avatar": sm.get("avatar", ""),
+                    "medal": sr_medal,
                     "message": sc.get("message", ""),
                     "emotes": _fmt_emotes(sc),
                     "like": sr.get("like", 0),
@@ -3578,12 +3641,15 @@ class BiliClient:
             )
 
         root_id_str = str(root_obj.get("rpid") or root_rpid)
+        root_medal, root_cardbg = self._extract_comment_badges(member)
         formatted = {
             "rpid": root_id_str,
             "mid": str(member.get("mid") or ""),
             "uname": member.get("uname", ""),
             "avatar": member.get("avatar", ""),
             "level": (member.get("level_info") or {}).get("current_level", 0),
+            "medal": root_medal,
+            "cardbg": root_cardbg,
             "message": content.get("message", ""),
             "emotes": _fmt_emotes(content),
             "pictures": pics,
