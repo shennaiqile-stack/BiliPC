@@ -83,7 +83,7 @@
     prevView: "feed",
     loggedIn: false,
     user: null,
-    appVersion: "1.0.10",
+    appVersion: "1.0.11",
     imgOrigin: "",
     updateInfo: null,
     updatePollTimer: null,
@@ -97,6 +97,8 @@
     autoContrast: localStorage.getItem("bili_auto_contrast") !== "0",
     upscaleMode: localStorage.getItem("bili_upscale") || "off",
     upscaleSplit: false,
+    gpuInfo: null,
+    browserGpuRenderer: "",
     dm: loadDmCfg(),
     bg: loadBgCfg(),
     phoneMode: false,
@@ -209,19 +211,118 @@
   let storyUpscaler = null;
   let liveUpscaler = null;
 
+  function detectBrowserGpuRenderer() {
+    if (state.browserGpuRenderer) return state.browserGpuRenderer;
+    try {
+      const c = document.createElement("canvas");
+      const gl = c.getContext("webgl2") || c.getContext("webgl");
+      if (gl) {
+        const ext = gl.getExtension("WEBGL_debug_renderer_info");
+        if (ext) {
+          state.browserGpuRenderer = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || "");
+        }
+      }
+    } catch {}
+    return state.browserGpuRenderer;
+  }
+
+  function syncRtxVsrPanelUI() {
+    const info = state.gpuInfo;
+    const nameEl = $("rtxGpuName");
+    const statusEl = $("rtxChannelStatus");
+    const restartBtn = $("rtxRestartBtn");
+    const dgpuSw = $("setForceDgpuSwitch");
+    const hintEl = $("rtxVsrHint");
+    if (!nameEl || !statusEl) return;
+
+    const renderer = detectBrowserGpuRenderer();
+    const onNvidia = /nvidia|rtx|geforce/i.test(renderer);
+    const isRtxMode = state.upscaleMode === "rtx_vsr";
+
+    if (dgpuSw && info) dgpuSw.classList.toggle("on", Boolean(info.force_dgpu));
+    if (restartBtn && info) restartBtn.classList.toggle("hidden", !info.needs_restart);
+
+    if (!info) {
+      nameEl.textContent = "正在检测显卡硬件...";
+      statusEl.textContent = "检测中";
+      statusEl.classList.remove("warn");
+      return;
+    }
+
+    if (info.has_rtx) {
+      nameEl.textContent = `${info.gpu_name}${info.driver_version ? ` · 驱动 ${info.driver_version}` : ""}`;
+      if (info.needs_restart) {
+        statusEl.textContent = "需重启应用生效";
+        statusEl.classList.add("warn");
+      } else if (!onNvidia) {
+        statusEl.textContent = "当前在核显 · 请开启独显直通并重启";
+        statusEl.classList.add("warn");
+      } else if (isRtxMode) {
+        statusEl.textContent = "✓ 独显直通已激活";
+        statusEl.classList.remove("warn");
+      } else {
+        statusEl.textContent = "RTX 就绪（当前未选 RTX 模式）";
+        statusEl.classList.add("warn");
+      }
+      if (hintEl) {
+        hintEl.textContent =
+          "已在 Edge 底层启用 NVIDIA VSR 硬件覆盖层直通，且自动避让 WebGL 截帧。请确保已在 NVIDIA App →「系统 → 视频」中勾选「超分辨率」（推荐质量 3–4 档），播放 480P/720P/1080P 视频时即自动调用 RTX Tensor Core 实时超分。";
+      }
+    } else if (info.has_nvidia) {
+      nameEl.textContent = `${info.gpu_name}${info.driver_version ? ` · 驱动 ${info.driver_version}` : ""}`;
+      statusEl.textContent = "非 RTX 显卡（需 RTX 20 系及以上）";
+      statusEl.classList.add("warn");
+    } else {
+      nameEl.textContent = renderer ? `当前渲染器：${renderer.replace(/^ANGLE\s*\(|\)$/g, "").slice(0, 48)}` : "未检测到 NVIDIA RTX 显卡";
+      statusEl.textContent = "建议使用 WebGL 超分";
+      statusEl.classList.add("warn");
+    }
+  }
+
+  async function refreshGpuInfo() {
+    const res = await apiGet("/api/gpu/info");
+    if (res.code !== 0 || !res.data) return;
+    state.gpuInfo = res.data;
+    detectBrowserGpuRenderer();
+    if (res.data.has_rtx && localStorage.getItem("bili_rtx_vsr_init") !== "1") {
+      localStorage.setItem("bili_rtx_vsr_init", "1");
+      if (!state.upscaleMode || state.upscaleMode === "off") {
+        state.upscaleMode = "rtx_vsr";
+        syncUpscalerUI();
+      }
+    }
+    syncRtxVsrPanelUI();
+  }
+
   function syncUpscalerUI() {
     localStorage.setItem("bili_upscale", state.upscaleMode);
     const mode = state.upscaleMode;
+    const isRtxVsr = mode === "rtx_vsr";
+    const webglMode = isRtxVsr ? "off" : mode;
 
     if ($("playerUpscaleSelect")) $("playerUpscaleSelect").value = mode;
     if ($("storyUpscaleSelect")) $("storyUpscaleSelect").value = mode;
     if ($("liveUpscaleSelect")) $("liveUpscaleSelect").value = mode;
+    if ($("setUpscaleSelect")) $("setUpscaleSelect").value = mode;
 
-    // Only keep GPU loop active on the currently visible player
-    if (mainUpscaler) mainUpscaler.setMode(state.playerOpen ? mode : "off", false);
-    if (liveUpscaler) liveUpscaler.setMode(state.liveOpen ? mode : "off", false);
+    document.body.classList.toggle("rtx-vsr-active", isRtxVsr);
+
+    // When RTX Hardware VSR is active, keep all WebGL <canvas> upscalers OFF so Edge promotes <video> to DirectComposition D3D11 hardware overlay!
+    if (mainUpscaler) mainUpscaler.setMode(state.playerOpen ? webglMode : "off", false);
+    if (liveUpscaler) liveUpscaler.setMode(state.liveOpen ? webglMode : "off", false);
     if (storyUpscaler) {
-      storyUpscaler.setMode(state.view === "story" && !state.playerOpen && !state.liveOpen ? mode : "off", false);
+      storyUpscaler.setMode(state.view === "story" && !state.playerOpen && !state.liveOpen ? webglMode : "off", false);
+    }
+
+    if (isRtxVsr && state.gpuInfo && !state.gpuInfo.rtx_vsr) {
+      apiPost("/api/gpu/config", { rtx_vsr: true }).then((r) => {
+        if (r.code === 0 && r.data) {
+          state.gpuInfo = r.data;
+          syncRtxVsrPanelUI();
+        }
+      });
+    } else {
+      syncRtxVsrPanelUI();
     }
   }
 
@@ -1517,6 +1618,7 @@
       btn.classList.toggle("active", btn.dataset.size === bg.size);
     });
     applyAutoHomeContrast();
+    syncRtxVsrPanelUI();
   }
 
   async function refreshStatus() {
@@ -1788,7 +1890,7 @@
 
       card.innerHTML = `
         <div class="thumb-wrap">
-          <img src="${proxyImg(item.cover, "@512w_320h_1c.webp")}" loading="lazy" alt="" />
+          <img src="${proxyImg(item.cover, "@512w_320h_1c.webp")}" loading="lazy" decoding="async" alt="" />
           ${badgeHtml}
           <div class="thumb-overlay">
             <div class="thumb-stats">
@@ -2827,6 +2929,7 @@
           <span>关注 ${fmtNum(c.attention)}</span>
           <span>获赞 ${fmtNum(c.likes)}</span>
           <span>投稿 ${res.data.total || 0}</span>
+          ${c.location ? `<span class="space-location"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-6-5.33-6-10a6 6 0 1 1 12 0c0 4.67-6 10-6 10z"/><circle cx="12" cy="11" r="2.2"/></svg>${escapeHtml(c.location)}</span>` : ""}
         </div>
       </div>
       <button class="follow-btn ${c.following ? "following" : ""}" id="spaceFollowBtn">
@@ -3680,8 +3783,12 @@
           entry.fetchedAt = nowTs;
           item.cid = entry.cid;
 
-          // Pre-buffer initial 3MB video + 512KB audio into local backend RAM cache
-          if (warmVideoBuffer && storyPreloadCache.has(item.aid)) {
+          // For immediate next video, warm standby <video> directly (avoids double-downloading same video via /api/prefetch + dash.js!)
+          const immediateNext = state.storyList[state.storyIndex + 1];
+          if (immediateNext && immediateNext.aid === item.aid) {
+            warmStandbyStoryVideo(item, playRes.data);
+          } else if (warmVideoBuffer && storyPreloadCache.has(item.aid)) {
+            // For idx+2 (not yet in standby <video>), gently prefetch initial bytes into local RAM cache
             entry.prefetched = true;
             apiPost("/api/prefetch", {
               mpd_key: playRes.data.mpd_key || "",
@@ -3689,34 +3796,22 @@
               audio_url: playRes.data.audio_url || "",
             }).catch(() => {});
           }
-          // Pre-decode the immediate next or prev video in the corresponding ring-buffer <video> for 0ms swipe!
-          const immediateNext = state.storyList[state.storyIndex + 1];
-          const immediatePrev = state.storyList[state.storyIndex - 1];
-          if (immediateNext && immediateNext.aid === item.aid) {
-            warmStandbyStoryVideo(item, playRes.data);
-          } else if (immediatePrev && immediatePrev.aid === item.aid) {
-            warmPrevStoryVideo(item, playRes.data);
-          }
         } else {
           // Remove failed preload so switching to this video retries cleanly
           storyPreloadCache.delete(item.aid);
         }
       })();
     } else if (warmVideoBuffer && entry.playData?.url) {
-      if (!entry.prefetched) {
+      const immediateNext = state.storyList[state.storyIndex + 1];
+      if (immediateNext && immediateNext.aid === item.aid) {
+        warmStandbyStoryVideo(item, entry.playData);
+      } else if (!entry.prefetched) {
         entry.prefetched = true;
         apiPost("/api/prefetch", {
           mpd_key: entry.playData.mpd_key || "",
           video_url: entry.playData.url || "",
           audio_url: entry.playData.audio_url || "",
         }).catch(() => {});
-      }
-      const immediateNext = state.storyList[state.storyIndex + 1];
-      const immediatePrev = state.storyList[state.storyIndex - 1];
-      if (immediateNext && immediateNext.aid === item.aid) {
-        warmStandbyStoryVideo(item, entry.playData);
-      } else if (immediatePrev && immediatePrev.aid === item.aid) {
-        warmPrevStoryVideo(item, entry.playData);
       }
     }
   }
@@ -3728,12 +3823,12 @@
     preloadTimers.forEach((t) => clearTimeout(t));
     preloadTimers = [];
 
-    // Stagger preloading the next 3 vertical videos (0ms / 900ms / 1800ms) so active playback stays silky smooth
-    for (let offset = 1; offset <= 3; offset++) {
+    // Stagger preloading only next 2 videos (idx+1 via standby decoder, idx+2 via RAM prefix) so HTTP/1.1 sockets never starve active playback
+    for (let offset = 1; offset <= 2; offset++) {
       const idx = state.storyIndex + offset;
       if (idx < state.storyList.length) {
         const targetItem = state.storyList[idx];
-        const delay = (offset - 1) * 900;
+        const delay = offset === 1 ? 0 : 1200;
         if (delay === 0) {
           preloadStoryItem(targetItem, true);
         } else {
@@ -3743,20 +3838,6 @@
             }, delay)
           );
         }
-      }
-    }
-    // If previous slot isn't already holding storyIndex - 1 (e.g. after consecutive upward swipes), warm it gently after 380ms
-    const prevIdx = state.storyIndex - 1;
-    if (prevIdx >= 0) {
-      const prevTarget = state.storyList[prevIdx];
-      if (prevTarget && !isPrevReadyFor(prevTarget)) {
-        preloadTimers.push(
-          setTimeout(() => {
-            if (state.view === "story" && state.storyList[state.storyIndex - 1]?.aid === prevTarget.aid && !isPrevReadyFor(prevTarget)) {
-              preloadStoryItem(prevTarget, true);
-            }
-          }, 380)
-        );
       }
     }
     // Keep queue well-stocked (at least 8 upcoming videos, even during rapid scrolling)
@@ -4213,6 +4294,7 @@
   // Short-Video Automatic Music Recognition (Bilibili BGM + Acoustic Shazam)
   // ------------------------------------------------------------------
   const storyMusicCache = new Map();
+  const storyBgmChecked = new Set();
   let storyMusicAbort = null;
   let storyMusicTimer = null;
   let storyMusicSeq = 0;
@@ -4342,8 +4424,8 @@
       const hasMv = Boolean(cur.mv_bvid || cur.mv_aid);
       mvBtn?.classList.toggle("hidden", !hasMv);
     } else {
-      if (titleEl) titleEl.textContent = "暂未识别到背景音乐";
-      if (artistEl) artistEl.textContent = "可能为纯人声/音效，或可点击下方按当前片段重新识曲";
+      if (titleEl) titleEl.textContent = cur?.errorHint ? "暂时无法完成识曲" : "暂未识别到背景音乐";
+      if (artistEl) artistEl.textContent = cur?.errorHint || "可能为纯人声/音效，或可点击下方按当前片段重新识曲";
       albumEl?.classList.add("hidden");
       if (coverImg) { coverImg.src = ""; coverImg.classList.add("hidden"); }
       fallback?.classList.remove("hidden");
@@ -4369,8 +4451,18 @@
     storyMusicTimer = setTimeout(() => {
       storyMusicTimer = null;
       if (playSeq !== storyPlaySeq || state.view !== "story") return;
+      const curV = getStoryVideo();
+      // If active video is still buffering initial frames, wait briefly so music recognition never steals startup sockets
+      if (curV && curV.readyState < 3 && !curV.paused) {
+        storyMusicTimer = setTimeout(() => {
+          storyMusicTimer = null;
+          if (playSeq !== storyPlaySeq || state.view !== "story") return;
+          runStoryMusicRecognition(item, entry, playSeq, false, -1);
+        }, 900);
+        return;
+      }
       runStoryMusicRecognition(item, entry, playSeq, false, -1);
-    }, 260);
+    }, 1250);
   }
 
   async function runStoryMusicRecognition(item, entry, playSeq, forceAcoustic = false, targetTimeSec = -1) {
@@ -4388,22 +4480,30 @@
       state.view !== "story" ||
       state.storyList[state.storyIndex]?.aid !== item.aid;
 
-    renderStoryMusicUI("scanning", { statusText: forceAcoustic ? "声纹识别当前片段..." : "正在识别背景音乐..." }, fallbackCov);
+    renderStoryMusicUI("scanning", { statusText: forceAcoustic ? "正在识别当前片段..." : "正在识别背景音乐..." }, fallbackCov);
 
-    // Stage 1: Instant Bilibili official BGM detection
-    if (!forceAcoustic) {
+    // Stage 1: Instant Bilibili official BGM detection (unlimited, zero Shazam quota!)
+    // Also run on manual click if we haven't checked Bilibili official BGM for this video yet.
+    if (!forceAcoustic || !storyBgmChecked.has(item.aid)) {
       try {
         const bgmRes = await apiGet(`/api/story/music?aid=${encodeURIComponent(item.aid)}&cid=${encodeURIComponent(cid)}`);
         if (isStale()) return;
-        if (bgmRes.code === 0 && bgmRes.data?.found && bgmRes.data?.title) {
-          storyMusicCache.set(item.aid, bgmRes.data);
-          renderStoryMusicUI("found", bgmRes.data, fallbackCov);
-          return;
+        if (bgmRes.code === 0) {
+          storyBgmChecked.add(item.aid);
+          if (bgmRes.data?.found && bgmRes.data?.title) {
+            storyMusicCache.set(item.aid, bgmRes.data);
+            renderStoryMusicUI("found", bgmRes.data, fallbackCov);
+            if (forceAcoustic) {
+              toast(`识别成功：《${bgmRes.data.title}》`);
+            }
+            return;
+          }
         }
       } catch {}
-      // Let video settle briefly before fetching audio bytes for acoustic fingerprinting
-      await new Promise((r) => setTimeout(r, 380));
-      if (isStale()) return;
+      if (!forceAcoustic) {
+        await new Promise((r) => setTimeout(r, 320));
+        if (isStale()) return;
+      }
     }
 
     // Stage 2: Browser-native Acoustic Fingerprinting (Shazam)
@@ -4411,45 +4511,72 @@
       renderStoryMusicUI("none", null, fallbackCov);
       return;
     }
-    renderStoryMusicUI("scanning", { statusText: "声纹听歌识曲中..." }, fallbackCov);
+    renderStoryMusicUI("scanning", { statusText: forceAcoustic ? "声纹识别当前片段..." : "声纹听歌识曲中..." }, fallbackCov);
 
     let sig = null;
+    let liveMuted = false;
+    let decodeFailed = false;
     try {
       const pd = entry?.playData || getStoryVideo()?._playMeta || null;
-      let audioUrl = "";
+      const audioUrls = [];
       if (pd?.mode === "dash" && pd?.mpd_key) {
-        audioUrl = `/proxy/dash/${encodeURIComponent(pd.mpd_key)}/audio.m4s`;
+        // Dedicated Web-Audio-decodable AAC track (avoids Dolby EC-3 & huge Hi-Res FLAC!)
+        audioUrls.push(`/proxy/dash/${encodeURIComponent(pd.mpd_key)}/recog.m4s`);
+        audioUrls.push(`/proxy/dash/${encodeURIComponent(pd.mpd_key)}/audio.m4s`);
       } else if (pd?.audio_url) {
-        audioUrl = `/proxy/video?url=${encodeURIComponent(pd.audio_url)}`;
+        audioUrls.push(`/proxy/video?url=${encodeURIComponent(pd.audio_url)}`);
       } else if (entry?.playUrl) {
-        audioUrl = entry.playUrl.startsWith("/proxy/") ? entry.playUrl : `/proxy/video?url=${encodeURIComponent(entry.playUrl)}`;
+        audioUrls.push(entry.playUrl.startsWith("/proxy/") ? entry.playUrl : `/proxy/video?url=${encodeURIComponent(entry.playUrl)}`);
       }
 
-      if (audioUrl) {
+      const fpOpts = { maxAlts: forceAcoustic ? 1 : 0 };
+      for (const aUrl of audioUrls) {
+        if (isStale()) return;
         try {
-          sig = await window.BiliMusicRecognizer.fingerprintFromUrl(audioUrl, targetTimeSec, ctrl.signal);
+          const resSig = await window.BiliMusicRecognizer.fingerprintFromUrl(aUrl, targetTimeSec, ctrl.signal, fpOpts);
+          if (resSig && resSig.outOfRange) {
+            // Current playback position is beyond fetched prefix -> jump straight to live capture!
+            sig = null;
+            break;
+          }
+          if (resSig && resSig.uri) {
+            sig = resSig;
+            break;
+          }
         } catch {
-          sig = null;
+          decodeFailed = true;
         }
       }
       if (isStale()) return;
 
-      // Fallback: live stream capture from the playing video element
+      // Fallback: live stream capture from the playing video element (with anti-aliased 16kHz resampling)
       if (!sig) {
         const vEl = getStoryVideo();
         if (vEl && !vEl.paused) {
-          sig = await window.BiliMusicRecognizer.fingerprintFromLiveVideo(vEl, 4800, ctrl.signal);
+          const liveSig = await window.BiliMusicRecognizer.fingerprintFromLiveVideo(vEl, 5200, ctrl.signal);
+          if (liveSig && liveSig.muted) {
+            liveMuted = true;
+          } else if (liveSig && liveSig.uri) {
+            sig = liveSig;
+            decodeFailed = false;
+          }
         }
       }
     } catch {
+      decodeFailed = true;
       sig = null;
     }
 
     if (isStale()) return;
     if (!sig || !sig.uri) {
-      if (!forceAcoustic) storyMusicCache.set(item.aid, { found: false });
-      renderStoryMusicUI("none", null, fallbackCov);
-      if (forceAcoustic) toast("未能提取到有效音频片段");
+      // Never poison cache on transient decode failure or muted video
+      if (!forceAcoustic && !decodeFailed && !liveMuted) {
+        storyMusicCache.set(item.aid, { found: false });
+      }
+      renderStoryMusicUI("none", liveMuted ? { errorHint: "视频已静音，取消静音后可实时识曲" } : null, fallbackCov);
+      if (forceAcoustic) {
+        toast(liveMuted ? "视频已静音，取消静音后再试实时识曲" : "未能提取到有效音频片段");
+      }
       return;
     }
 
@@ -4458,21 +4585,30 @@
       for (const a of sig.alts) {
         if (a && a.uri) candidates.push(a);
       }
-    } else if (sig.alt && sig.alt.uri) {
-      candidates.push(sig.alt);
     }
 
+    let rateLimitedMsg = "";
+    let networkErrMsg = "";
     for (const cand of candidates) {
       if (isStale()) return;
       try {
         const recRes = await apiPost("/api/music/recognize", {
           uri: cand.uri,
-          samplems: cand.samplems || 5000,
+          samplems: cand.samplems || 6000,
           aid: item.aid,
           cid,
+          manual: Boolean(forceAcoustic),
         });
         if (isStale()) return;
-        if (recRes.code === 0 && recRes.data?.found && recRes.data?.title) {
+        if (recRes.code === -429) {
+          rateLimitedMsg = recRes.message || "识曲请求较频繁，请稍后重试";
+          break;
+        }
+        if (recRes.code !== 0) {
+          networkErrMsg = recRes.message || "识曲服务暂时不可用";
+          break;
+        }
+        if (recRes.data?.found && recRes.data?.title) {
           storyMusicCache.set(item.aid, recRes.data);
           renderStoryMusicUI("found", recRes.data, fallbackCov);
           if (forceAcoustic) {
@@ -4480,13 +4616,28 @@
           }
           return;
         }
-      } catch {}
+      } catch {
+        networkErrMsg = "识曲请求失败";
+        break;
+      }
     }
 
     if (isStale()) return;
-    if (!forceAcoustic) storyMusicCache.set(item.aid, { found: false });
-    renderStoryMusicUI("none", null, fallbackCov);
-    if (forceAcoustic) toast("当前片段未匹配到曲库歌曲");
+    // Only cache { found: false } on a genuine clean HTTP 200 miss (NEVER on 429 or network error!)
+    if (!forceAcoustic && !rateLimitedMsg && !networkErrMsg) {
+      storyMusicCache.set(item.aid, { found: false });
+    }
+    const errHint = rateLimitedMsg || networkErrMsg || "";
+    renderStoryMusicUI("none", errHint ? { errorHint: errHint } : null, fallbackCov);
+    if (forceAcoustic) {
+      if (rateLimitedMsg) {
+        toast(rateLimitedMsg);
+      } else if (networkErrMsg) {
+        toast(networkErrMsg);
+      } else {
+        toast("当前片段未匹配到曲库歌曲");
+      }
+    }
   }
 
   async function loadStoryComments(aid) {
@@ -4726,9 +4877,22 @@
           prevStoryFetchedAt = outFetchedAt;
           parkStoryVideo(prevStoryVideo);
         } else {
-          clearPrevStoryVideo();
+          const stalePrev = prevStoryVideo;
+          prevStoryAid = "";
+          prevStoryQn = 0;
+          prevStoryFetchedAt = 0;
+          setTimeout(() => {
+            if (stalePrev && stalePrev !== activeStoryVideo && !prevStoryAid) clearMediaSource(stalePrev, null);
+          }, 50);
         }
-        clearStandbyStoryVideo(false);
+        const staleStandby = standbyStoryVideo;
+        setTimeout(() => {
+          if (staleStandby && staleStandby !== activeStoryVideo && !standbyStoryAid) {
+            staleStandby.classList.remove("swipe-slot-active", "slot-animating");
+            staleStandby.style.transform = "translate3d(0, 0, 0)";
+            clearMediaSource(staleStandby, null);
+          }
+        }, 50);
 
         activeStoryVideo.muted = state.storyMuted;
         $("storyPauseOverlay")?.classList.add("hidden");
@@ -4757,9 +4921,22 @@
           standbyStoryFetchedAt = outFetchedAt;
           parkStoryVideo(standbyStoryVideo);
         } else {
-          clearStandbyStoryVideo(false);
+          const staleStandby = standbyStoryVideo;
+          standbyStoryAid = "";
+          standbyStoryQn = 0;
+          standbyStoryFetchedAt = 0;
+          setTimeout(() => {
+            if (staleStandby && staleStandby !== activeStoryVideo && !standbyStoryAid) clearMediaSource(staleStandby, null);
+          }, 50);
         }
-        clearPrevStoryVideo();
+        const stalePrev = prevStoryVideo;
+        setTimeout(() => {
+          if (stalePrev && stalePrev !== activeStoryVideo && !prevStoryAid) {
+            stalePrev.classList.remove("swipe-slot-active", "slot-animating");
+            stalePrev.style.transform = "translate3d(0, 0, 0)";
+            clearMediaSource(stalePrev, null);
+          }
+        }, 50);
 
         activeStoryVideo.muted = state.storyMuted;
         $("storyPauseOverlay")?.classList.add("hidden");
@@ -4807,7 +4984,7 @@
       }
     };
     if (incomingLayer) incomingLayer.addEventListener("transitionend", onEnd);
-    setTimeout(finishTransition, 320);
+    setTimeout(finishTransition, 250);
   }
 
   async function loadDanmakuInto(cid, engine, countEl = null, isStillCurrent = null) {
@@ -4951,6 +5128,7 @@
             <div class="sub-reply-text">${renderRichCommentHtml(sr.message, sr.emotes)}</div>
             <div class="sub-reply-meta">
               ${st.label ? `<span class="comment-time" title="${escapeHtml(st.full)}">${escapeHtml(st.label)}</span>` : ""}
+              ${sr.location ? `<span class="comment-loc">${escapeHtml(sr.location)}</span>` : ""}
               ${likeTxt}
               ${sr.rpid ? `<button class="comment-reply-btn sub-reply-trigger">回复</button>` : ""}
             </div>
@@ -4996,6 +5174,7 @@
           ${picsHtml}
           <div class="comment-meta">
             ${rt.label ? `<span class="comment-time" title="${escapeHtml(rt.full)}">${escapeHtml(rt.label)}</span>` : ""}
+            ${r.location ? `<span class="comment-loc">${escapeHtml(r.location)}</span>` : ""}
             <span>赞 ${fmtNum(r.like)}</span>
             ${r.rpid ? `<button class="comment-reply-btn root-reply-trigger">回复</button>` : ""}
           </div>
@@ -5267,6 +5446,10 @@
     const videoPub = fmtVideoPubDate(d.pubdate);
     const statParts = [`播放 ${fmtNum(d.stat?.view)}`];
     if (videoPub.full) statParts.push(`发布于 ${videoPub.full}`);
+    if (d.pub_location) {
+      const locTxt = d.pub_location.startsWith("IP属地") ? d.pub_location : `IP属地：${d.pub_location}`;
+      statParts.push(locTxt);
+    }
     $("playerStats").textContent = statParts.join(" · ");
     $("playerLikeNum").textContent = fmtNum(d.stat?.like || 0);
     if ($("playerCoinNum")) $("playerCoinNum").textContent = fmtNum(d.stat?.coin || 0);
@@ -6108,7 +6291,7 @@
     const onUpscaleChange = (e) => {
       state.upscaleMode = e.target.value;
       syncUpscalerUI();
-      const names = { off: "已关闭", cas_std: "通用标准", cas_high: "通用强力", anime: "动漫超分" };
+      const names = { rtx_vsr: "RTX 硬件 AI 超分", off: "已关闭", cas_std: "WebGL 标准", cas_high: "WebGL 强力", anime: "WebGL 动漫" };
       toast(`AI 超分: ${names[state.upscaleMode] || state.upscaleMode}`);
     };
     $("playerUpscaleSelect").addEventListener("change", onUpscaleChange);
@@ -6385,9 +6568,9 @@
         else if (state.view === "favorites") loadFavList(false);
         else if (state.view === "search") loadSearch(false);
         else if (state.view === "space" && state.spaceTab === "videos") loadMoreSpaceVideos();
-      else if (state.view === "space" && state.spaceTab === "dynamics") loadSpaceDynamics(false);
+        else if (state.view === "space" && state.spaceTab === "dynamics") loadSpaceDynamics(false);
       }
-    });
+    }, { passive: true });
 
     // Home Feed Pull-Down-to-Refresh (supports both mouse/touch drag-down and top wheel/trackpad overscroll)
     (() => {
@@ -7724,7 +7907,7 @@
       (e) => {
         e.preventDefault();
         const now = Date.now();
-        if (now - state.storyWheelLock < 420) return;
+        if (now - state.storyWheelLock < 260) return;
         if (Math.abs(e.deltaY) < 18) return;
         state.storyWheelLock = now;
         stepStory(e.deltaY > 0 ? 1 : -1);
@@ -8266,12 +8449,12 @@
       }
 
       if (e.key.toLowerCase() === "u" && (state.playerOpen || state.liveOpen || state.view === "story")) {
-        const order = ["off", "cas_std", "cas_high", "anime"];
+        const order = ["rtx_vsr", "off", "cas_std", "cas_high", "anime"];
         const nextIdx = (order.indexOf(state.upscaleMode) + 1) % order.length;
         state.upscaleMode = order[nextIdx];
-        if (state.upscaleMode === "off") state.upscaleSplit = false;
+        if (state.upscaleMode === "off" || state.upscaleMode === "rtx_vsr") state.upscaleSplit = false;
         syncUpscalerUI();
-        const names = { off: "已关闭", cas_std: "通用标准", cas_high: "通用强力", anime: "动漫超分" };
+        const names = { rtx_vsr: "RTX 硬件 AI 超分", off: "已关闭", cas_std: "WebGL 标准", cas_high: "WebGL 强力", anime: "WebGL 动漫" };
         toast(`AI 超分: ${names[state.upscaleMode]}`);
         return;
       }
@@ -9612,7 +9795,7 @@
     $("setPhoneTopmostSwitch")?.classList.toggle("on", Boolean(state.phoneTopmost));
 
     const verDesc = $("setVersionDesc");
-    if (verDesc) verDesc.textContent = `当前版本 v${state.appVersion || "1.0.10"}`;
+    if (verDesc) verDesc.textContent = `当前版本 v${state.appVersion || "1.0.11"}`;
     const histDesc = $("setSearchHistDesc");
     if (histDesc) {
       try {
@@ -9624,6 +9807,7 @@
       }
     }
     applyAutoHomeContrast();
+    syncRtxVsrPanelUI();
   }
 
   function initSettingsPage() {
@@ -9701,6 +9885,28 @@
       state.upscaleMode = e.target.value || "off";
       syncUpscalerUI();
       toast(`AI 实时超分：${e.target.selectedOptions[0]?.textContent || state.upscaleMode}`);
+    });
+
+    $("openNvAppBtn")?.addEventListener("click", async () => {
+      const res = await apiPost("/api/gpu/open-nvidia", { target: "nvapp" });
+      toast(res.message || "正在打开 NVIDIA App");
+    });
+    $("openNvCplBtn")?.addEventListener("click", async () => {
+      const res = await apiPost("/api/gpu/open-nvidia", { target: "nvcpl" });
+      toast(res.message || "正在打开 NVIDIA 控制面板");
+    });
+    $("setForceDgpuSwitch")?.addEventListener("click", async () => {
+      const next = !(state.gpuInfo?.force_dgpu ?? true);
+      const res = await apiPost("/api/gpu/config", { force_dgpu: next });
+      if (res.code === 0 && res.data) {
+        state.gpuInfo = res.data;
+        syncRtxVsrPanelUI();
+        toast(next ? "已开启强制 RTX 独显直通（重启生效）" : "已关闭强制独显直通（重启生效）");
+      }
+    });
+    $("rtxRestartBtn")?.addEventListener("click", async () => {
+      toast("正在重启 BiliPC 以应用硬件显卡配置...");
+      await apiPost("/api/gpu/restart", {});
     });
 
     $("setSubEnabledSwitch")?.addEventListener("click", () => {
@@ -9794,7 +10000,7 @@
       state.autoContrast = true;
       state.quality = 80;
       state.audioQuality = 0;
-      state.upscaleMode = "off";
+      state.upscaleMode = state.gpuInfo?.has_rtx ? "rtx_vsr" : "off";
       state.dm = { ...DEFAULT_DM_CFG };
       state.sub = { enabled: false, prefLan: "", size: "md", bg: true };
       state.storyAutoNext = true;
@@ -9849,7 +10055,7 @@
     initSettingsPage();
     bindUpdateEvents();
     bindMessageEvents();
-    await Promise.all([refreshStatus(), detectHardware4k120Codecs()]);
+    await Promise.all([refreshStatus(), detectHardware4k120Codecs(), refreshGpuInfo()]);
     refreshMsgUnread();
     setInterval(() => refreshMsgUnread(), 60000);
     if (state.view === "feed" && !activeGridRequest && !state.feedCache.length) {

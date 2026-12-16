@@ -38,8 +38,133 @@ else:
 ROOT_DIR = DATA_DIR
 STATIC_DIR = BUNDLE_DIR / "static"
 CUSTOM_BG_GLOB = "custom_bg.*"
+GPU_CONFIG_FILE = ROOT_DIR / "gpu_config.json"
 
-APP_VERSION = "1.0.10"
+_GPU_INFO_CACHE: dict[str, Any] | None = None
+_GPU_INFO_TS: float = 0.0
+_LAUNCH_GPU_FLAGS: dict[str, bool] = {"rtx_vsr": True, "force_dgpu": True}
+
+
+def load_gpu_config() -> dict[str, Any]:
+    default_cfg = {"rtx_vsr": True, "force_dgpu": True}
+    try:
+        if GPU_CONFIG_FILE.exists():
+            raw = json.loads(GPU_CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {
+                    "rtx_vsr": bool(raw.get("rtx_vsr", True)),
+                    "force_dgpu": bool(raw.get("force_dgpu", True)),
+                }
+    except Exception:
+        pass
+    return default_cfg
+
+
+def save_gpu_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    clean = {
+        "rtx_vsr": bool(cfg.get("rtx_vsr", True)),
+        "force_dgpu": bool(cfg.get("force_dgpu", True)),
+    }
+    try:
+        GPU_CONFIG_FILE.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+    return clean
+
+
+def detect_gpu_info(force: bool = False) -> dict[str, Any]:
+    global _GPU_INFO_CACHE, _GPU_INFO_TS
+    now = time.time()
+    cfg = load_gpu_config()
+    if (not force) and _GPU_INFO_CACHE is not None and (now - _GPU_INFO_TS) < 60.0:
+        out = dict(_GPU_INFO_CACHE)
+        out["rtx_vsr"] = cfg["rtx_vsr"]
+        out["force_dgpu"] = cfg["force_dgpu"]
+        out["launch_rtx_vsr"] = _LAUNCH_GPU_FLAGS["rtx_vsr"]
+        out["launch_force_dgpu"] = _LAUNCH_GPU_FLAGS["force_dgpu"]
+        out["needs_restart"] = (
+            cfg["rtx_vsr"] != _LAUNCH_GPU_FLAGS["rtx_vsr"]
+            or cfg["force_dgpu"] != _LAUNCH_GPU_FLAGS["force_dgpu"]
+        )
+        return out
+
+    gpu_name = ""
+    driver_version = ""
+    has_rtx = False
+    has_nvidia = False
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        raw = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            creationflags=creation_flags,
+        ).decode("utf-8", errors="ignore").strip()
+        if raw:
+            first_line = raw.splitlines()[0]
+            parts = [p.strip() for p in first_line.split(",")]
+            if parts:
+                gpu_name = parts[0]
+                has_nvidia = True
+                has_rtx = "RTX" in gpu_name.upper()
+            if len(parts) >= 2:
+                driver_version = parts[1]
+    except Exception:
+        pass
+
+    base = {
+        "has_nvidia": has_nvidia,
+        "has_rtx": has_rtx,
+        "gpu_name": gpu_name,
+        "driver_version": driver_version,
+    }
+    _GPU_INFO_CACHE = base
+    _GPU_INFO_TS = now
+    out = dict(base)
+    out["rtx_vsr"] = cfg["rtx_vsr"]
+    out["force_dgpu"] = cfg["force_dgpu"]
+    out["launch_rtx_vsr"] = _LAUNCH_GPU_FLAGS["rtx_vsr"]
+    out["launch_force_dgpu"] = _LAUNCH_GPU_FLAGS["force_dgpu"]
+    out["needs_restart"] = (
+        cfg["rtx_vsr"] != _LAUNCH_GPU_FLAGS["rtx_vsr"]
+        or cfg["force_dgpu"] != _LAUNCH_GPU_FLAGS["force_dgpu"]
+    )
+    return out
+
+
+def open_nvidia_video_settings(target: str = "nvapp") -> dict[str, Any]:
+    if os.name != "nt":
+        return {"code": -1, "message": "仅支持 Windows 平台"}
+    t = (target or "nvapp").strip().lower()
+    if t == "nvcpl":
+        app_uri = r"shell:AppsFolder\NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj!NVIDIACorp.NVIDIAControlPanel"
+        label = "NVIDIA 控制面板"
+    else:
+        app_uri = r"shell:AppsFolder\com.nvidia.nvapp"
+        label = "NVIDIA App"
+    try:
+        subprocess.Popen(["explorer.exe", app_uri])
+        return {"code": 0, "message": f"正在打开 {label}"}
+    except Exception as exc:
+        return {"code": -1, "message": f"打开 {label} 失败: {exc}"}
+
+
+def trigger_self_restart() -> dict[str, Any]:
+    def _do_restart() -> None:
+        time.sleep(0.35)
+        try:
+            if getattr(sys, "frozen", False):
+                subprocess.Popen([sys.executable], cwd=str(Path(sys.executable).resolve().parent))
+            else:
+                subprocess.Popen([sys.executable, str(Path(__file__).resolve())], cwd=str(BUNDLE_DIR))
+        except Exception:
+            return
+        os._exit(0)
+
+    threading.Thread(target=_do_restart, daemon=True).start()
+    return {"code": 0, "message": "正在重启 BiliPC 以应用显卡硬件超分配置..."}
+
+APP_VERSION = "1.0.11"
 GITHUB_REPO = "shennaiqile-stack/BiliPC"
 ALLOWED_UPDATE_HOSTS = (
     "github.com",
@@ -86,17 +211,41 @@ MEDIA_SESSION_DIRECT.mount("https://", _MEDIA_DIRECT_ADAPTER)
 MEDIA_SESSION_DIRECT.mount("http://", _MEDIA_DIRECT_ADAPTER)
 
 
+DIRECT_MEDIA_SUFFIXES = (
+    "bilivideo.com",
+    "bilivideo.cn",
+    "hdslb.com",
+    "biliapi.net",
+)
+
+
+def _prefer_direct_media(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower().rstrip(".")
+        return any(host == s or host.endswith("." + s) for s in DIRECT_MEDIA_SUFFIXES)
+    except Exception:
+        return False
+
+
 def media_http_get(
     url: str,
     headers: dict[str, str],
     timeout: tuple[float, float] | float,
     stream: bool = False,
+    allow_fallback: bool = True,
 ) -> requests.Response:
-    """GET via persistent pool respecting system proxy, falling back to direct if proxy is unreachable."""
+    """GET via persistent pool: direct-first for domestic Bilibili CDNs (avoids proxy overhead/TLS drops), with automatic fallback."""
+    primary, fallback = (
+        (MEDIA_SESSION_DIRECT, MEDIA_SESSION)
+        if _prefer_direct_media(url)
+        else (MEDIA_SESSION, MEDIA_SESSION_DIRECT)
+    )
     try:
-        return MEDIA_SESSION.get(url, headers=headers, timeout=timeout, stream=stream)
-    except requests.exceptions.ProxyError:
-        return MEDIA_SESSION_DIRECT.get(url, headers=headers, timeout=timeout, stream=stream)
+        return primary.get(url, headers=headers, timeout=timeout, stream=stream)
+    except requests.exceptions.RequestException:
+        if not allow_fallback:
+            raise
+        return fallback.get(url, headers=headers, timeout=timeout, stream=stream)
 
 IMG_ORIGIN: str = ""
 
@@ -858,7 +1007,8 @@ def prefetch_media_prefix(url_or_urls: str | list[str], max_bytes: int = 3145728
             time.sleep(0.1)
 
         ordered = sort_by_health(urls)
-        for cand in ordered[:3]:
+        for cand in ordered[:2]:
+            resp = None
             try:
                 resp = media_http_get(
                     cand,
@@ -869,23 +1019,41 @@ def prefetch_media_prefix(url_or_urls: str | list[str], max_bytes: int = 3145728
                         "Accept-Encoding": "identity",
                         "Range": f"bytes=0-{max_bytes - 1}",
                     },
-                    timeout=(2.5, 5.0),
+                    timeout=(2.0, 4.0),
+                    stream=True,
                 )
                 if resp.status_code >= 400:
                     mark_bad_host(cand, ttl=300.0)
                     continue
-                data = resp.content
-                if not data:
-                    mark_bad_host(cand, ttl=300.0)
-                    continue
                 ctype = resp.headers.get("Content-Type") or "application/octet-stream"
                 cr = resp.headers.get("Content-Range") or ""
-                total = len(data)
+                total = 0
                 if "/" in cr:
                     try:
                         total = int(cr.split("/", 1)[1])
                     except Exception:
                         pass
+                # Stream in 64KB chunks and abort immediately if an active foreground video needs bandwidth!
+                buf = bytearray()
+                aborted = False
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) >= max_bytes:
+                        break
+                    with ACTIVE_VIDEO_LOCK:
+                        if ACTIVE_VIDEO_STREAMS > 0:
+                            aborted = True
+                            break
+                if aborted:
+                    return False
+                data = bytes(buf)
+                if not data:
+                    mark_bad_host(cand, ttl=300.0)
+                    continue
+                if total <= 0:
+                    total = len(data)
                 with SEG_CACHE_LOCK:
                     SEG_PREFIX_CACHE[urls[0]] = (total, ctype, data)
                     if cand != urls[0]:
@@ -896,6 +1064,12 @@ def prefetch_media_prefix(url_or_urls: str | list[str], max_bytes: int = 3145728
             except Exception:
                 mark_bad_host(cand, ttl=300.0)
                 continue
+            finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
         return False
     finally:
         PREFETCH_SEM.release()
@@ -1129,11 +1303,15 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             # Auto-failover with persistent Keep-Alive pool + slow-CDN detection
             for idx, cand_url in enumerate(ordered_urls):
                 is_last = idx >= len(ordered_urls) - 1
-                per_timeout = (1.8, 3.0) if (is_video and not is_last) else (4.0, 10.0)
+                per_timeout = (1.2, 2.2) if (is_video and not is_last) else (3.5, 9.0)
                 t_start = time.perf_counter()
                 try:
                     cand_resp = media_http_get(
-                        cand_url, headers=headers, stream=True, timeout=per_timeout
+                        cand_url,
+                        headers=headers,
+                        stream=True,
+                        timeout=per_timeout,
+                        allow_fallback=(is_last or not is_video),
                     )
                     if cand_resp.status_code >= 400:
                         code = cand_resp.status_code
@@ -1163,7 +1341,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                             mark_bad_host(cand_url)
                             last_err = RuntimeError("Empty first chunk from CDN")
                             continue
-                        if (time.perf_counter() - t_start) > 1.8 and len(ordered_urls) > 1:
+                        if (time.perf_counter() - t_start) > 1.15 and len(ordered_urls) > 1:
                             # Mark sluggish CDN node so subsequent DASH segments switch to faster mirror
                             mark_bad_host(cand_url, ttl=180.0)
                         first_chunk = chunk0
@@ -1343,6 +1521,10 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/update/check":
             self._send_json(check_github_update())
+            return
+
+        if path == "/api/gpu/info":
+            self._send_json({"code": 0, "data": detect_gpu_info()})
             return
 
         if path == "/api/update/progress":
@@ -1669,10 +1851,16 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/proxy/dash/"):
             parts = path.split("/")
-            # /proxy/dash/<key>/video.m4s or audio.m4s
+            # /proxy/dash/<key>/video.m4s, audio.m4s, or recog.m4s
             if len(parts) == 5:
                 key = urllib.parse.unquote(parts[3])
-                kind = "video" if parts[4].startswith("video") else "audio"
+                seg = parts[4]
+                if seg.startswith("video"):
+                    kind = "video"
+                elif seg.startswith("recog"):
+                    kind = "recog"
+                else:
+                    kind = "audio"
                 real_urls = client.get_dash_track(key, kind)
                 if real_urls:
                     self._proxy_media(real_urls, is_video=True)
@@ -1759,9 +1947,9 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                 a_urls = [a_url]
             def _run_prefetch() -> None:
                 if v_urls:
-                    prefetch_media_prefix(v_urls, 3145728)
+                    prefetch_media_prefix(v_urls, 1572864)
                 if a_urls:
-                    prefetch_media_prefix(a_urls, 524288)
+                    prefetch_media_prefix(a_urls, 262144)
 
             if v_urls or a_urls:
                 threading.Thread(target=_run_prefetch, daemon=True).start()
@@ -1927,12 +2115,14 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             sample_ms = bint("samplems", 5000)
             aid = str(body.get("aid") or "").strip()
             cid = str(body.get("cid") or "").strip()
+            manual = bool(body.get("manual"))
             self._send_json(
                 client.recognize_music_shazam(
                     signature_uri=sig_uri,
                     sample_ms=sample_ms,
                     aid=aid,
                     cid=cid,
+                    manual=manual,
                 )
             )
             return
@@ -2021,6 +2211,25 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             self._send_json(set_native_window_topmost(enabled))
             return
 
+        if path == "/api/gpu/config":
+            cur = load_gpu_config()
+            if "rtx_vsr" in body:
+                cur["rtx_vsr"] = bool(body.get("rtx_vsr"))
+            if "force_dgpu" in body:
+                cur["force_dgpu"] = bool(body.get("force_dgpu"))
+            save_gpu_config(cur)
+            self._send_json({"code": 0, "data": detect_gpu_info(force=False)})
+            return
+
+        if path == "/api/gpu/open-nvidia":
+            target = str(body.get("target") or "nvapp").strip()
+            self._send_json(open_nvidia_video_settings(target))
+            return
+
+        if path == "/api/gpu/restart":
+            self._send_json(trigger_self_restart())
+            return
+
         if path == "/api/file/reveal":
             fpath = str(body.get("path") or "").strip()
             action = str(body.get("action") or "reveal").strip().lower()
@@ -2103,6 +2312,12 @@ def main() -> None:
 
     edge = find_edge_exe()
     if edge:
+        gpu_info = detect_gpu_info(force=True)
+        use_rtx_vsr = bool(gpu_info.get("rtx_vsr", True))
+        use_force_dgpu = bool(gpu_info.get("force_dgpu", True))
+        _LAUNCH_GPU_FLAGS["rtx_vsr"] = use_rtx_vsr
+        _LAUNCH_GPU_FLAGS["force_dgpu"] = use_force_dgpu
+
         profile_dir = ROOT_DIR / ".edge_profile"
         default_dir = profile_dir / "Default"
         default_dir.mkdir(parents=True, exist_ok=True)
@@ -2111,7 +2326,10 @@ def main() -> None:
             prefs = json.loads(prefs_file.read_text(encoding="utf-8")) if prefs_file.exists() else {}
             if not isinstance(prefs, dict):
                 prefs = {}
-            prefs["video_enhancement"] = {"enabled": False}
+            if use_rtx_vsr:
+                prefs.pop("video_enhancement", None)
+            else:
+                prefs["video_enhancement"] = {"enabled": False}
             edge_pref = prefs.get("edge")
             if not isinstance(edge_pref, dict):
                 edge_pref = {}
@@ -2121,30 +2339,50 @@ def main() -> None:
             mini_menu_pref["enabled"] = False
             edge_pref["mini_menu"] = mini_menu_pref
             prefs["edge"] = edge_pref
-            qs_pref = prefs.get("quick_search")
+            qs_pref = prefs.get("edge_quick_search")
             if not isinstance(qs_pref, dict):
                 qs_pref = {}
             qs_pref["show_mini_menu"] = False
-            prefs["quick_search"] = qs_pref
+            qs_pref["show_smart_actions"] = False
+            qs_pref["show_inlined_smart_card"] = False
+            qs_pref["PDF_show_mini_menu"] = False
+            prefs["edge_quick_search"] = qs_pref
             prefs_file.write_text(json.dumps(prefs, ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
-        proc = subprocess.Popen(
-            [
-                edge,
-                f"--app={url}",
-                f"--user-data-dir={profile_dir}",
-                "--window-size=1440,900",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-background-mode",
-                "--disable-background-timer-throttling",
-                "--disable-renderer-backgrounding",
-                "--disable-backgrounding-occluded-windows",
-                "--disable-features=msEdgeSidebarV2,msEdgeVideoSuperResolution,msEdgePictureInPictureControl,msEdgeVideoOverlay,EdgeVideoSuperResolution,PictureInPictureOverlay,msEdgeMiniMenu,msEdgeMiniMenuOnTextSelection,msEdgeQuickSearch",
-                "--new-window",
-            ]
-        )
+
+        disabled_feats = [
+            "msEdgeSidebarV2",
+            "msEdgePictureInPictureControl",
+            "msEdgeVideoOverlay",
+            "PictureInPictureOverlay",
+            "msEdgeMiniMenu",
+            "msEdgeMiniMenuOnTextSelection",
+            "msEdgeQuickSearch",
+        ]
+        if not use_rtx_vsr:
+            disabled_feats.extend(["msEdgeVideoSuperResolution", "EdgeVideoSuperResolution"])
+
+        edge_cmd = [
+            edge,
+            f"--app={url}",
+            f"--user-data-dir={profile_dir}",
+            "--window-size=1440,900",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-mode",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+            f"--disable-features={','.join(disabled_feats)}",
+        ]
+        if use_rtx_vsr:
+            edge_cmd.append("--enable-features=NvidiaVideoSuperResolution,IntelVpSuperResolution")
+        if use_force_dgpu and gpu_info.get("has_nvidia"):
+            edge_cmd.append("--force_high_performance_gpu")
+        edge_cmd.append("--new-window")
+
+        proc = subprocess.Popen(edge_cmd)
         start_ts = time.time()
         try:
             while True:

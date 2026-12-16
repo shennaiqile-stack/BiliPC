@@ -761,6 +761,7 @@ class BiliClient:
                 "pic": d.get("pic", ""),
                 "tname": d.get("tname", ""),
                 "pubdate": d.get("pubdate", 0),
+                "pub_location": str(d.get("pub_location") or "").strip(),
                 "duration": d.get("duration", 0),
                 "owner": d.get("owner") or {},
                 "stat": d.get("stat") or {},
@@ -1108,6 +1109,21 @@ class BiliClient:
                 dash_audio_urls = _pick_fast_cdn_urls(chosen_a)
                 dash_audio_url = dash_audio_urls[0] if dash_audio_urls else ""
 
+            # Pick a lightweight Web-Audio-decodable AAC track (prefer 132K > 192K > 64K AAC, never EC-3/FLAC)
+            recog_a: dict[str, Any] | None = None
+            for pref_id in (30232, 30280, 30216):
+                if pref_id in dedup_audio:
+                    recog_a = dedup_audio[pref_id]
+                    break
+            if not recog_a:
+                for a_item in auds_sorted:
+                    codec_l = str(a_item.get("codecs") or "").lower()
+                    if "mp4a" in codec_l or int(a_item.get("_id") or 0) in (30280, 30232, 30216):
+                        recog_a = a_item
+                        break
+            if not recog_a:
+                recog_a = chosen_a
+
         # Cache DASH manifest XML in memory if DASH is selected
         mpd_url = ""
         mpd_key = ""
@@ -1123,12 +1139,14 @@ class BiliClient:
             mpd_key = f"{ep_part}{aid}_{cid}_{dash_actual_qn}_{chosen_codecid}_{chosen_audio_id}_v{ver}"
             self._mpd_cache = getattr(self, "_mpd_cache", {})
             self._dash_tracks = getattr(self, "_dash_tracks", {})
+            recog_urls = _pick_fast_cdn_urls(recog_a) if recog_a else _pick_fast_cdn_urls(chosen_a)
             self._dash_tracks[mpd_key] = (
                 _pick_fast_cdn_urls(chosen_v),
                 _pick_fast_cdn_urls(chosen_a),
+                recog_urls,
             )
             self._mpd_cache[mpd_key] = _build_mpd_xml(dur, chosen_v, chosen_a, mpd_key)
-            if len(self._mpd_cache) > 50:
+            if len(self._mpd_cache) > 80:
                 old_k = next(iter(self._mpd_cache))
                 self._mpd_cache.pop(old_k, None)
                 self._dash_tracks.pop(old_k, None)
@@ -1340,6 +1358,7 @@ class BiliClient:
                         "emotes": extract_emotes(sc),
                         "like": sr.get("like", 0),
                         "ctime": sr.get("ctime", 0),
+                        "location": str((sr.get("reply_control") or {}).get("location") or "").strip(),
                     }
                 )
             pics = [
@@ -1362,6 +1381,7 @@ class BiliClient:
                     "pictures": pics,
                     "like": r.get("like", 0),
                     "ctime": r.get("ctime", 0),
+                    "location": str((r.get("reply_control") or {}).get("location") or "").strip(),
                     "rcount": r.get("rcount", 0),
                     "sub_replies": sub_replies,
                 }
@@ -2333,6 +2353,7 @@ class BiliClient:
                     "emotes": emotes,
                     "like": r.get("like", 0),
                     "ctime": r.get("ctime", 0),
+                    "location": str((r.get("reply_control") or {}).get("location") or "").strip(),
                 }
             )
         page = data.get("page") or {}
@@ -2650,6 +2671,12 @@ class BiliClient:
             total = max(total, len(items))
             has_more = len(items) > 0 and len(items) < total
 
+        up_location = ""
+        for tag in card.get("space_tag") or []:
+            if isinstance(tag, dict) and (tag.get("type") == "location" or "IP属地" in str(tag.get("title") or "")):
+                up_location = str(tag.get("title") or "").strip()
+                break
+
         return {
             "code": 0,
             "data": {
@@ -2663,6 +2690,7 @@ class BiliClient:
                     "likes": (card.get("likes") or {}).get("like_num", 0),
                     "level": (card.get("level_info") or {}).get("current_level", 0),
                     "following": bool((card.get("relation") or {}).get("is_follow")),
+                    "location": up_location,
                 },
                 "items": items,
                 "total": total,
@@ -3636,6 +3664,7 @@ class BiliClient:
                     "emotes": _fmt_emotes(sc),
                     "like": sr.get("like", 0),
                     "ctime": sr.get("ctime", 0),
+                    "location": str((sr.get("reply_control") or {}).get("location") or "").strip(),
                     "is_target": bool(tgt and sr_id == tgt),
                 }
             )
@@ -3656,6 +3685,7 @@ class BiliClient:
             "like": root_obj.get("like", 0),
             "rcount": total_cnt,
             "ctime": root_obj.get("ctime", 0),
+            "location": str((root_obj.get("reply_control") or {}).get("location") or "").strip(),
             "is_located": True,
             "is_target": bool(not tgt or tgt == root_id_str),
             "sub_replies": sub_replies,
@@ -4132,13 +4162,23 @@ class BiliClient:
             return {"code": 0, "data": {"found": False}}
 
         pv2 = self._request_json(
-            "https://api.bilibili.com/x/player/v2",
+            "https://api.bilibili.com/x/player/wbi/v2",
             params={"aid": aid_s, "cid": cid_s},
             use_web_ua=True,
             use_cookie=True,
+            use_wbi=True,
             timeout=8,
         )
         bgm = ((pv2.get("data") or {}).get("bgm_info") or {}) if pv2.get("code") == 0 else {}
+        if not bgm:
+            pv2_fb = self._request_json(
+                "https://api.bilibili.com/x/player/v2",
+                params={"aid": aid_s, "cid": cid_s},
+                use_web_ua=True,
+                use_cookie=True,
+                timeout=8,
+            )
+            bgm = ((pv2_fb.get("data") or {}).get("bgm_info") or {}) if pv2_fb.get("code") == 0 else {}
         music_id = str(bgm.get("music_id") or "").strip()
         raw_title = str(bgm.get("music_title") or "").strip()
         jump_url = str(bgm.get("jump_url") or "").strip()
@@ -4174,7 +4214,11 @@ class BiliClient:
             if det.get("code") == 0 and det.get("data"):
                 dd = det["data"]
                 info["title"] = str(dd.get("music_title") or info["title"]).strip()
-                info["artist"] = str(dd.get("origin_artist") or dd.get("origin_artist_list") or "").strip()
+                raw_artist = dd.get("origin_artist") or dd.get("origin_artist_list") or ""
+                if isinstance(raw_artist, list):
+                    info["artist"] = " / ".join(str(x).strip() for x in raw_artist if str(x).strip())
+                else:
+                    info["artist"] = str(raw_artist).strip()
                 info["album"] = str(dd.get("album") or "").strip()
                 info["cover"] = str(dd.get("mv_cover") or "").strip()
                 mv_aid = dd.get("mv_aid") or 0
@@ -4192,16 +4236,70 @@ class BiliClient:
         sample_ms: int = 5000,
         aid: str = "",
         cid: str = "",
+        manual: bool = False,
     ) -> dict[str, Any]:
         sig = str(signature_uri or "").strip()
         if not sig.startswith("data:audio/vnd.shazam.sig;base64,"):
             return {"code": -400, "message": "无效的音频声纹数据"}
 
-        now_ms = int(time.time() * 1000)
-        url = (
-            "https://amp.shazam.com/discovery/v5/zh-CN/CN/iphone/-/tag/"
-            f"{str(uuid.uuid4()).upper()}/{str(uuid.uuid4()).upper()}"
+        # Return cached result immediately if already identified
+        if aid and cid and not manual:
+            cached = self._get_music_cache().get(f"{aid}_{cid}")
+            if cached and cached.get("found"):
+                return {"code": 0, "data": cached}
+
+        now = time.time()
+        shazam_state = getattr(self, "_shazam_rl", None)
+        if shazam_state is None:
+            shazam_state = {
+                "direct_until": 0.0,
+                "proxy_until": 0.0,
+                "last_auto_ts": 0.0,
+                "ua_idx": 0,
+            }
+            self._shazam_rl = shazam_state
+
+        # Prefer direct connection first (faster + clean residential IP, avoids shared proxy 429),
+        # automatically failover to proxy session if direct is rate-limited or unreachable.
+        routes: list[tuple[str, requests.Session]] = []
+        direct_ready = now >= shazam_state["direct_until"]
+        proxy_ready = now >= shazam_state["proxy_until"]
+        if direct_ready:
+            routes.append(("direct", self._http_direct))
+        if proxy_ready:
+            routes.append(("proxy", self._http))
+
+        if not routes:
+            wait_s = max(1, int(min(shazam_state["direct_until"], shazam_state["proxy_until"]) - now) + 1)
+            if not manual:
+                return {
+                    "code": -429,
+                    "retry_after": wait_s,
+                    "message": f"识曲频率受限，约 {wait_s} 秒后自动恢复",
+                }
+            # Manual user clicks still try whichever route cools down sooner
+            if shazam_state["direct_until"] <= shazam_state["proxy_until"]:
+                routes = [("direct", self._http_direct), ("proxy", self._http)]
+            else:
+                routes = [("proxy", self._http), ("direct", self._http_direct)]
+
+        # Gentle pacing on background auto-recognition so fast browsing never burns Shazam's 5-req burst window
+        if not manual:
+            gap = now - shazam_state["last_auto_ts"]
+            if 0.0 <= gap < 2.2:
+                time.sleep(2.2 - gap)
+            shazam_state["last_auto_ts"] = time.time()
+
+        shazam_uas = (
+            "Shazam/15.20.0 (iPhone; iOS 17.4; Scale/3.00)",
+            "Shazam/16.1.0 (iPhone; iOS 18.1; Scale/3.00)",
+            "Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230805.001)",
+            "Dalvik/2.1.0 (Linux; U; Android 14; SM-S918B Build/UP1A.231005.007)",
         )
+        ua = shazam_uas[shazam_state["ua_idx"] % len(shazam_uas)]
+        shazam_state["ua_idx"] += 1
+
+        now_ms = int(time.time() * 1000)
         payload = {
             "geolocation": {"altitude": 300, "latitude": 39.9, "longitude": 116.4},
             "signature": {
@@ -4213,7 +4311,7 @@ class BiliClient:
             "timezone": "Asia/Shanghai",
         }
         headers = {
-            "User-Agent": "Shazam/15.20.0 (iPhone; iOS 17.4; Scale/3.00)",
+            "User-Agent": ua,
             "Content-Type": "application/json",
             "Accept": "application/json",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
@@ -4227,21 +4325,53 @@ class BiliClient:
             "sharehub": "true",
             "video": "v3",
         }
-        try:
-            r = self._http.post(
-                url, params=params, json=payload, headers=headers, timeout=12
+
+        data: dict[str, Any] | None = None
+        saw_429 = False
+        last_err = ""
+        for route_name, sess in routes:
+            url = (
+                "https://amp.shazam.com/discovery/v5/zh-CN/CN/iphone/-/tag/"
+                f"{str(uuid.uuid4()).upper()}/{str(uuid.uuid4()).upper()}"
             )
-            data = r.json()
-        except requests.exceptions.ProxyError:
             try:
-                r = self._http_direct.post(
-                    url, params=params, json=payload, headers=headers, timeout=12
-                )
-                data = r.json()
+                r = sess.post(url, params=params, json=payload, headers=headers, timeout=10)
             except Exception as exc:
-                return {"code": -502, "message": f"识曲服务连接失败: {exc}"}
-        except Exception as exc:
-            return {"code": -502, "message": f"识曲服务请求失败: {exc}"}
+                last_err = str(exc)
+                continue
+
+            if r.status_code == 429:
+                saw_429 = True
+                shazam_state[f"{route_name}_until"] = time.time() + 22.0
+                continue
+            if r.status_code >= 500:
+                last_err = f"HTTP {r.status_code}"
+                continue
+            try:
+                parsed = r.json()
+            except Exception as exc:
+                last_err = f"HTTP {r.status_code} 响应异常: {exc}"
+                if r.status_code in (403, 429):
+                    saw_429 = True
+                    shazam_state[f"{route_name}_until"] = time.time() + 22.0
+                continue
+            if isinstance(parsed, dict):
+                data = parsed
+                shazam_state[f"{route_name}_until"] = 0.0
+                break
+
+        if data is None:
+            if saw_429:
+                wait_s = max(
+                    5,
+                    int(min(shazam_state["direct_until"], shazam_state["proxy_until"]) - time.time()) + 1,
+                )
+                return {
+                    "code": -429,
+                    "retry_after": wait_s,
+                    "message": f"识曲请求较频繁，请约 {wait_s} 秒后重试",
+                }
+            return {"code": -502, "message": f"识曲服务连接失败: {last_err or '网络不可用'}"}
 
         track = data.get("track")
         if not isinstance(track, dict) or not track.get("title"):
@@ -4291,7 +4421,12 @@ class BiliClient:
         pair = tracks.get(key)
         if not pair:
             return []
-        val = pair[0] if kind == "video" else pair[1]
+        if kind == "video":
+            val = pair[0]
+        elif kind == "recog" and len(pair) >= 3:
+            val = pair[2] or pair[1]
+        else:
+            val = pair[1]
         return val if isinstance(val, list) else ([val] if val else [])
 
 
@@ -4317,9 +4452,11 @@ def _pick_fast_cdn_urls(track: dict[str, Any]) -> list[str]:
 
     def rank(u: str) -> int:
         host = (urllib.parse.urlparse(u).hostname or "").lower()
+        if "mirrorhwo" in host or "hwo" in host or "mirrorcosov" in host or "akamai" in host:
+            return 5
         if "mirrorcos" in host or "mirrorbd" in host or "mirrorali" in host or "estg" in host:
             return 0
-        if "mirrorhw" in host or "hwo" in host:
+        if "mirrorhw" in host:
             return 3
         if "upos-" in host and "bilivideo.com" in host:
             return 1

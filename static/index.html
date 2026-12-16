@@ -130,7 +130,7 @@
         <button class="sidebar-version-btn" id="checkUpdateBtn" title="检查 GitHub 新版本">
           <span class="ver-left">
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span id="appVersionLabel">v1.0.10</span>
+            <span id="appVersionLabel">v1.0.11</span>
           </span>
           <span class="ver-right">
             <span id="updateStatusText">检查更新</span>
@@ -356,17 +356,42 @@
                 </select>
               </div>
 
-              <div class="settings-row">
-                <div class="settings-info">
-                  <div class="settings-label">AI 实时超分 (WebGL2)</div>
-                  <div class="settings-desc">GPU 实时锐化与动漫线条重建，可在任意播放器内随时切换</div>
+              <div class="settings-row col-layout">
+                <div class="settings-row-top">
+                  <div class="settings-info">
+                    <div class="settings-label">AI 实时超分</div>
+                    <div class="settings-desc">优先使用 NVIDIA RTX 硬件 AI 超分（Tensor Core 驱动级直通），也支持 WebGL2 着色器模式</div>
+                  </div>
+                  <select class="select-pill settings-select" id="setUpscaleSelect">
+                    <option value="rtx_vsr">RTX 硬件 AI 超分 (推荐)</option>
+                    <option value="off">关闭</option>
+                    <option value="cas_std">WebGL 标准超分</option>
+                    <option value="cas_high">WebGL 强力超清</option>
+                    <option value="anime">WebGL 动漫线条重建</option>
+                  </select>
                 </div>
-                <select class="select-pill settings-select" id="setUpscaleSelect">
-                  <option value="off">关闭</option>
-                  <option value="cas_std">标准超分</option>
-                  <option value="cas_high">强力超清</option>
-                  <option value="anime">动漫线条重建</option>
-                </select>
+
+                <div class="rtx-vsr-panel" id="rtxVsrPanel">
+                  <div class="rtx-vsr-head">
+                    <div class="rtx-vsr-title-wrap">
+                      <span class="rtx-badge">RTX VSR</span>
+                      <span class="rtx-gpu-name" id="rtxGpuName">正在检测显卡硬件...</span>
+                    </div>
+                    <span class="rtx-status-pill" id="rtxChannelStatus">检测中</span>
+                  </div>
+                  <div class="rtx-vsr-sub" id="rtxVsrHint">
+                    在 NVIDIA App →「系统 → 视频」或 NVIDIA 控制面板中开启「超分辨率（建议质量 3–4 档）」后，选择「RTX 硬件 AI 超分」时 BiliPC 将自动直通硬件覆盖层，零额外占用调用 RTX Tensor Core 实时超分。
+                  </div>
+                  <div class="rtx-vsr-actions">
+                    <button type="button" class="primary-btn" id="openNvAppBtn">打开 NVIDIA App</button>
+                    <button type="button" class="ghost-btn" id="openNvCplBtn">NVIDIA 控制面板</button>
+                    <button type="button" class="ghost-btn hidden" id="rtxRestartBtn">立即重启生效</button>
+                    <label class="rtx-dgpu-inline" title="双显卡笔记本强制 BiliPC 使用 RTX 独显运行（修改后需重启）">
+                      <span>强制独显直通</span>
+                      <button type="button" class="settings-switch" id="setForceDgpuSwitch" aria-label="强制独显直通"></button>
+                    </label>
+                  </div>
+                </div>
               </div>
 
               <div class="settings-row">
@@ -499,7 +524,7 @@
               <div class="settings-row">
                 <div class="settings-info">
                   <div class="settings-label">版本与更新</div>
-                  <div class="settings-desc" id="setVersionDesc">当前版本 v1.0.10</div>
+                  <div class="settings-desc" id="setVersionDesc">当前版本 v1.0.11</div>
                 </div>
                 <button type="button" class="ghost-btn" id="setCheckUpdateBtn">检查更新</button>
               </div>
@@ -758,6 +783,7 @@
             <div class="story-set-row">
               <span>AI 超分</span>
               <select class="ctrl-select" id="storyUpscaleSelect" title="AI 超分画质增强 (U)">
+                <option value="rtx_vsr">RTX 硬件</option>
                 <option value="off">关</option>
                 <option value="cas_std">标准</option>
                 <option value="cas_high">强力</option>
@@ -853,6 +879,7 @@
         </div>
         <div class="player-header-actions">
           <select id="playerUpscaleSelect" class="select-pill" title="AI 超分画质增强 (U)">
+            <option value="rtx_vsr">AI超分: RTX硬件</option>
             <option value="off">AI超分: 关</option>
             <option value="cas_std">AI超分: 标准</option>
             <option value="cas_high">AI超分: 强力</option>
@@ -1042,6 +1069,7 @@
             <option value="10000">原画</option>
           </select>
           <select id="liveUpscaleSelect" class="select-pill" title="直播 AI 超分 (U)">
+            <option value="rtx_vsr">AI超分: RTX硬件</option>
             <option value="off">AI超分: 关</option>
             <option value="cas_std">AI超分: 标准</option>
             <option value="cas_high">AI超分: 强力</option>

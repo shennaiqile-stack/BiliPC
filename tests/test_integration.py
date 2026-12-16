@@ -71,7 +71,7 @@ class IntegrationTests(unittest.TestCase):
         with patch.object(server.client, "recognize_music_shazam", return_value={"code": 0}) as music:
             self.assertEqual(self.request("/api/music/recognize", {"uri": "sample", "samplems": 7500,
                                                                       "aid": "7", "cid": "9"})[0], 200)
-            music.assert_called_once_with(signature_uri="sample", sample_ms=7500, aid="7", cid="9")
+            music.assert_called_once_with(signature_uri="sample", sample_ms=7500, aid="7", cid="9", manual=False)
 
     def test_expired_links_and_end_of_range_do_not_penalize_mirrors(self):
         for code, expected in [(403, 403), (410, 403), (416, 416), (404, 404)]:

@@ -298,41 +298,192 @@
     };
   }
 
+  // Persistent inline Blob Web Worker so 2048-pt FFT constellation computation NEVER blocks UI/scrolling!
+  let sigWorker = null;
+  let sigWorkerSeq = 0;
+  const sigWorkerPending = new Map();
+
+  function getSigWorker() {
+    if (sigWorker) return sigWorker;
+    if (typeof Worker !== "function" || typeof Blob !== "function" || typeof URL === "undefined") {
+      return null;
+    }
+    try {
+      const workerCode = `
+        "use strict";
+        const SAMPLE_RATE = 16000;
+        const FFT_SIZE = 2048;
+        const HALF_FFT = 1025;
+        const CHUNK_SIZE = 128;
+        const RING_FFT_SIZE = 256;
+        const HANNING = new Float64Array(FFT_SIZE);
+        for (let i = 0; i < FFT_SIZE; i++) HANNING[i] = 0.5 * (1 - Math.cos((2 * Math.PI * (i + 1)) / (FFT_SIZE + 1)));
+        const BIT_REV = new Uint16Array(FFT_SIZE);
+        for (let i = 0; i < FFT_SIZE; i++) {
+          let x = i, r = 0;
+          for (let b = 0; b < 11; b++) { r = (r << 1) | (x & 1); x >>= 1; }
+          BIT_REV[i] = r;
+        }
+        const COS_TBL = new Float64Array(FFT_SIZE >> 1);
+        const SIN_TBL = new Float64Array(FFT_SIZE >> 1);
+        for (let i = 0; i < (FFT_SIZE >> 1); i++) {
+          const ang = (-2 * Math.PI * i) / FFT_SIZE;
+          COS_TBL[i] = Math.cos(ang);
+          SIN_TBL[i] = Math.sin(ang);
+        }
+        const CRC_TABLE = new Uint32Array(256);
+        for (let i = 0; i < 256; i++) {
+          let c = i;
+          for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+          CRC_TABLE[i] = c >>> 0;
+        }
+        const FREQ_NEIGHBORS = [-10, -7, -4, -3, 1, 2, 5, 8];
+        const TIME_NEIGHBORS = [-53, -45, 165, 172, 179, 186, 193, 200, 214, 221, 228, 235, 242, 249];
+        ${crc32.toString()}
+        ${radix2Fft2048.toString()}
+        ${generateSignature.toString()}
+        self.onmessage = function(ev) {
+          const { id, pcmBuf } = ev.data;
+          try {
+            const sig = generateSignature(new Int16Array(pcmBuf));
+            self.postMessage({ id, sig });
+          } catch (err) {
+            self.postMessage({ id, error: String(err && err.message ? err.message : err) });
+          }
+        };
+      `;
+      const blob = new Blob([workerCode], { type: "application/javascript" });
+      const blobUrl = URL.createObjectURL(blob);
+      sigWorker = new Worker(blobUrl);
+      URL.revokeObjectURL(blobUrl);
+      sigWorker.onmessage = (ev) => {
+        const { id, sig, error } = ev.data || {};
+        const pend = sigWorkerPending.get(id);
+        if (!pend) return;
+        sigWorkerPending.delete(id);
+        if (error) pend.reject(new Error(error));
+        else pend.resolve(sig);
+      };
+      sigWorker.onerror = () => {
+        for (const pend of sigWorkerPending.values()) pend.resolve(null);
+        sigWorkerPending.clear();
+        try { sigWorker.terminate(); } catch {}
+        sigWorker = null;
+      };
+      return sigWorker;
+    } catch {
+      sigWorker = null;
+      return null;
+    }
+  }
+
+  function generateSignatureAsync(pcmInt16) {
+    const w = getSigWorker();
+    if (!w) {
+      return Promise.resolve(generateSignature(pcmInt16));
+    }
+    return new Promise((resolve, reject) => {
+      const id = ++sigWorkerSeq;
+      sigWorkerPending.set(id, { resolve, reject });
+      const copy = new Int16Array(pcmInt16);
+      w.postMessage({ id, pcmBuf: copy.buffer }, [copy.buffer]);
+    });
+  }
+
+  /**
+   * Trim any truncated trailing MP4 box (or orphan moof without mdat) from a
+   * Range-fetched fragmented MP4 buffer so Web Audio decodeAudioData never fails.
+   */
+  function trimTruncatedMp4(arrayBuf) {
+    if (!arrayBuf || arrayBuf.byteLength < 16) return arrayBuf;
+    const u8 = new Uint8Array(arrayBuf);
+    // Only apply to ISO-BMFF / MP4 containers (box type 'ftyp' at bytes 4..7)
+    if (u8[4] !== 0x66 || u8[5] !== 0x74 || u8[6] !== 0x79 || u8[7] !== 0x70) {
+      return arrayBuf;
+    }
+    const dv = new DataView(arrayBuf);
+    const total = arrayBuf.byteLength;
+    let pos = 0;
+    let lastCompleteEnd = 0;
+    let lastSafeFragmentEnd = 0;
+    let pendingMoof = false;
+
+    while (pos + 8 <= total) {
+      let size = dv.getUint32(pos, false);
+      const t0 = u8[pos + 4], t1 = u8[pos + 5], t2 = u8[pos + 6], t3 = u8[pos + 7];
+      if (size === 1) {
+        if (pos + 16 > total) break;
+        const hi = dv.getUint32(pos + 8, false);
+        const lo = dv.getUint32(pos + 12, false);
+        size = hi * 4294967296 + lo;
+      } else if (size === 0) {
+        size = total - pos;
+      }
+      if (size < 8 || pos + size > total) {
+        break;
+      }
+      const isMoof = (t0 === 0x6d && t1 === 0x6f && t2 === 0x6f && t3 === 0x66);
+      const isMdat = (t0 === 0x6d && t1 === 0x64 && t2 === 0x61 && t3 === 0x74);
+      pos += size;
+      lastCompleteEnd = pos;
+      if (isMoof) {
+        pendingMoof = true;
+      } else if (isMdat) {
+        pendingMoof = false;
+        lastSafeFragmentEnd = pos;
+      } else if (!pendingMoof) {
+        lastSafeFragmentEnd = pos;
+      }
+    }
+
+    const cutAt = pendingMoof ? lastSafeFragmentEnd : lastCompleteEnd;
+    if (cutAt >= 2048 && cutAt < total) {
+      return arrayBuf.slice(0, cutAt);
+    }
+    return arrayBuf;
+  }
+
   /**
    * Resample an AudioBuffer to 16000 Hz mono Int16Array, selecting either:
-   * - a 6-second slice centered around targetTimeSec (if >= 0), or
-   * - the loudest 6-second musical window (skipping quiet intros).
+   * - a 7.5-second slice centered around targetTimeSec (if >= 0), or
+   * - the strongest stereo musical window (skipping quiet intros & silence).
    */
   async function extractBestWindowPcm16(audioBuffer, targetTimeSec = -1) {
     const dur = audioBuffer.duration || 0;
     if (dur < 1.2) return null;
 
-    const winSec = Math.min(7.5, dur);
+    const winSec = Math.min(8.5, dur);
     let startSec = 0;
 
     if (targetTimeSec >= 0 && dur > winSec) {
       startSec = Math.max(0, Math.min(dur - winSec, targetTimeSec - 1.5));
-    } else if (dur > winSec + 1.5) {
-      // Find the loudest 1-second-stepped window so quiet intros / speech don't hurt recognition
+    } else if (dur > winSec + 1.0) {
+      // Find the best 1-second-stepped stereo window, skipping brief intro fades when clip > 12s
       const ch0 = audioBuffer.getChannelData(0);
+      const ch1 = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : null;
       const sr = audioBuffer.sampleRate;
       const stepSamples = Math.floor(sr);
       const winSamples = Math.floor(winSec * sr);
-      const maxSearchDur = Math.min(dur, 45);
-      const maxStartIdx = Math.max(0, Math.floor((maxSearchDur - winSec) * sr));
+      const minStartSec = dur > 12 ? Math.min(1.5, dur - winSec) : 0;
+      const maxSearchDur = Math.min(dur, 55);
+      const minStartIdx = Math.floor(minStartSec * sr);
+      const maxStartIdx = Math.max(minStartIdx, Math.floor((maxSearchDur - winSec) * sr));
 
       let bestScore = -1;
-      let bestStart = 0;
-      for (let s = 0; s <= maxStartIdx; s += stepSamples) {
+      let bestStart = minStartIdx;
+      for (let s = minStartIdx; s <= maxStartIdx; s += stepSamples) {
         let energy = 0;
+        let samples = 0;
         const stride = 64;
         const end = Math.min(ch0.length, s + winSamples);
         for (let k = s; k < end; k += stride) {
-          const v = ch0[k];
+          const v = ch1 ? (ch0[k] + ch1[k]) * 0.5 : ch0[k];
           energy += v * v;
+          samples++;
         }
-        if (energy > bestScore) {
-          bestScore = energy;
+        const avgEnergy = samples > 0 ? energy / samples : 0;
+        if (avgEnergy > bestScore) {
+          bestScore = avgEnergy;
           bestStart = s;
         }
       }
@@ -349,26 +500,26 @@
     const rendered = await offline.startRendering();
     const f32 = rendered.getChannelData(0);
 
+    let sumSq = 0;
     const pcm = new Int16Array(f32.length);
     for (let i = 0; i < f32.length; i++) {
       const clamped = Math.max(-1, Math.min(1, f32[i]));
+      sumSq += clamped * clamped;
       pcm[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
     }
-    return pcm;
+    const rms = Math.sqrt(sumSq / Math.max(1, f32.length));
+    if (rms < 0.005) {
+      return null;
+    }
+    return { pcm, startSec, dur };
   }
 
-  /**
-   * Fetch audio bytes from local proxy URL, decode via Web Audio API, and compute Shazam signature.
-   * When targetTimeSec < 0 on clips >= 14s, also returns an alternate non-overlapping signature
-   * from the same decoded AudioBuffer (zero extra network) to boost match rate on speech intros.
-   */
-  async function fingerprintFromUrl(audioUrl, targetTimeSec = -1, signal = null) {
+  async function fetchAudioRange(audioUrl, maxBytes, signal) {
     const fetchOpts = { cache: "no-store" };
     if (signal) fetchOpts.signal = signal;
-
     let resp = await fetch(audioUrl, {
       ...fetchOpts,
-      headers: { Range: "bytes=0-2621439" },
+      headers: { Range: `bytes=0-${maxBytes - 1}` },
     });
     if (!resp.ok && resp.status !== 206) {
       resp = await fetch(audioUrl, fetchOpts);
@@ -380,32 +531,57 @@
     if (!buf || buf.byteLength < 2048) {
       throw new Error("音频数据过短");
     }
+    return { buf, status: resp.status };
+  }
+
+  /**
+   * Fetch audio bytes from local proxy URL, decode via Web Audio API, and compute Shazam signature.
+   * Options:
+   * - maxAlts (default 0 for auto mode to avoid Shazam 429; 1 for manual clicks)
+   */
+  async function fingerprintFromUrl(audioUrl, targetTimeSec = -1, signal = null, opts = {}) {
+    const maxAlts = Number.isFinite(opts.maxAlts) ? Math.max(0, opts.maxAlts) : 0;
+    // 1.0MB of 132K AAC ~= 62 seconds of audio (fast download & <300ms decode!).
+    // If the user manually requests recognition at > 45s into a longer clip, fetch up to 3.0MB.
+    const wantBytes = targetTimeSec > 45 ? 3145728 : 1048576;
+    const { buf } = await fetchAudioRange(audioUrl, wantBytes, signal);
 
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     const ctx = new AudioCtx();
     try {
-      const decoded = await ctx.decodeAudioData(buf.slice(0));
-      const pcm = await extractBestWindowPcm16(decoded, targetTimeSec);
-      if (!pcm) return null;
-      const primary = generateSignature(pcm);
+      let decoded = null;
+      const trimmed = trimTruncatedMp4(buf);
+      try {
+        decoded = await ctx.decodeAudioData(trimmed.slice(0));
+      } catch {
+        // Fallback: try original raw buffer if box trimmer wasn't needed
+        decoded = await ctx.decodeAudioData(buf.slice(0));
+      }
+      if (!decoded || decoded.duration < 1.2) return null;
+
+      // If manual targetTimeSec lies significantly past our fetched prefix, let caller fall back to live capture
+      if (targetTimeSec > 0 && targetTimeSec > decoded.duration + 3.0) {
+        return { outOfRange: true, decodedDuration: decoded.duration };
+      }
+
+      const primaryWin = await extractBestWindowPcm16(decoded, targetTimeSec);
+      if (!primaryWin) return null;
+      const primary = await generateSignatureAsync(primaryWin.pcm);
       if (!primary) return null;
 
-      if (targetTimeSec < 0 && decoded.duration >= 14) {
+      if (maxAlts > 0 && decoded.duration >= 12) {
         const alts = [];
-        const probePoints = decoded.duration >= 24
-          ? [Math.max(2.0, decoded.duration * 0.22), Math.min(decoded.duration - 7.5, decoded.duration * 0.68)]
-          : [Math.min(decoded.duration - 7.5, Math.max(7.0, decoded.duration * 0.52))];
-        for (const pt of probePoints) {
-          if (pt < 0 || pt + 3 > decoded.duration) continue;
-          const altPcm = await extractBestWindowPcm16(decoded, pt);
-          if (altPcm) {
-            const altSig = generateSignature(altPcm);
-            if (altSig && altSig.uri && altSig.uri !== primary.uri) {
-              alts.push(altSig);
-            }
+        // If user clicked at targetTimeSec, fallback alt = overall loudest window; otherwise probe ~58% mark
+        const altWin = targetTimeSec >= 0
+          ? await extractBestWindowPcm16(decoded, -1)
+          : await extractBestWindowPcm16(decoded, Math.min(decoded.duration - 8.0, Math.max(7.5, decoded.duration * 0.58)));
+        if (altWin && Math.abs(altWin.startSec - primaryWin.startSec) >= 3.0) {
+          const altSig = await generateSignatureAsync(altWin.pcm);
+          if (altSig && altSig.uri && altSig.uri !== primary.uri) {
+            alts.push(altSig);
           }
         }
-        if (alts.length) primary.alts = alts;
+        if (alts.length) primary.alts = alts.slice(0, maxAlts);
       }
       return primary;
     } finally {
@@ -414,12 +590,17 @@
   }
 
   /**
-   * Fallback: Capture ~4.8 seconds of live audio from a playing <video> element via captureStream().
+   * Fallback: Capture ~5.5 seconds of live audio from a playing <video> element via captureStream(),
+   * using proper anti-aliased OfflineAudioContext resampling to 16kHz mono.
    */
-  function fingerprintFromLiveVideo(videoEl, durationMs = 4800, signal = null) {
+  function fingerprintFromLiveVideo(videoEl, durationMs = 5500, signal = null) {
     return new Promise((resolve, reject) => {
       if (!videoEl || typeof videoEl.captureStream !== "function") {
         resolve(null);
+        return;
+      }
+      if (videoEl.muted || videoEl.volume === 0) {
+        resolve({ muted: true });
         return;
       }
       let stream;
@@ -439,7 +620,7 @@
       const ctx = new AudioCtx();
       const mediaStream = new MediaStream(audioTracks);
       const source = ctx.createMediaStreamSource(mediaStream);
-      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      const processor = ctx.createScriptProcessor(4096, 2, 1);
       const silentGain = ctx.createGain();
       silentGain.gain.value = 0;
 
@@ -459,7 +640,7 @@
         done = true;
         const srcSr = ctx.sampleRate || 48000;
         cleanup();
-        if (!totalLen) {
+        if (!totalLen || totalLen < srcSr * 1.5) {
           resolve(null);
           return;
         }
@@ -470,20 +651,32 @@
             merged.set(ch, off);
             off += ch.length;
           }
-          // Linear resample to 16kHz Int16
-          const ratio = srcSr / SAMPLE_RATE;
-          const outLen = Math.floor(merged.length / ratio);
-          const pcm = new Int16Array(outLen);
-          for (let i = 0; i < outLen; i++) {
-            const idx = i * ratio;
-            const i0 = Math.floor(idx);
-            const i1 = Math.min(merged.length - 1, i0 + 1);
-            const frac = idx - i0;
-            const v = merged[i0] * (1 - frac) + merged[i1] * frac;
-            const clamped = Math.max(-1, Math.min(1, v));
+          // Proper anti-aliased resampling via OfflineAudioContext (prevents high-freq aliasing!)
+          const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+          const outLen = Math.max(16000, Math.floor((merged.length / srcSr) * SAMPLE_RATE));
+          const offline = new OfflineCtx(1, outLen, SAMPLE_RATE);
+          const srcBuf = offline.createBuffer(1, merged.length, srcSr);
+          srcBuf.copyToChannel(merged, 0);
+          const bufSrc = offline.createBufferSource();
+          bufSrc.buffer = srcBuf;
+          bufSrc.connect(offline.destination);
+          bufSrc.start(0);
+          const rendered = await offline.startRendering();
+          const f32 = rendered.getChannelData(0);
+
+          let sumSq = 0;
+          const pcm = new Int16Array(f32.length);
+          for (let i = 0; i < f32.length; i++) {
+            const clamped = Math.max(-1, Math.min(1, f32[i]));
+            sumSq += clamped * clamped;
             pcm[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
           }
-          resolve(generateSignature(pcm));
+          const rms = Math.sqrt(sumSq / Math.max(1, f32.length));
+          if (rms < 0.005) {
+            resolve(null);
+            return;
+          }
+          resolve(await generateSignatureAsync(pcm));
         } catch (err) {
           reject(err);
         }
@@ -501,9 +694,16 @@
 
       processor.onaudioprocess = (ev) => {
         if (done) return;
-        const input = ev.inputBuffer.getChannelData(0);
-        chunks.push(new Float32Array(input));
-        totalLen += input.length;
+        const inL = ev.inputBuffer.getChannelData(0);
+        const inR = ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : null;
+        const mono = new Float32Array(inL.length);
+        if (inR) {
+          for (let i = 0; i < inL.length; i++) mono[i] = (inL[i] + inR[i]) * 0.5;
+        } else {
+          mono.set(inL);
+        }
+        chunks.push(mono);
+        totalLen += mono.length;
       };
 
       source.connect(processor);
