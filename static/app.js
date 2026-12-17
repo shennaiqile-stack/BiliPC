@@ -83,7 +83,7 @@
     prevView: "feed",
     loggedIn: false,
     user: null,
-    appVersion: "1.0.12",
+    appVersion: "1.0.13",
     imgOrigin: "",
     updateInfo: null,
     updatePollTimer: null,
@@ -486,6 +486,7 @@
   function setMediaSource(videoEl, audioEl, playData, resumeTime = 0, autoplay = true, isStandby = false, excludedCodecs = [], urlRefreshed = false) {
     const myGen = String(++mediaGenSeq);
     videoEl.dataset.mediaGen = myGen;
+    if (isStandby) videoEl.autoplay = false;
     delete videoEl.dataset.framePrimed;
     delete videoEl.dataset.priming;
     videoEl._playMeta = playData || null;
@@ -1728,6 +1729,7 @@
 
     if (isStory) {
       if (state.storyList.length === 0 || opts.forceReload) {
+        $("storyFirstFrameCover").hidden = true;
         clearStandbyStoryVideo(true);
         clearMediaSource(getStoryVideo(), $("storyAudio"));
         resetIdleStorySlots();
@@ -3696,13 +3698,12 @@
     try { v.pause(); } catch {}
   }
 
-  function warmStandbyStoryVideo(item, playData) {
+  function warmStandbyStoryVideo(item, playData, selected = false) {
     if (!item || !item.aid || !playData || state.view !== "story") return;
     getStoryVideo();
     if (!standbyStoryVideo) return;
-    // Never contend with active video until it has buffered ahead and is playing smoothly
-    if (activeStoryVideo && (activeStoryVideo.readyState < 3 || activeStoryVideo.paused)) return;
-    if (standbyStoryAid === item.aid && standbyStoryQn === state.quality && (Date.now() - standbyStoryFetchedAt) < STORY_URL_TTL_MS) return;
+    if (!selected && !storyHasHeadroom(1.5)) return;
+    if (hasStandbyStream(item)) return;
     standbyStoryAid = item.aid;
     standbyStoryQn = state.quality;
     standbyStoryFetchedAt = Number(playData._fetchedAt || Date.now());
@@ -3716,9 +3717,7 @@
     if (!item || !item.aid || !playData || state.view !== "story") return;
     getStoryVideo();
     if (!prevStoryVideo) return;
-    // Never contend with active video until it has buffered ahead and is playing smoothly
-    if (activeStoryVideo && (activeStoryVideo.readyState < 3 || activeStoryVideo.paused)) return;
-    if (prevStoryAid === item.aid && prevStoryQn === state.quality && (Date.now() - prevStoryFetchedAt) < STORY_URL_TTL_MS) return;
+    if (hasPrevStream(item)) return;
     prevStoryAid = item.aid;
     prevStoryQn = state.quality;
     prevStoryFetchedAt = Number(playData._fetchedAt || Date.now());
@@ -3826,7 +3825,7 @@
       // Preload exact blurred backdrop & avatar thumbnails so side letterbox margins refresh instantaneously on swipe
       if (item.cover) {
         const img = new Image();
-        img.src = proxyImg(item.cover, "@200w_356h_1c.webp");
+        img.src = proxyImg(item.cover, "@480w.webp");
       }
       if (item.owner?.face) {
         const img2 = new Image();
@@ -3867,7 +3866,9 @@
     const seq = storyPlaySeq;
     const prepare = (offset) => {
       if (seq !== storyPlaySeq || state.view !== "story") return;
-      deferStoryWork("prepare" + offset, offset === 1 ? 1.5 : 4, () => {
+      // Look up the next URL early. warmStoryNeighbor still gates the
+      // actual background media transfer on 1.5 seconds of buffered playback.
+      deferStoryWork("prepare" + offset, offset === 1 ? 0.4 : 4, () => {
         const item = state.storyList[state.storyIndex + offset];
         if (item) preloadStoryItem(item, true);
       });
@@ -3978,7 +3979,7 @@
       $("storyLoading").classList.add("hidden");
       $("storyTitle").textContent = "未能获取到短视频，请点击右上角换一换重试";
     } else if (state.view === "story") {
-      scheduleStoryPreload(false);
+      preloadUpcomingStories();
       // If user is scrolling fast and queue still has <= 8 videos ahead, immediately fetch another batch
       if (incoming.length > 0 && (state.storyList.length - 1 - state.storyIndex) <= 8) {
         setTimeout(() => ensureStoryQueueStocked(), 180);
@@ -4003,58 +4004,33 @@
 
   let storyPlaySeq = 0;
   let storyWatchdogTimer = null;
-  let storyPreloadKickTimer = null;
-  let storyPreloadCleanup = null;
   let storyStatusTimer = null;
   let storyPendingCommentAid = "";
 
-  function scheduleStoryPreload(isPreDecodedHit = false) {
-    if (storyPreloadCleanup) {
-      storyPreloadCleanup();
-      storyPreloadCleanup = null;
-    }
-    if (storyPreloadKickTimer) {
-      clearTimeout(storyPreloadKickTimer);
-      storyPreloadKickTimer = null;
-    }
-    const curV = getStoryVideo();
-    const mySeq = storyPlaySeq;
-    const settleDelay = isPreDecodedHit ? 260 : 750;
-
-    const triggerAfterSettle = () => {
-      if (storyPreloadKickTimer) clearTimeout(storyPreloadKickTimer);
-      storyPreloadKickTimer = setTimeout(() => {
-        storyPreloadKickTimer = null;
-        if (state.view !== "story" || mySeq !== storyPlaySeq) return;
-        preloadUpcomingStories();
-      }, settleDelay);
-    };
-
-    if (curV && curV.readyState >= 3 && !curV.paused) {
-      triggerAfterSettle();
+  function showStoryCover(item) {
+    const img = $("storyFirstFrameCover");
+    if (!item?.cover) {
+      img.hidden = true;
       return;
     }
+    img.classList.remove("slot-animating");
+    img.style.transform = "";
+    img.src = proxyImg(item.cover, "@480w.webp");
+    img.hidden = false;
+  }
 
-    // Wait until current video is genuinely playing smoothly before starting background prefetch & 2nd decoder
-    let kicked = false;
-    const onPlaying = () => {
-      if (kicked || state.view !== "story" || mySeq !== storyPlaySeq) return;
-      kicked = true;
-      if (curV) curV.removeEventListener("playing", onPlaying);
-      storyPreloadCleanup = null;
-      triggerAfterSettle();
+  function revealStoryFrame(video, seq) {
+    const img = $("storyFirstFrameCover");
+    if (img.hidden) return;
+    const reveal = () => {
+      if (seq !== storyPlaySeq || video !== activeStoryVideo || video.readyState < 2) return;
+      img.hidden = true;
     };
-    if (curV) {
-      curV.addEventListener("playing", onPlaying, { once: true });
-      storyPreloadCleanup = () => curV.removeEventListener("playing", onPlaying);
+    if (typeof video.requestVideoFrameCallback === "function") {
+      video.requestVideoFrameCallback(reveal);
+    } else if (video.readyState >= 2) {
+      requestAnimationFrame(reveal);
     }
-    storyPreloadKickTimer = setTimeout(() => {
-      if (kicked || state.view !== "story" || mySeq !== storyPlaySeq) return;
-      kicked = true;
-      if (curV) curV.removeEventListener("playing", onPlaying);
-      storyPreloadCleanup = null;
-      preloadUpcomingStories();
-    }, 4000);
   }
 
   async function playCurrentStory(alreadyPromoted = false) {
@@ -4065,10 +4041,6 @@
     if (storyWatchdogTimer) {
       clearTimeout(storyWatchdogTimer);
       storyWatchdogTimer = null;
-    }
-    if (storyPreloadKickTimer) {
-      clearTimeout(storyPreloadKickTimer);
-      storyPreloadKickTimer = null;
     }
     if (storyStatusTimer) {
       clearTimeout(storyStatusTimer);
@@ -4082,7 +4054,7 @@
     updateStoryCounter();
     updateStoryNeighborPreviews();
     if (storyDanmaku) storyDanmaku.clear();
-    $("storyBackdrop").style.backgroundImage = item.cover ? `url("${proxyImg(item.cover, "@200w_356h_1c.webp")}")` : "";
+    $("storyBackdrop").style.backgroundImage = item.cover ? `url("${proxyImg(item.cover, "@480w.webp")}")` : "";
     ensureStoryQueueStocked();
     $("storyUpAvatar").src = proxyImg(item.owner?.face || item.cover, "@96w_96h_1c.webp");
     $("storyUpName").textContent = `@${item.owner?.name || "UP主"}`;
@@ -4125,9 +4097,12 @@
     // A poster covers the slide if the first frame is still in flight. Keep
     // that decoder and its network request instead of starting the same stream twice.
     const reuseNext = !alreadyPromoted && hasStandbyStream(item);
-    const preDecodedPrevHit = !alreadyPromoted && !reuseNext && isPrevReadyFor(item);
-    const reuseStream = alreadyPromoted || reuseNext || preDecodedPrevHit;
-    const preDecodedHit = alreadyPromoted || isStandbyReadyFor(item) || preDecodedPrevHit;
+    const reusePrev = !alreadyPromoted && !reuseNext && hasPrevStream(item);
+    const reuseStream = alreadyPromoted || reuseNext || reusePrev;
+    const preDecodedHit = alreadyPromoted || isStandbyReadyFor(item) || isPrevReadyFor(item);
+    if (preDecodedHit) $("storyFirstFrameCover").hidden = true;
+    else showStoryCover(item);
+
 
     // If neither standby nor prev matched, tear down any stale or still-downloading neighbor slots (keep already-parked decoded neighbors!)
     if (!reuseStream) {
@@ -4190,7 +4165,7 @@
       if (!alreadyPromoted) {
         // Promote the existing media element without detaching its source.
         const oldActive = activeStoryVideo;
-        if (preDecodedPrevHit) {
+        if (reusePrev) {
           activeStoryVideo = prevStoryVideo;
           prevStoryVideo = oldActive;
           prevStoryAid = "";
@@ -4266,6 +4241,8 @@
       setMediaSource(video, $("storyAudio"), entry.playData || { mode: "mp4", url: entry.playUrl }, 0, true, false);
     }
 
+    if (!preDecodedHit) revealStoryFrame(video, mySeq);
+
     // Load danmaku AFTER binding storyDanmaku to the active video slot (with sequence guard against stale swipes)
     if (entry.danmakuItems) {
       if (storyDanmaku) storyDanmaku.load(entry.danmakuItems);
@@ -4295,7 +4272,7 @@
     }, 4500);
 
     // Give the current video priority over the next decoder and prefix fetch.
-    scheduleStoryPreload(preDecodedHit);
+    preloadUpcomingStories();
     storyStatusTimer = setTimeout(() => {
       storyStatusTimer = null;
       if (mySeq !== storyPlaySeq || state.view !== "story") return;
@@ -4704,11 +4681,16 @@
     );
   }
 
-  function isStandbyReadyFor(item) {
-    return hasStandbyStream(item) && standbyStoryVideo.readyState >= 2 && standbyStoryVideo.videoWidth > 0;
+  function hasStoryFrame(v) {
+    return v.readyState >= 2 && v.videoWidth > 0 &&
+      (v.dataset.framePrimed === "1" || typeof v.requestVideoFrameCallback !== "function");
   }
 
-  function isPrevReadyFor(item) {
+  function isStandbyReadyFor(item) {
+    return hasStandbyStream(item) && hasStoryFrame(standbyStoryVideo);
+  }
+
+  function hasPrevStream(item) {
     return Boolean(
       item &&
       prevStoryVideo &&
@@ -4716,9 +4698,14 @@
       prevStoryQn === state.quality &&
       prevStoryFetchedAt &&
       (Date.now() - prevStoryFetchedAt) < STORY_URL_TTL_MS &&
-      prevStoryVideo.readyState >= 2 &&
-      prevStoryVideo.videoWidth > 0
+      !prevStoryVideo.error &&
+      prevStoryVideo.dataset.mediaGen &&
+      (dashPlayers.has(prevStoryVideo) || prevStoryVideo.src)
     );
+  }
+
+  function isPrevReadyFor(item) {
+    return hasPrevStream(item) && hasStoryFrame(prevStoryVideo);
   }
 
   function hideFallbackStoryCards() {
@@ -4751,7 +4738,13 @@
       const img = $(`story${prefix}Cover`);
       const up = $(`story${prefix}Up`);
       const title = $(`story${prefix}Title`);
-      if (img) img.removeAttribute("src");
+      if (img) {
+        img.hidden = !item?.cover;
+        if (item?.cover) {
+          const src = proxyImg(item.cover, "@480w.webp");
+          if (img.getAttribute("src") !== src) img.src = src;
+        } else img.removeAttribute("src");
+      }
       if (up) up.textContent = item ? `@${item.owner?.name || item.up_name || "UP主"}` : "";
       if (title) title.textContent = item ? (item.title || "") : "";
     };
@@ -4795,9 +4788,9 @@
 
     // Suspend WebGL upscaler BEFORE moving video slots so frozen canvas never overlaps or flashes
     if (storyUpscaler) storyUpscaler.setSuspended(true);
-    // Refresh blurred side backdrop IMMEDIATELY at swipe start using preloaded @200w_356h_1c.webp
+    // Refresh blurred side backdrop IMMEDIATELY at swipe start using preloaded @480w.webp
     if (nextItem?.cover) {
-      $("storyBackdrop").style.backgroundImage = `url("${proxyImg(nextItem.cover, "@200w_356h_1c.webp")}")`;
+      $("storyBackdrop").style.backgroundImage = `url("${proxyImg(nextItem.cover, "@480w.webp")}")`;
     }
 
     const useLiveNext = delta > 0 && isStandbyReadyFor(nextItem);
@@ -4805,10 +4798,26 @@
     const incomingVideo = useLiveNext ? standbyStoryVideo : (useLivePrev ? prevStoryVideo : null);
     const incomingCard = !incomingVideo ? $(delta > 0 ? "storyNextPreview" : "storyPrevPreview") : null;
     const outgoingVideo = activeStoryVideo;
+    const outgoingCover = $("storyFirstFrameCover");
 
+    let finished = false;
+    const swipeSeq = storyPlaySeq;
+    cancelStoryMusicRecognition();
     if (!incomingVideo && nextItem) {
       preloadStoryItem(nextItem, false);
       updateStoryNeighborPreviews();
+      // A committed swipe is foreground work. Start loading the selected
+      // stream during the transition even if the old clip is stalled.
+      const entry = storyPreloadCache.get(nextItem.aid);
+      const startSelected = () => {
+        if (finished || swipeSeq !== storyPlaySeq || state.view !== "story" ||
+            state.storyList[next] !== nextItem || storyPreloadCache.get(nextItem.aid) !== entry ||
+            !entry?.playData?.url || !isStoryEntryFresh(entry)) return;
+        if (delta > 0) warmStandbyStoryVideo(nextItem, entry.playData, true);
+        else warmPrevStoryVideo(nextItem, entry.playData);
+      };
+      if (entry?.playData) startSelected();
+      else entry?.promise?.then(startSelected);
     }
 
     // Enforce strict non-overlapping layer state: hide unused slot & unused fallback cards BEFORE animating
@@ -4826,6 +4835,7 @@
     // Position outgoing & incoming layers at their exact starting coordinates WITHOUT transition first
     outgoingVideo.classList.remove("slot-animating", "story-video-standby", "swipe-slot-active");
     outgoingVideo.style.transform = `translate3d(0, ${startDy}px, 0)`;
+    if (!outgoingCover.hidden) outgoingCover.style.transform = outgoingVideo.style.transform;
     outgoingVideo.muted = true; // clean audio handoff without overlap
 
     const incomingLayer = incomingVideo || incomingCard;
@@ -4868,6 +4878,10 @@
     storySwipeAnimating = true;
     outgoingVideo.classList.add("slot-animating");
     outgoingVideo.style.transform = `translate3d(0, ${targetOutgoingY}px, 0)`;
+    if (!outgoingCover.hidden) {
+      outgoingCover.classList.add("slot-animating");
+      outgoingCover.style.transform = outgoingVideo.style.transform;
+    }
     if (incomingLayer) {
       incomingLayer.classList.add("slot-animating");
       incomingLayer.style.transform = "translate3d(0, 0, 0)";
@@ -4882,7 +4896,6 @@
       (dashPlayers.has(outgoingVideo) || outgoingVideo.src)
     );
 
-    let finished = false;
     const finishTransition = () => {
       if (finished) return;
       finished = true;
@@ -4891,6 +4904,16 @@
         incomingLayer.classList.remove("slot-animating");
       }
       outgoingVideo.classList.remove("slot-animating");
+      outgoingCover.classList.remove("slot-animating");
+      outgoingCover.style.transform = "";
+      if (state.view !== "story" || swipeSeq !== storyPlaySeq || state.storyList[next] !== nextItem) {
+        storySwipeAnimating = false;
+        if (incomingVideo && incomingVideo !== activeStoryVideo) incomingVideo.pause();
+        outgoingVideo.muted = state.storyMuted;
+        resetIdleStorySlots();
+        if (storyUpscaler) storyUpscaler.setSuspended(false);
+        return;
+      }
 
       const keepOut = canParkOutgoing();
       const outFetchedAt = Number(outgoingVideo._playFetchedAt || Date.now());
@@ -4984,7 +5007,7 @@
         storySwipeAnimating = false;
         playCurrentStory(true);
       } else {
-        // Fallback: keep incomingCard cleanly covering (0,0,0) until activeStoryVideo paints its first frame!
+        // playCurrentStory transfers the preview to the first-frame overlay.
         if (keepOut && delta > 0 && prevStoryVideo) {
           const freshSlot = prevStoryVideo;
           clearMediaSource(freshSlot, $("storyAudio"));
@@ -5022,7 +5045,8 @@
       }
     };
     if (incomingLayer) incomingLayer.addEventListener("transitionend", onEnd);
-    setTimeout(finishTransition, 250);
+    // Allow the 200 ms CSS transition to finish even if a frame is late.
+    setTimeout(finishTransition, 300);
   }
 
   async function loadDanmakuInto(cid, engine, countEl = null, isStillCurrent = null) {
@@ -7442,7 +7466,16 @@
         }
         const wasLongPaused = storyPausedAt > 0 && (Date.now() - storyPausedAt) > 90 * 1000;
         storyPausedAt = 0;
-        hideFallbackStoryCards();
+        if (storyBackground.size) flushStoryWork();
+        if (!storySwipeAnimating) hideFallbackStoryCards();
+        // Also handle a decoder restart or a browser without video callbacks.
+        if (!$("storyFirstFrameCover").hidden) {
+          const seq = storyPlaySeq;
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            if (seq === storyPlaySeq && vSlot === activeStoryVideo && vSlot.readyState >= 2)
+              $("storyFirstFrameCover").hidden = true;
+          }));
+        }
         $("storyLoading").classList.add("hidden");
         $("storyPauseOverlay")?.classList.add("hidden");
         $("storyPlayPauseBtn").textContent = "暂停";
@@ -7495,13 +7528,16 @@
           primeStandbyVideoFrame(vSlot);
         }
       });
+      vSlot.addEventListener("progress", () => {
+        if (vSlot === activeStoryVideo && storyBackground.size) flushStoryWork();
+      });
       vSlot.addEventListener("waiting", () => {
         if (vSlot !== activeStoryVideo) return;
         $("storyLoading").classList.remove("hidden");
       });
       vSlot.addEventListener("canplay", () => {
         if (vSlot !== activeStoryVideo) return;
-        if (vSlot.videoWidth > 0) hideFallbackStoryCards();
+        if (!storySwipeAnimating && vSlot.videoWidth > 0) hideFallbackStoryCards();
         $("storyLoading").classList.add("hidden");
       });
       vSlot.addEventListener("timeupdate", () => {
@@ -7665,6 +7701,8 @@
         const visualDy = storyDragOffsetY;
         if (activeStoryVideo) {
           activeStoryVideo.style.transform = `translate3d(0, ${visualDy}px, 0)`;
+          const cover = $("storyFirstFrameCover");
+          if (!cover.hidden) cover.style.transform = activeStoryVideo.style.transform;
         }
         // Only reveal the single neighbor matching current drag direction (hide opposite so 2 videos NEVER overlap)
         const nextItem = state.storyList[state.storyIndex + 1] || null;
@@ -7746,6 +7784,7 @@
           }
           const stageH = track.clientHeight || window.innerHeight;
           storyDragOffsetY = 0;
+          $("storyFirstFrameCover").style.transform = "";
           if (activeStoryVideo) {
             activeStoryVideo.classList.add("slot-animating");
             activeStoryVideo.style.transform = "translate3d(0, 0, 0)";
@@ -9847,7 +9886,7 @@
     $("setPhoneTopmostSwitch")?.classList.toggle("on", Boolean(state.phoneTopmost));
 
     const verDesc = $("setVersionDesc");
-    if (verDesc) verDesc.textContent = `当前版本 v${state.appVersion || "1.0.12"}`;
+    if (verDesc) verDesc.textContent = `当前版本 v${state.appVersion || "1.0.13"}`;
     const histDesc = $("setSearchHistDesc");
     if (histDesc) {
       try {

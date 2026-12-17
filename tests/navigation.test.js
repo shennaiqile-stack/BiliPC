@@ -11,6 +11,7 @@ function setup() {
   const delays = new Map();
   function element() {
     return {
+      getAttribute(name) { return this[name]; },
       dataset: {}, children: [], style: { removeProperty() {} },
       classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
       set innerHTML(value) { this.html = value; this.children = []; },
@@ -32,7 +33,7 @@ function setup() {
     FileReader: class {
       readAsDataURL(file) { this.result = "data:image/png;base64,AA=="; readers.push(this); }
     },
-    window: {}, localStorage: { getItem() {}, setItem() {} }, URLSearchParams, AbortController,
+    window: {}, localStorage: { getItem() {}, setItem() {} }, URLSearchParams, AbortController, Image: class {},
     requestAnimationFrame() {},
     setTimeout(fn, ms) { delays.set(fn, ms); return fn; },
     clearTimeout(fn) { delays.delete(fn); },
@@ -531,7 +532,7 @@ test("swiping before the next DASH frame arrives keeps the same decoder and requ
   next.readyState = 1;
   const gen = next.dataset.mediaGen;
   a.stepStory(1);
-  a.fire(250);
+  a.fire(300);
   await tick();
   assert.equal(players.length, 1);
   assert.equal(players[0].resetCalled, undefined);
@@ -589,4 +590,101 @@ test("sparse danmaku sleep between cues and wake up on timeupdate and loop", () 
   video.timeupdate();
   frame(0.2);
   assert.equal(spawned,3);
+});
+
+function finishSlide(a, delta = 1) {
+  const card = a.get(delta > 0 ? "storyNextPreview" : "storyPrevPreview");
+  card.transitionend({target:card, propertyName:"transform"});
+}
+
+test("a committed swipe starts the incoming stream before the transition ends and holds its poster", async () => {
+  const a = storySetup();
+  const slot = a.get("storyVideoAlt");
+  let present;
+  slot.requestVideoFrameCallback = fn => { present = fn; };
+  a.video.readyState = 1;
+  a.items[1].cover = "https://example.com/second.jpg";
+  a.stepStory(1);
+  a.requests[0].reply({url:"second", mode:"mp4"});
+  await tick();
+  assert.match(slot.src, /url=second/);
+  const gen = slot.dataset.mediaGen;
+  assert.equal(a.state.storyIndex, 0);
+  assert.equal(a.get("storyNextCover").hidden, false);
+  finishSlide(a);
+  await tick();
+  assert.equal(a.getStoryVideo(), slot);
+  assert.equal(slot.dataset.mediaGen, gen);
+  const cover = a.get("storyFirstFrameCover");
+  assert.match(cover.src, /second.jpg/);
+  assert.equal(cover.hidden, false);
+  slot.readyState = 3;
+  present();
+  assert.equal(cover.hidden, true);
+});
+
+test("a late frame cannot uncover the following video while its URL is pending", async () => {
+  const a = storySetup();
+  const slot = a.get("storyVideoAlt");
+  let late;
+  slot.requestVideoFrameCallback = fn => { late = fn; };
+  a.items[1].cover = "https://example.com/2.jpg";
+  a.items[2].cover = "https://example.com/3.jpg";
+  a.stepStory(1);
+  a.requests[0].reply({url:"second", mode:"mp4"});
+  await tick();
+  finishSlide(a);
+  await tick();
+  a.stepStory(1);
+  finishSlide(a);
+  await tick();
+  slot.readyState = 3;
+  late();
+  const cover = a.get("storyFirstFrameCover");
+  assert.equal(cover.hidden, false);
+  assert.match(cover.src,/3.jpg/);
+  a.requests.find(r => r.url.startsWith("/api/playurl?aid=3")).reply({url:"third",mode:"mp4"});
+  await tick();
+  assert.match(a.getStoryVideo().src, /url=third/);
+  assert.equal(a.requests.filter(r => r.url.startsWith("/api/playurl?aid=3")).length,1);
+});
+
+test("early URL lookup leaves the decoder idle until the buffer is safe", async () => {
+  const a = storySetup();
+  a.video.buffered.end = () => 5.5;
+  a.preloadUpcomingStories();
+  assert.equal(a.requests.length,1);
+  a.requests[0].reply({url:"next",mode:"mp4"});
+  await tick();
+  assert.equal(a.get("storyVideoAlt").src,undefined);
+  a.video.buffered.end = () => 7;
+  a.flushStoryWork();
+  assert.match(a.get("storyVideoAlt").src,/url=next/);
+});
+
+test("backward swipe also reuses media that was started during the slide", async () => {
+  const a = storySetup();
+  a.state.storyIndex = 1;
+  a.stepStory(-1);
+  a.requests[0].reply({url:"previous",mode:"mp4"});
+  await tick();
+  const slot = a.get("storyVideoPrev");
+  assert.match(slot.src,/url=previous/);
+  const gen = slot.dataset.mediaGen;
+  finishSlide(a,-1);
+  await tick();
+  assert.equal(a.getStoryVideo(),slot);
+  assert.equal(slot.dataset.mediaGen,gen);
+});
+
+test("leaving the story view discards a late swipe response", async () => {
+  const a = storySetup();
+  a.stepStory(1);
+  a.state.view="feed";
+  a.requests[0].reply({url:"next",mode:"mp4"});
+  await tick();
+  finishSlide(a);
+  await tick();
+  assert.equal(a.state.storyIndex,0);
+  assert.equal(a.get("storyVideoAlt").src,undefined);
 });
