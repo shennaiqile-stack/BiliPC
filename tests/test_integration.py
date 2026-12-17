@@ -85,3 +85,42 @@ class IntegrationTests(unittest.TestCase):
                 if code == 416:
                     self.assertEqual(headers["Content-Range"], "bytes */100")
                 remote.close.assert_called_once()
+
+    def test_media_forwards_first_available_bytes_before_the_tail(self):
+        # The upstream will not deliver the tail until the downstream sees the prefix.
+        allow_tail = threading.Event()
+        remote = Mock(status_code=206, headers={"Content-Length": "8", "Content-Range": "bytes 0-7/8"})
+        chunks = iter((b"head", b"tail", b""))
+
+        def read1(size):
+            data = next(chunks)
+            if data == b"tail":
+                allow_tail.wait(timeout=3)
+            return data
+
+        remote.raw.read1.side_effect = read1
+        remote.raw.read.side_effect = AssertionError("blocking read")
+        conn = HTTPConnection(*self.httpd.server_address, timeout=2)
+        with patch.object(server, "media_http_get", return_value=remote):
+            try:
+                conn.request("GET", "/proxy/video?url=https://test.bilivideo.com/media",
+                             headers={"Range": "bytes=0-7"})
+                response = conn.getresponse()
+                self.assertEqual(response.status, 206)
+                self.assertEqual(response.headers["Content-Range"], "bytes 0-7/8")
+                self.assertEqual(response.read(4), b"head")
+                allow_tail.set()
+                self.assertEqual(response.read(), b"tail")
+            finally:
+                allow_tail.set()
+                conn.close()
+
+    def test_media_works_with_legacy_read_only_streams(self):
+        from io import BytesIO
+
+        remote = Mock(status_code=200, headers={"Content-Length": "5"})
+        remote.raw = Mock(spec=["read"])
+        remote.raw.read.side_effect = BytesIO(b"video").read
+        with patch.object(server, "media_http_get", return_value=remote):
+            status, _, data = self.request("/proxy/video?url=https://test.bilivideo.com/media")
+        self.assertEqual((status, data), (200, b"video"))

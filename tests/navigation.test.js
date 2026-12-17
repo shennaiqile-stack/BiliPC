@@ -8,6 +8,7 @@ const path = require("node:path");
 const source = fs.readFileSync(path.join(__dirname, "../static/app.js"), "utf8");
 function setup() {
   const requests = [], readers = [], timers = new Set(), elements = new Map();
+  const delays = new Map();
   function element() {
     return {
       dataset: {}, children: [], style: { removeProperty() {} },
@@ -16,6 +17,7 @@ function setup() {
       get innerHTML() { return this.html; },
       appendChild(el) { this.children.push(el); },
       addEventListener(name, fn) { this[name] = fn; },
+      removeEventListener(name, fn) { if (this[name] === fn) delete this[name]; },
       querySelectorAll() { return []; }, querySelector() { return element(); },
       pause() { this.paused = true; }, load() {}, removeAttribute(name) { delete this[name]; }, canPlayType() { return "maybe"; },
       async play() { this.paused = false; },
@@ -31,7 +33,9 @@ function setup() {
       readAsDataURL(file) { this.result = "data:image/png;base64,AA=="; readers.push(this); }
     },
     window: {}, localStorage: { getItem() {}, setItem() {} }, URLSearchParams, AbortController,
-    requestAnimationFrame() {}, setTimeout() {},
+    requestAnimationFrame() {},
+    setTimeout(fn, ms) { delays.set(fn, ms); return fn; },
+    clearTimeout(fn) { delays.delete(fn); },
     setInterval(fn) { timers.add(fn); return fn; },
     clearInterval(fn) { timers.delete(fn); },
     fetch(url, options = {}) {
@@ -45,11 +49,18 @@ function setup() {
       renderCards, openLivePlayer, closeLivePlayer, pollLiveChat, loadLiveSchedule,
       loadAnimeIndex, loadAnimeTimeline, loadAnimeCurrentTab, openAnimePlayer, playAnimeEpisode,
       tryPlayNextAnimeEpisode, restorePlayer, runStoryMusicRecognition,
+      getStoryVideo, playCurrentStory, preloadUpcomingStories, preloadStoryItem, storyPreloadCache,
+      flushStoryWork, initStoryMusicForItem, cancelStoryMusicRecognition, stepStory,
       openPlayer, handlePlayerBack, loadMainVideoStream, closePlayer, initSteinVideo, loadSteinEdge,
       uploadCommentFiles, clearCommentDraftImages, hasUploadingCommentImages, getReadyCommentDraftImages,
       setMainDanmaku(engine) { mainDanmaku = engine; }, setMediaSource, clearMediaSource };
   `), context);
-  return { ...context.app, requests, get, timers, readers };
+  function fire(ms) {
+    for (const [fn, delay] of [...delays]) {
+      if (delay === ms && delays.delete(fn)) fn();
+    }
+  }
+  return { ...context.app, requests, get, timers, readers, fire, window: context.window };
 }
 
 const room = (room_id, qn = 80) => ({
@@ -443,4 +454,139 @@ test("the packaged music recognizer generates a signature from synthetic PCM", (
   assert.match(sig.uri, /^data:audio\/vnd\.shazam\.sig;base64,/);
   assert.ok(sig.peaks > 0);
   assert.ok(Math.abs(sig.samplems - 5000) < 10);
+});
+
+function storySetup() {
+  const a = setup();
+  const items = Array.from({ length: 12 }, (_, i) => ({ aid: String(i + 1) }));
+  Object.assign(a.state, { view: "story", storyList: items, storyIndex: 0, storyAutoMusic: true });
+  const video = a.getStoryVideo();
+  Object.assign(video, { readyState: 4, currentTime: 5, duration: 60, paused: false, playbackRate: 1,
+    src: "active", videoWidth: 720, buffered: { length: 1, start: () => 0, end: () => 10 } });
+  a.get("storyCommentDrawer").classList.contains = () => true;
+  return { ...a, items, video };
+}
+
+test("only contiguous playback time counts for preloading and auto music", () => {
+  const a = storySetup();
+  const {video, items} = a;
+  let end = 5.2;
+  video.buffered = { length: 2, start: i => i ? 25 : 0, end: i => i ? 60 : end };
+  video.playbackRate = 2;
+  a.preloadUpcomingStories();
+  a.initStoryMusicForItem(items[0], null, 0);
+  a.fire(1200);
+  a.fire(1250);
+  assert.equal(a.requests.length, 0);
+  end = 8;
+  video.seeking = true;
+  a.flushStoryWork();
+  assert.equal(a.requests.length, 0);
+  video.seeking = false;
+  a.flushStoryWork();
+  assert.equal(a.requests.length, 1);
+  assert.match(a.requests[0].url, /playurl\?aid=2/);
+  end = 11;
+  a.flushStoryWork();
+  assert.match(a.requests[1].url, /music\?aid=1/);
+  end = 13;
+  a.flushStoryWork();
+  a.flushStoryWork();
+  assert.equal(a.requests.length, 3);
+  assert.match(a.requests[2].url, /playurl\?aid=3/);
+});
+
+test("preload waits through a pause, then a fully buffered short clip can warm its neighbor", async () => {
+  const a = storySetup();
+  a.preloadUpcomingStories();
+  a.video.paused = true;
+  a.requests[0].reply({url:"next", mode:"mp4"});
+  await tick();
+  const next = a.get("storyVideoAlt");
+  assert.equal(next.src, undefined);
+  a.video.paused = false;
+  a.video.currentTime = 9.9;
+  a.video.duration = 10;
+  a.flushStoryWork();
+  assert.match(next.src, /url=next/);
+});
+
+test("swiping before the next DASH frame arrives keeps the same decoder and request", async () => {
+  const a = storySetup();
+  const players = [];
+  function MediaPlayer() {
+    return { create() {
+      const dp = { settings: [], updateSettings(s) { this.settings.push(s.streaming.buffer); },
+        on() {}, initialize() {}, reset() { this.resetCalled = true; }, play() {} };
+      players.push(dp);
+      return dp;
+    }};
+  }
+  MediaPlayer.events = {ERROR:"error"};
+  a.window.dashjs = {MediaPlayer};
+  a.preloadUpcomingStories();
+  a.requests[0].reply({aid:"2", url:"next", mode:"dash", mpd_url:"/next.mpd", quality:120});
+  await tick();
+  const next = a.get("storyVideoAlt");
+  next.readyState = 1;
+  const gen = next.dataset.mediaGen;
+  a.stepStory(1);
+  a.fire(250);
+  await tick();
+  assert.equal(players.length, 1);
+  assert.equal(players[0].resetCalled, undefined);
+  assert.equal(a.getStoryVideo(), next);
+  assert.equal(next.dataset.mediaGen, gen);
+  assert.equal(players[0].settings[0].bufferTimeAtTopQualityLongForm, 4);
+  assert.equal(players[0].settings.at(-1).bufferTimeAtTopQuality, 20);
+  a.fire(4500);
+  const fallback = a.requests.find(r => r.url.includes("force_mp4=1"));
+  assert.ok(fallback);
+  next.readyState = 4;
+  fallback.reply({url:"fallback"});
+  await tick();
+  assert.equal(next.dataset.mediaGen, gen, "late fallback must not restart recovered playback");
+});
+
+test("obsolete preloads cannot remove a replacement or prefetch the active story", async () => {
+  const a = storySetup();
+  a.preloadStoryItem(a.items[1], true);
+  a.storyPreloadCache.clear();
+  a.preloadStoryItem(a.items[1], true);
+  a.requests[0].fail();
+  await tick();
+  assert.ok(a.storyPreloadCache.has("2"));
+  a.state.storyIndex = 1;
+  a.requests[1].reply({url:"current"});
+  await tick();
+  assert.equal(a.requests.length, 2);
+});
+
+test("sparse danmaku sleep between cues and wake up on timeupdate and loop", () => {
+  const frames = new Set();
+  const context = {window:{addEventListener() {}}, requestAnimationFrame(fn) {frames.add(fn); return fn;},
+    cancelAnimationFrame(fn) {frames.delete(fn);} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../static/danmaku.js"), "utf8"), context);
+  const video = {currentTime:0, paused:false, playbackRate:1, addEventListener(k,v){this[k]=v;}};
+  const canvas = {style:{}, getContext:()=>({setTransform(){}}), getBoundingClientRect:()=>({width:800,height:500})};
+  const engine = new context.window.DanmakuEngine(canvas,video);
+  let spawned = 0;
+  engine._spawn = () => spawned++;
+  engine.load([{time:0.2},{time:30}]);
+  function frame(t) {
+    video.currentTime = t;
+    const [fn] = frames;
+    frames.delete(fn);
+    fn(t*1000);
+  }
+  frame(0.2);
+  assert.equal(frames.size,0);
+  video.currentTime = 29.7;
+  video.timeupdate();
+  frame(30);
+  assert.equal(frames.size,0);
+  video.currentTime = 0;
+  video.timeupdate();
+  frame(0.2);
+  assert.equal(spawned,3);
 });

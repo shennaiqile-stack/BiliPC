@@ -40,6 +40,11 @@
         this._ensureRunning();
       };
       this._onTimeUpdate = () => {
+        if (this.rafId === null && this.enabled && this.items.length && this.video) {
+          const t = this.video.currentTime || 0;
+          if (t + 0.6 < this.lastVideoTime) this.resync();
+          this.lastVideoTime = t;
+        }
         if (this.rafId === null && this._shouldRun()) {
           this.resize();
           this.start();
@@ -132,7 +137,10 @@
       if (!this.enabled) return false;
       if (this.active.length > 0) return true;
       if (!this.video || this.video.paused || this.video.ended) return false;
-      return this.items.length > 0;
+      // timeupdate wakes us before the next cue. Don't run at the monitor's
+      // refresh rate through empty stretches or after the final comment.
+      const next = this.items[this.cursor];
+      return !!next && next.time <= (this.video.currentTime || 0) + 0.5 * (this.video.playbackRate || 1);
     }
 
     _ensureRunning() {
@@ -385,7 +393,7 @@
 
         if (this.active.length === 0) {
           this._clearAndHide();
-          if (!playing || this.items.length === 0) {
+          if (!this._shouldRun()) {
             this.rafId = null;
             this.lastFrame = 0;
             return;

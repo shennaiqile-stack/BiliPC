@@ -164,7 +164,7 @@ def trigger_self_restart() -> dict[str, Any]:
     threading.Thread(target=_do_restart, daemon=True).start()
     return {"code": 0, "message": "正在重启 BiliPC 以应用显卡硬件超分配置..."}
 
-APP_VERSION = "1.0.11"
+APP_VERSION = "1.0.12"
 GITHUB_REPO = "shennaiqile-stack/BiliPC"
 ALLOWED_UPDATE_HOSTS = (
     "github.com",
@@ -1305,6 +1305,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                 is_last = idx >= len(ordered_urls) - 1
                 per_timeout = (1.2, 2.2) if (is_video and not is_last) else (3.5, 9.0)
                 t_start = time.perf_counter()
+                cand_resp = None
                 try:
                     cand_resp = media_http_get(
                         cand_url,
@@ -1335,7 +1336,10 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                         last_err = RuntimeError(f"HTTP {code}")
                         continue
                     if is_video:
-                        chunk0 = cand_resp.raw.read(65536)
+                        # read(n) may wait for the whole block. Forward the first
+                        # available bytes even when the CDN delivers a slow trickle.
+                        read1 = getattr(cand_resp.raw, "read1", None)
+                        chunk0 = read1(65536) if read1 else cand_resp.raw.read(4096)
                         if not chunk0:
                             cand_resp.close()
                             mark_bad_host(cand_url)
@@ -1348,6 +1352,8 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                     resp = cand_resp
                     break
                 except Exception as e:
+                    if cand_resp is not None:
+                        cand_resp.close()
                     last_err = e
                     if is_video:
                         mark_bad_host(cand_url)
@@ -1398,9 +1404,9 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                 if first_chunk:
                     self.wfile.write(first_chunk)
 
-                chunk_size = 65536
+                read_chunk = getattr(resp.raw, "read1", resp.raw.read)
                 while True:
-                    chunk = resp.raw.read(chunk_size)
+                    chunk = read_chunk(65536)
                     if not chunk:
                         break
                     self.wfile.write(chunk)
