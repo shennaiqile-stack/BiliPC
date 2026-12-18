@@ -83,7 +83,7 @@
     prevView: "feed",
     loggedIn: false,
     user: null,
-    appVersion: "1.0.13",
+    appVersion: "1.0.14",
     imgOrigin: "",
     updateInfo: null,
     updatePollTimer: null,
@@ -484,6 +484,7 @@
   }
 
   function setMediaSource(videoEl, audioEl, playData, resumeTime = 0, autoplay = true, isStandby = false, excludedCodecs = [], urlRefreshed = false) {
+    if (storyRace?.primary === videoEl) cancelStoryRace();
     const myGen = String(++mediaGenSeq);
     videoEl.dataset.mediaGen = myGen;
     if (isStandby) videoEl.autoplay = false;
@@ -3711,6 +3712,23 @@
     standbyStoryVideo.loop = !state.storyAutoNext;
     standbyStoryVideo.removeAttribute("poster");
     setMediaSource(standbyStoryVideo, null, playData, 0, false, true);
+    if (!selected && playData.mode === "dash") {
+      const slot = standbyStoryVideo;
+      const gen = slot.dataset.mediaGen;
+      // A preloaded clip still waiting after 800 ms may be on a slow CDN.
+      // Warm just the MP4 prefix while the playing clip has a safe buffer.
+      const stalled = () => slot === standbyStoryVideo && slot.dataset.mediaGen === gen &&
+        state.view === "story" && state.storyList[state.storyIndex + 1] === item &&
+        !slot.error && slot.readyState < 2 && storyHasHeadroom(4);
+      setTimeout(async () => {
+        const entry = storyPreloadCache.get(item.aid);
+        if (!stalled() || entry?.playData !== playData) return;
+        const backup = await lookupStoryBackup(item, entry);
+        if (backup && stalled() && entry === storyPreloadCache.get(item.aid)) {
+          apiPost("/api/prefetch", { video_url: backup.url, buffered: true });
+        }
+      }, 800);
+    }
   }
 
   function warmPrevStoryVideo(item, playData) {
@@ -3792,6 +3810,7 @@
       } else if (!entry.prefetched) {
         entry.prefetched = true;
         apiPost("/api/prefetch", {
+          buffered: true,
           mpd_key: entry.playData.mpd_key || "",
           video_url: entry.playData.url || "",
           audio_url: entry.playData.audio_url || "",
@@ -3874,7 +3893,8 @@
       });
     };
     prepare(1);
-    preloadTimers.push(setTimeout(() => prepare(2), 1200));
+    // Keep a small prefix one slot beyond the decoder, even on quick swipes.
+    preloadTimers.push(setTimeout(() => prepare(2), 240));
     // Keep queue well-stocked (at least 8 upcoming videos, even during rapid scrolling)
     ensureStoryQueueStocked();
   }
@@ -3992,6 +4012,8 @@
   }
 
   function pauseStoryVideo() {
+    cancelStoryRace();
+    finishStoryTiming(storyTiming, true);
     const v = getStoryVideo();
     const a = $("storyAudio");
     if (v && !v.paused) v.pause();
@@ -4004,6 +4026,128 @@
 
   let storyPlaySeq = 0;
   let storyWatchdogTimer = null;
+  let rescueSlot = null;
+  let storyRace = null;
+  let manuallyPausedSeq = -1;
+
+  function pauseStoryByUser(video) {
+    manuallyPausedSeq = storyPlaySeq;
+    cancelStoryRace();
+    video.pause();
+  }
+
+  // The URL can be prepared while the card is sliding in. Only spend
+  // bandwidth on a second stream if the selected DASH still has no frame.
+  function lookupStoryBackup(item, entry) {
+    if (!entry.backupRequest) {
+      const query = buildPlayUrl(item.aid, entry.cid || item.cid, Math.min(80, state.quality), "&force_mp4=1");
+      entry.backupRequest = apiGet(query).then(res => {
+        if (res.code === 0 && res.data?.url && res.data.mode === "mp4") return res.data;
+        entry.backupRequest = null;
+        return null;
+      });
+    }
+    return entry.backupRequest;
+  }
+
+  function cancelStoryRace() {
+    const race = storyRace;
+    if (!race) return;
+    storyRace = null;
+    clearTimeout(race.timeout);
+    if (race.frameId != null) rescueSlot.cancelVideoFrameCallback?.(race.frameId);
+    rescueSlot.removeEventListener("loadeddata", race.present);
+    rescueSlot.removeEventListener("error", race.fail);
+    clearMediaSource(rescueSlot, null);
+  }
+
+  async function raceStoryStart(video, item, entry, seq, gen) {
+    const current = () => state.view === "story" && !storySwipeAnimating && !video.seeking &&
+      manuallyPausedSeq !== seq && seq === storyPlaySeq && video === activeStoryVideo && video.dataset.mediaGen === gen &&
+      state.storyList[state.storyIndex] === item && !state.playerOpen && !state.liveOpen &&
+      !(video.currentTime > 0 || video.readyState >= 2);
+    if (!current() || storyRace) return;
+    const backup = await lookupStoryBackup(item, entry);
+    if (!backup || !current() || storyRace) return;
+    const slot = rescueSlot ||= $("storyVideoRescue");
+    const race = storyRace = { primary: video };
+    race.fail = () => {
+      if (storyRace === race) cancelStoryRace();
+    };
+    race.present = () => {
+      if (storyRace !== race) return;
+      if (!current() || slot.readyState < 2) return race.fail();
+      // Commit only a decoded frame. The primary keeps playing until this point.
+      storyRace = null;
+      clearTimeout(race.timeout);
+      slot.removeEventListener("loadeddata", race.present);
+      slot.removeEventListener("error", race.fail);
+      activeStoryVideo = slot;
+      rescueSlot = video;
+      video.muted = true;
+      video.classList.add("story-video-standby");
+      slot.classList.remove("story-video-standby");
+      slot.dataset.framePrimed = "1";
+      slot.loop = !state.storyAutoNext;
+      slot.muted = state.storyMuted;
+      slot.playbackRate = state.storySpeeds[state.storySpeedIdx];
+      clearMediaSource(video, null);
+      clearStoryResumeWatchdog();
+      if (storyDanmaku) storyDanmaku.setVideo(slot);
+      if (storyUpscaler) storyUpscaler.setVideo(slot);
+      syncStoryVideoOrientation(slot);
+      populateQualitySelect($("storyQualitySelect"), backup);
+      populateAudioSelect($("storyAudioSelect"), backup);
+      $("storyFirstFrameCover").hidden = true;
+      $("storyLoading").classList.add("hidden");
+      $("storyPauseOverlay")?.classList.add("hidden");
+      $("storyPlayPauseBtn").textContent = "暂停";
+      syncStoryVinylSpin(true);
+      if (storyTiming) storyTiming.fallback = true;
+      finishStoryTiming(storyTiming);
+      if (slot.paused) slot.play().catch(() => {});
+      flushStoryWork();
+    };
+    slot.muted = true;
+    slot.loop = false;
+    slot.style.transform = "translate3d(0, 0, 0)";
+    slot.addEventListener("error", race.fail);
+    race.timeout = setTimeout(race.fail, 5000);
+    setMediaSource(slot, null, backup, 0, false, true);
+    if (typeof slot.requestVideoFrameCallback === "function") {
+      race.frameId = slot.requestVideoFrameCallback(race.present);
+    } else {
+      slot.addEventListener("loadeddata", race.present);
+    }
+    slot.play().catch(race.fail);
+  }
+
+  let storyTiming = null;
+
+  // Keep only anonymous durations in the local server's in-memory ring.
+  function finishStoryTiming(sample, skipped = false) {
+    if (!sample || sample !== storyTiming) return;
+    storyTiming = null;
+    const now = performance.now();
+    apiPost("/api/story/timings", {
+      ready: sample.ready, dash: sample.dash, fallback: sample.fallback, skipped,
+      urlMs: sample.urlMs ?? -1,
+      frameMs: skipped ? -1 : Math.round(now - sample.start),
+      waitMs: skipped ? -1 : Math.round(Math.max(0, now - sample.landed)),
+    });
+  }
+
+  function useGuestDash(video) {
+    const alt = video?._playMeta?.dash_fallback;
+    if (!alt?.mpd_url || video !== activeStoryVideo || video.readyState >= 1 ||
+        state.view !== "story" || storySwipeAnimating || state.storyList[state.storyIndex]?.aid !== alt.aid ||
+        !window.dashjs || state.loggedIn || video.currentTime > 0) return false;
+    if (storyTiming) storyTiming.fallback = true;
+    populateQualitySelect($("storyQualitySelect"), alt);
+    setMediaSource(video, $("storyAudio"), alt, 0, true, false, [], true);
+    return true;
+  }
+
   let storyStatusTimer = null;
   let storyPendingCommentAid = "";
 
@@ -4036,7 +4180,10 @@
   async function playCurrentStory(alreadyPromoted = false) {
     const item = state.storyList[state.storyIndex];
     if (!item) return;
+    cancelStoryRace();
     const mySeq = ++storyPlaySeq;
+    const sample = storyTiming;
+    if (sample) sample.landed = performance.now();
     storyBackground.clear();
     if (storyWatchdogTimer) {
       clearTimeout(storyWatchdogTimer);
@@ -4133,6 +4280,10 @@
     if (entry.promise) await entry.promise;
     if (mySeq !== storyPlaySeq || state.view !== "story" || state.storyList[state.storyIndex]?.aid !== item.aid) return;
 
+    if (sample) {
+      sample.urlMs ??= Math.round(performance.now() - sample.start);
+      sample.dash = entry.playData?.mode === "dash";
+    }
     // Defer fetching comments while drawer is closed so comment avatars/emotes never contend with video startup
     const drawerHidden = $("storyCommentDrawer")?.classList.contains("hidden");
     if (entry.commentsRes && entry.commentsRes.code === 0) {
@@ -4242,6 +4393,14 @@
     }
 
     if (!preDecodedHit) revealStoryFrame(video, mySeq);
+    if (sample && sample === storyTiming) {
+      if (preDecodedHit) finishStoryTiming(sample);
+      else if (typeof video.requestVideoFrameCallback === "function") {
+        video.requestVideoFrameCallback(() => {
+          if (mySeq === storyPlaySeq && video === activeStoryVideo) finishStoryTiming(sample);
+        });
+      }
+    }
 
     // Load danmaku AFTER binding storyDanmaku to the active video slot (with sequence guard against stale swipes)
     if (entry.danmakuItems) {
@@ -4255,21 +4414,16 @@
       loadSubtitlesFor("story", item.aid, entry.cid || item.cid, () => mySeq === storyPlaySeq && state.view === "story");
     }
 
-    // Watchdog: if DASH stalls for >4.5s without rendering a frame, automatically fallback to MP4!
-    storyWatchdogTimer = setTimeout(async () => {
-      if (mySeq !== storyPlaySeq || state.view !== "story") return;
-      const curV = getStoryVideo();
-      if (curV && curV.readyState < 2 && entry.playData?.mode === "dash") {
-        const gen = curV.dataset.mediaGen;
-        const fb = await apiGet(`/api/playurl?aid=${item.aid}&cid=${entry.cid || item.cid || ""}&qn=80&force_mp4=1`);
-        if (mySeq !== storyPlaySeq || state.view !== "story" || curV !== getStoryVideo() ||
-            curV.dataset.mediaGen !== gen || curV.readyState >= 2) return;
-        if (fb.code === 0 && fb.data?.url) {
-          populateQualitySelect($("storyQualitySelect"), fb.data);
-          setMediaSource(curV, $("storyAudio"), fb.data, 0, true, false, [], true);
-        }
-      }
-    }, 4500);
+    // Limit startup recovery to this source, never interrupt a stream that
+    // has already presented a frame or was changed by the user.
+    const startupGen = video.dataset.mediaGen;
+    if (!preDecodedHit && entry.playData?.mode === "dash") {
+      storyWatchdogTimer = setTimeout(() => raceStoryStart(video, item, entry, mySeq, startupGen), 120);
+    } else if (!preDecodedHit && entry.playData?.dash_fallback) {
+      storyWatchdogTimer = setTimeout(() => {
+        if (mySeq === storyPlaySeq && video.dataset.mediaGen === startupGen) useGuestDash(video);
+      }, 2000);
+    }
 
     // Give the current video priority over the next decoder and prefix fetch.
     preloadUpcomingStories();
@@ -4797,6 +4951,12 @@
     const useLivePrev = delta < 0 && isPrevReadyFor(nextItem);
     const incomingVideo = useLiveNext ? standbyStoryVideo : (useLivePrev ? prevStoryVideo : null);
     const incomingCard = !incomingVideo ? $(delta > 0 ? "storyNextPreview" : "storyPrevPreview") : null;
+    cancelStoryRace();
+    finishStoryTiming(storyTiming, true);
+    if (typeof window.performance !== "undefined") {
+      storyTiming = { start: performance.now(), ready: !!incomingVideo,
+        urlMs: storyPreloadCache.get(nextItem.aid)?.playData ? 0 : undefined };
+    }
     const outgoingVideo = activeStoryVideo;
     const outgoingCover = $("storyFirstFrameCover");
 
@@ -4813,11 +4973,22 @@
         if (finished || swipeSeq !== storyPlaySeq || state.view !== "story" ||
             state.storyList[next] !== nextItem || storyPreloadCache.get(nextItem.aid) !== entry ||
             !entry?.playData?.url || !isStoryEntryFresh(entry)) return;
+        if (storyTiming) storyTiming.urlMs ??= Math.round(performance.now() - storyTiming.start);
         if (delta > 0) warmStandbyStoryVideo(nextItem, entry.playData, true);
         else warmPrevStoryVideo(nextItem, entry.playData);
+        if (entry.playData.mode === "dash") lookupStoryBackup(nextItem, entry);
       };
       if (entry?.playData) startSelected();
       else entry?.promise?.then(startSelected);
+    }
+
+    // Start the next lookup while the selected item slides into view. Do
+    // not start another decoder or a prefix transfer until the buffer is safe.
+    if (delta > 0 && nextItem && state.storyList[next + 1]) {
+      const ahead = state.storyList[next + 1];
+      const selected = storyPreloadCache.get(nextItem.aid);
+      if (selected?.playData?.url && !storyPreloadCache.has(ahead.aid))
+        preloadStoryItem(ahead, false);
     }
 
     // Enforce strict non-overlapping layer state: hide unused slot & unused fallback cards BEFORE animating
@@ -7454,11 +7625,12 @@
     });
 
     // Story Mode 3-slot ring buffer & controls (active / next / prev)
-    const storySlots = [$("storyVideo"), $("storyVideoAlt"), $("storyVideoPrev")].filter(Boolean);
+    const storySlots = [$("storyVideo"), $("storyVideoAlt"), $("storyVideoPrev"), $("storyVideoRescue")].filter(Boolean);
     getStoryVideo();
     for (const vSlot of storySlots) {
       vSlot.addEventListener("playing", () => {
         if (vSlot !== activeStoryVideo) return;
+        if (storyRace?.primary === vSlot) cancelStoryRace();
         clearStoryResumeWatchdog();
         if (storyIdleReleaseTimer) {
           clearTimeout(storyIdleReleaseTimer);
@@ -7466,6 +7638,8 @@
         }
         const wasLongPaused = storyPausedAt > 0 && (Date.now() - storyPausedAt) > 90 * 1000;
         storyPausedAt = 0;
+        if (storyTiming && !storySwipeAnimating && typeof vSlot.requestVideoFrameCallback !== "function")
+          finishStoryTiming(storyTiming);
         if (storyBackground.size) flushStoryWork();
         if (!storySwipeAnimating) hideFallbackStoryCards();
         // Also handle a decoder restart or a browser without video callbacks.
@@ -7487,6 +7661,7 @@
       });
       vSlot.addEventListener("play", () => {
         if (vSlot !== activeStoryVideo || state.view !== "story") return;
+        manuallyPausedSeq = -1;
         const pausedDur = storyPausedAt ? (Date.now() - storyPausedAt) : 0;
         const urlAge = Date.now() - (vSlot._playFetchedAt || 0);
         // After long pause (> 15 min) or expired URL, if decoder/buffer is cold or missing, refresh stream seamlessly!
@@ -7517,6 +7692,7 @@
       vSlot.addEventListener("error", () => {
         if (vSlot !== activeStoryVideo || state.view !== "story") return;
         if (!vSlot.src && !dashPlayers.has(vSlot)) return;
+        if (useGuestDash(vSlot)) return;
         // Native MP4 / GPU surface reset recovery after long pause
         refreshActiveStoryStream(vSlot.currentTime || 0);
       });
@@ -7524,7 +7700,8 @@
         syncStoryVideoOrientation(vSlot);
       });
       vSlot.addEventListener("loadeddata", () => {
-        if (vSlot !== activeStoryVideo) {
+        if (vSlot === storyRace?.primary && vSlot.readyState >= 2) cancelStoryRace();
+        if (vSlot !== activeStoryVideo && vSlot !== rescueSlot) {
           primeStandbyVideoFrame(vSlot);
         }
       });
@@ -7845,7 +8022,7 @@
           clickTimer = null;
           const curV = getStoryVideo();
           if (curV.paused) curV.play().catch(() => {});
-          else curV.pause();
+          else pauseStoryByUser(curV);
         }, 210);
       }
     });
@@ -7859,7 +8036,7 @@
           curV.play().catch(() => refreshActiveStoryStream(curV.currentTime || 0));
         }
       } else {
-        curV.pause();
+        pauseStoryByUser(curV);
       }
     });
 
@@ -8592,7 +8769,7 @@
           e.preventDefault();
           const curV = getStoryVideo();
           if (curV.paused) curV.play().catch(() => {});
-          else curV.pause();
+          else pauseStoryByUser(curV);
         } else if (e.key.toLowerCase() === "m") {
           $("storyMuteBtn").click();
         } else if (e.key.toLowerCase() === "f") {
@@ -9827,7 +10004,30 @@
   // ------------------------------------------------------------------
   // Unified Settings Page (设置页)
   // ------------------------------------------------------------------
+  function summarizeStoryTimings(rows) {
+    const completed = rows.filter(r => !r.skipped && r.waitMs >= 0);
+    const ready = completed.filter(r => r.ready).length;
+    const sorted = completed.map(r => r.waitMs).sort((a,b) => a - b);
+    const n = sorted.length;
+    const parts = [`最近 ${rows.length} 次切换`];
+    if (n) {
+      const median = Math.round((sorted[Math.floor((n-1)/2)] + sorted[Math.floor(n/2)]) / 2);
+      parts.push(`已出画 ${n} 次，其中 ${ready} 次提前就绪`,
+        `滑动结束后等待中位数 ${median} 毫秒，最长 ${sorted[n-1]} 毫秒`);
+    }
+    const rescued = completed.filter(r => r.fallback).length;
+    if (rescued) parts.push(`备用线路接管 ${rescued} 次`);
+    if (rows.length > n) parts.push(`${rows.length - n} 次在出画前离开`);
+    return parts.join("。");
+  }
+
   function syncSettingsPageUI() {
+    if (state.view === "settings") {
+      apiGet("/api/story/timings").then(res => {
+        if (Array.isArray(res.data) && res.data.length)
+          $("storyTimingSummary").textContent = summarizeStoryTimings(res.data);
+      });
+    }
     document.querySelectorAll("#setThemeSeg .settings-seg-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.themeVal === state.theme);
     });
@@ -9886,7 +10086,7 @@
     $("setPhoneTopmostSwitch")?.classList.toggle("on", Boolean(state.phoneTopmost));
 
     const verDesc = $("setVersionDesc");
-    if (verDesc) verDesc.textContent = `当前版本 v${state.appVersion || "1.0.13"}`;
+    if (verDesc) verDesc.textContent = `当前版本 v${state.appVersion || "1.0.14"}`;
     const histDesc = $("setSearchHistDesc");
     if (histDesc) {
       try {
@@ -9899,6 +10099,103 @@
     }
     applyAutoHomeContrast();
     syncRtxVsrPanelUI();
+    refreshDeepLinkStatus();
+  }
+
+  // ------------------------------------------------------------------
+  // External Deep-Link Receiver (QQ / WeChat / Browser -> BiliPC)
+  // ------------------------------------------------------------------
+  let deepLinkPolling = false;
+
+  async function openResolvedDeepLink(data) {
+    if (!data || !data.type) return false;
+    if (data.type === "error") {
+      toast(data.message || "未能解析该 B 站链接");
+      return false;
+    }
+    if (data.type === "video" && (data.bvid || data.aid)) {
+      toast("已接管 B 站分享链接，正在打开视频...");
+      await openPlayer(data.aid || "", data.bvid || "", "", true, null, {
+        resumeTime: Number(data.t || 0),
+      });
+      return true;
+    }
+    if (data.type === "anime" && (data.ep_id || data.season_id)) {
+      toast("已接管番剧链接，正在打开...");
+      await openAnimePlayer(data.season_id || "", data.ep_id || "");
+      return true;
+    }
+    if (data.type === "live" && data.room_id) {
+      toast("已接管直播间链接，正在进入...");
+      await openLivePlayer(data.room_id);
+      return true;
+    }
+    if (data.type === "space" && data.mid) {
+      toast("已接管 UP 主链接，正在打开空间...");
+      openUpSpace(data.mid);
+      return true;
+    }
+    return false;
+  }
+
+  async function resolveAndOpenExternalText(rawText, silent = false) {
+    const txt = String(rawText || "").trim();
+    if (!txt) return false;
+    const res = await apiPost("/api/deeplink/resolve", { text: txt });
+    if (res.code === 0 && res.data && res.data.type && res.data.type !== "unknown") {
+      return openResolvedDeepLink(res.data);
+    }
+    if (!silent) toast(res.message || "未识别到有效的 B 站链接或 BV 号");
+    return false;
+  }
+
+  async function pollPendingDeepLinks() {
+    if (deepLinkPolling) return;
+    deepLinkPolling = true;
+    try {
+      const res = await apiGet("/api/deeplink/next");
+      if (res.code === 0 && res.data) {
+        await openResolvedDeepLink(res.data);
+      }
+    } catch {
+    } finally {
+      deepLinkPolling = false;
+    }
+  }
+
+  async function refreshDeepLinkStatus() {
+    const pill = $("deeplinkStatusPill");
+    const sel = $("deeplinkFallbackBrowser");
+    const desc = $("deeplinkDesc");
+    if (!pill && !sel) return;
+    try {
+      const res = await apiGet("/api/deeplink/status");
+      if (res.code !== 0 || !res.data) return;
+      const d = res.data;
+      if (pill) {
+        if (d.is_default_https) {
+          pill.textContent = "系统路由已生效 ✓";
+          pill.classList.remove("pending");
+        } else if (d.protocol_registered) {
+          pill.textContent = "bilipc:// 已就绪";
+          pill.classList.add("pending");
+        } else {
+          pill.textContent = "未注册";
+          pill.classList.add("pending");
+        }
+      }
+      if (desc) {
+        desc.innerHTML = d.is_default_https
+          ? "当前已由 <strong>BiliPC 链接路由</strong> 接管系统链接：在 QQ 点击 B 站分享卡片将<strong>零闪烁直达 BiliPC</strong>，其他网页自动交回下方浏览器。"
+          : "已自动注册 <code>bilipc://</code> 协议。点击下方「设为系统默认链接路由」（零闪烁直达）或「导出浏览器跳转扩展」，即可让 QQ 里的 B 站分享卡片自动跳到 BiliPC；也可在界面内随时 <code>Ctrl+V</code> 粘贴链接直达。";
+      }
+      if (sel && Array.isArray(d.browsers)) {
+        sel.innerHTML = d.browsers
+          .map((b) => `<option value="${escapeHtml(b.path)}">${escapeHtml(b.name)}</option>`)
+          .join("");
+        if (d.fallback_browser) sel.value = d.fallback_browser;
+      }
+    } catch {}
   }
 
   function initSettingsPage() {
@@ -10082,6 +10379,54 @@
       syncSettingsPageUI();
       toast("已清空搜索历史");
     });
+
+    $("deeplinkSetDefaultBtn")?.addEventListener("click", async () => {
+      const res = await apiPost("/api/deeplink/router", { action: "open_settings" });
+      toast(res.message || "已打开 Windows 默认应用设置");
+      setTimeout(refreshDeepLinkStatus, 1500);
+    });
+    $("deeplinkExportExtBtn")?.addEventListener("click", async () => {
+      const res = await apiPost("/api/deeplink/export-extension", {});
+      toast(res.code === 0 ? "已导出浏览器跳转扩展文件夹，拖进扩展页即可启用" : (res.message || "导出失败"));
+    });
+    $("deeplinkRefreshBtn")?.addEventListener("click", () => {
+      refreshDeepLinkStatus();
+      toast("已刷新链接跳转状态");
+    });
+    $("deeplinkFallbackBrowser")?.addEventListener("change", async (e) => {
+      const browser = e.target.value || "";
+      await apiPost("/api/deeplink/router", { action: "set_browser", browser });
+      toast("已更新非 B 站网页回退浏览器");
+    });
+    const runQuickLinkOpen = async () => {
+      const inp = $("deeplinkQuickInput");
+      if (!inp) return;
+      const val = inp.value.trim();
+      if (!val) {
+        toast("请先粘贴 B 站分享链接或 BV 号");
+        return;
+      }
+      const ok = await resolveAndOpenExternalText(val, false);
+      if (ok) inp.value = "";
+    };
+    $("deeplinkQuickOpenBtn")?.addEventListener("click", runQuickLinkOpen);
+    $("deeplinkQuickInput")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") runQuickLinkOpen();
+    });
+
+    // Global Ctrl+V outside text inputs: detect QQ/WeChat Bilibili share links and open directly!
+    document.addEventListener("paste", (e) => {
+      const tag = (e.target?.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || e.target?.isContentEditable) return;
+      const text = (e.clipboardData?.getData("text") || "").trim();
+      if (!text) return;
+      const looksLikeBili =
+        /b23\.tv\/|acg\.tv\/|bilibili\.com\/|bilipc:\/\/|\bBV[0-9A-Za-z]{10}\b/i.test(text);
+      if (looksLikeBili) {
+        e.preventDefault();
+        resolveAndOpenExternalText(text, false);
+      }
+    });
     $("setCheckUpdateBtn")?.addEventListener("click", () => {
       checkForUpdates(true);
     });
@@ -10127,12 +10472,19 @@
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) {
         pingAlive();
+        pollPendingDeepLinks();
         if (state.view === "story") {
           purgeStaleStoryCaches();
         }
       }
     });
-    window.addEventListener("focus", pingAlive);
+    window.addEventListener("focus", () => {
+      pingAlive();
+      pollPendingDeepLinks();
+    });
+    setInterval(() => {
+      if (!document.hidden) pollPendingDeepLinks();
+    }, 1800);
     window.addEventListener("beforeunload", () => {
       if (navigator.sendBeacon) navigator.sendBeacon("/api/bye");
     });
@@ -10147,6 +10499,7 @@
     bindUpdateEvents();
     bindMessageEvents();
     await Promise.all([refreshStatus(), detectHardware4k120Codecs(), refreshGpuInfo()]);
+    pollPendingDeepLinks();
     refreshMsgUnread();
     setInterval(() => refreshMsgUnread(), 60000);
     if (state.view === "feed" && !activeGridRequest && !state.feedCache.length) {

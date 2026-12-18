@@ -8153,3 +8153,117 @@ img {
 body.rtx-vsr-active video {
   filter: none !important;
 }
+
+/* External Deep-Link / QQ Share Router Panel */
+.deeplink-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 15px;
+  border-radius: 13px;
+  background: linear-gradient(135deg, rgba(251, 114, 153, 0.1), rgba(20, 26, 38, 0.34));
+  border: 1px solid rgba(251, 114, 153, 0.28);
+}
+[data-theme="light"] .deeplink-panel {
+  background: linear-gradient(135deg, rgba(251, 114, 153, 0.09), rgba(255, 255, 255, 0.78));
+  border-color: rgba(251, 114, 153, 0.32);
+}
+.deeplink-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.deeplink-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.deeplink-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, var(--pink), #ff4b7d);
+  color: #fff;
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  flex-shrink: 0;
+}
+.deeplink-title {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--text);
+}
+.deeplink-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  background: rgba(52, 211, 153, 0.16);
+  border: 1px solid rgba(52, 211, 153, 0.38);
+  color: #34d399;
+}
+.deeplink-status-pill.pending {
+  background: rgba(251, 191, 36, 0.15);
+  border-color: rgba(251, 191, 36, 0.36);
+  color: #fbbf24;
+}
+[data-theme="light"] .deeplink-status-pill {
+  color: #047857;
+}
+[data-theme="light"] .deeplink-status-pill.pending {
+  color: #b45309;
+}
+.deeplink-sub {
+  font-size: 0.77rem;
+  line-height: 1.55;
+  color: var(--text-sub);
+}
+.deeplink-sub code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.08);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 0.74rem;
+}
+[data-theme="light"] .deeplink-sub code {
+  background: rgba(15, 23, 42, 0.07);
+}
+.deeplink-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.deeplink-quick-open {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 240px;
+  max-width: 340px;
+  flex: 1;
+  justify-content: flex-end;
+}
+.deeplink-input {
+  flex: 1;
+  min-width: 160px;
+  padding: 7px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text);
+  font-size: 0.8rem;
+  outline: none;
+}
+.deeplink-input:focus {
+  border-color: rgba(251, 114, 153, 0.55);
+}
+[data-theme="light"] .deeplink-input {
+  background: rgba(255, 255, 255, 0.8);
+}

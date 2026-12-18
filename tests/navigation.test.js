@@ -50,8 +50,8 @@ function setup() {
       renderCards, openLivePlayer, closeLivePlayer, pollLiveChat, loadLiveSchedule,
       loadAnimeIndex, loadAnimeTimeline, loadAnimeCurrentTab, openAnimePlayer, playAnimeEpisode,
       tryPlayNextAnimeEpisode, restorePlayer, runStoryMusicRecognition,
-      getStoryVideo, playCurrentStory, preloadUpcomingStories, preloadStoryItem, storyPreloadCache,
-      flushStoryWork, initStoryMusicForItem, cancelStoryMusicRecognition, stepStory,
+      getStoryVideo, pauseStoryByUser, playCurrentStory, preloadUpcomingStories, preloadStoryItem, storyPreloadCache,
+      flushStoryWork, summarizeStoryTimings, initStoryMusicForItem, cancelStoryMusicRecognition, stepStory,
       openPlayer, handlePlayerBack, loadMainVideoStream, closePlayer, initSteinVideo, loadSteinEdge,
       uploadCommentFiles, clearCommentDraftImages, hasUploadingCommentImages, getReadyCommentDraftImages,
       setMainDanmaku(engine) { mainDanmaku = engine; }, setMediaSource, clearMediaSource };
@@ -476,7 +476,7 @@ test("only contiguous playback time counts for preloading and auto music", () =>
   video.playbackRate = 2;
   a.preloadUpcomingStories();
   a.initStoryMusicForItem(items[0], null, 0);
-  a.fire(1200);
+  a.fire(240);
   a.fire(1250);
   assert.equal(a.requests.length, 0);
   end = 8;
@@ -540,7 +540,7 @@ test("swiping before the next DASH frame arrives keeps the same decoder and requ
   assert.equal(next.dataset.mediaGen, gen);
   assert.equal(players[0].settings[0].bufferTimeAtTopQualityLongForm, 4);
   assert.equal(players[0].settings.at(-1).bufferTimeAtTopQuality, 20);
-  a.fire(4500);
+  a.fire(120);
   const fallback = a.requests.find(r => r.url.includes("force_mp4=1"));
   assert.ok(fallback);
   next.readyState = 4;
@@ -687,4 +687,178 @@ test("leaving the story view discards a late swipe response", async () => {
   await tick();
   assert.equal(a.state.storyIndex,0);
   assert.equal(a.get("storyVideoAlt").src,undefined);
+});
+
+test("a stalled guest MP4 switches once to the resolved DASH track without another lookup", async () => {
+  const a = storySetup();
+  let starts = 0;
+  function MediaPlayer() {
+    return {create: () => ({ on() {}, updateSettings() {}, initialize() { starts++; } })};
+  }
+  MediaPlayer.events = {ERROR: "error"};
+  a.window.dashjs = {MediaPlayer};
+  a.stepStory(1);
+  a.requests[0].reply({mode:"mp4", url:"primary", aid:"2", dash_fallback:{
+    aid:"2", mode:"dash", mpd_url:"/backup.mpd", quality:32, url:"backup"
+  }});
+  await tick();
+  const slot = a.get("storyVideoAlt");
+  Object.assign(slot,{readyState:0,currentTime:0});
+  finishSlide(a);
+  await tick();
+  a.fire(2000);
+  assert.equal(starts,1);
+  assert.equal(a.getStoryVideo()._playMeta.mode, "dash");
+  assert.equal(a.requests.filter(r => r.url.includes("/api/playurl")).length,1);
+  assert.equal(a.state.quality,80);
+});
+
+test("buffered playback prepares a small prefix before a one-second swipe", async () => {
+  const a = storySetup();
+  a.preloadUpcomingStories();
+  a.fire(240);
+  const third = a.requests.find(r => r.url.includes("aid=3"));
+  third.reply({url:"third",mode:"mp4"});
+  await tick();
+  const prefix = a.requests.find(r => r.url==="/api/prefetch");
+  assert.equal(prefix.body.buffered,true);
+  assert.equal(prefix.body.video_url,"third");
+});
+
+test("switch timings exclude skipped clips from the median", () => {
+  const a = setup();
+  const summary = a.summarizeStoryTimings([{waitMs:125}, {waitMs:5,ready:true}, {skipped:true,waitMs:-1}]);
+  assert.match(summary,/中位数 65 毫秒/);
+  assert.match(summary,/1 次在出画前离开/);
+});
+
+function rescueSetup() {
+  const a = storySetup();
+  const players = [];
+  function MediaPlayer() {
+    return { create() {
+      const p = {updateSettings(){},on(){},initialize(){},play(){},reset(){this.closed=true}};
+      players.push(p);
+      return p;
+    }};
+  }
+  MediaPlayer.events = {ERROR:"error"};
+  a.window.dashjs = {MediaPlayer};
+  a.primary = a.get("storyVideoAlt");
+  a.backup = a.get("storyVideoRescue");
+  a.primary.readyState = 0;
+  a.primary.currentTime = 0;
+  a.players = players;
+  a.backup.requestVideoFrameCallback = cb => {a.present = cb;return 1;};
+  a.backup.cancelVideoFrameCallback = () => {a.cancelled = true};
+  a.preloadUpcomingStories();
+  a.requests[0].reply({mode:"dash", aid:"2", cid:"22", url:"dash", mpd_url:"/2.mpd"});
+  a.fb = () => a.requests.filter(r => r.url.includes("force_mp4=1"));
+  return a;
+}
+
+async function pendingRace() {
+  const a = rescueSetup();
+  await tick();
+  a.stepStory(1);
+  assert.equal(a.fb().length,1);
+  a.fb()[0].reply({mode:"mp4",aid:"2",cid:"22",quality:64,url:"rescue"});
+  finishSlide(a);
+  await tick();
+  assert.equal(a.backup.src,undefined);
+  a.fire(120);
+  await tick();
+  assert.match(a.backup.src,/url=rescue/);
+  assert.equal(a.backup.muted,true);
+  assert.equal(a.primary.muted,false);
+  return a;
+}
+
+test("a decoded backup can take over a stalled DASH clip without changing preferences", async () => {
+  const a = await pendingRace();
+  assert.equal(a.players[0].closed,undefined);
+  a.backup.readyState = 3;
+  a.present();
+  assert.equal(a.getStoryVideo(),a.backup);
+  assert.equal(a.primary.muted,true);
+  assert.equal(a.backup.muted,false);
+  assert.equal(a.players[0].closed,true);
+  assert.equal(a.state.quality,80);
+  assert.equal(a.fb().length,1);
+  a.fire(5000);
+  assert.match(a.backup.src,/url=rescue/);
+  a.stepStory(1);
+  finishSlide(a);
+  await tick();
+  assert.equal(a.state.storyIndex,2);
+});
+
+test("a recovering primary wins without restarting when the backup is already loading", async () => {
+  const a = await pendingRace();
+  a.primary.readyState = 3;
+  a.backup.readyState = 3;
+  a.present();
+  assert.equal(a.getStoryVideo(),a.primary);
+  assert.equal(a.backup.src,undefined);
+  assert.equal(a.players[0].closed,undefined);
+  assert.equal(a.cancelled,true);
+});
+
+test("a cancelled video frame callback cannot take over after another swipe", async () => {
+  const a = await pendingRace();
+  a.stepStory(1);
+  a.backup.readyState = 3;
+  a.present();
+  assert.equal(a.getStoryVideo(),a.primary);
+  assert.equal(a.cancelled,true);
+  assert.equal(a.backup.src,undefined);
+});
+
+test("a backup failure leaves the original decoder attached", async () => {
+  const a = await pendingRace();
+  a.backup.error();
+  assert.equal(a.backup.src,undefined);
+  assert.equal(a.getStoryVideo(),a.primary);
+  assert.equal(a.players[0].closed,undefined);
+});
+
+test("slow standby prepares one prefix and reuses the same backup lookup at swipe time", async () => {
+  const a = rescueSetup();
+  await tick();
+  a.fire(800);
+  assert.equal(a.fb().length,1);
+  a.fb()[0].reply({mode:"mp4",aid:"2",url:"rescue"});
+  await tick();
+  assert.equal(a.requests.filter(r=>r.url==="/api/prefetch" && r.body.video_url==="rescue").length,1);
+  a.stepStory(1);
+  finishSlide(a);
+  await tick();
+  a.fire(120);
+  await tick();
+  assert.equal(a.fb().length,1);
+  assert.match(a.backup.src,/url=rescue/);
+});
+
+test("a primed DASH swipe never requests fallback media", async () => {
+  const a = rescueSetup();
+  await tick();
+  Object.assign(a.primary,{readyState:4,videoWidth:600});
+  a.primary.dataset.framePrimed="1";
+  a.fire(800);
+  a.stepStory(1);
+  a.fire(300);
+  await tick();
+  a.fire(120);
+  assert.equal(a.fb().length,0);
+  assert.equal(a.getStoryVideo(),a.primary);
+});
+
+test("an explicit pause cancels startup recovery even if a backup frame arrives later", async () => {
+  const a = await pendingRace();
+  a.pauseStoryByUser(a.primary);
+  a.backup.readyState = 4;
+  a.present();
+  assert.equal(a.getStoryVideo(),a.primary);
+  assert.equal(a.primary.paused,true);
+  assert.equal(a.backup.src,undefined);
 });

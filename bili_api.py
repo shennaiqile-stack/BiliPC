@@ -1180,6 +1180,14 @@ class BiliClient:
                         "accept_quality": accept_q or (mp4_res["data"].get("accept_quality") or [mp4_qn]),
                         "accept_description": accept_desc or (mp4_res["data"].get("accept_description") or [f"{mp4_qn}P"]),
                         "available_qualities": avail,
+                        # Keep the already resolved guest DASH track for a stalled
+                        # single-host MP4. No second metadata lookup is needed.
+                        "dash_fallback": {
+                            "aid": str(aid), "cid": str(cid), "quality": dash_actual_qn,
+                            "mode": "dash", "url": dash_video_url, "audio_url": dash_audio_url,
+                            "mpd_url": mpd_url, "mpd_key": mpd_key,
+                            "accept_quality": avail, "available_qualities": avail,
+                        } if mpd_url else None,
                         "mode": "mp4",
                         "url": durl[0]["url"],
                         "audio_url": "",
@@ -4428,6 +4436,195 @@ class BiliClient:
         else:
             val = pair[1]
         return val if isinstance(val, list) else ([val] if val else [])
+
+    # ------------------------------------------------------------------
+    # External Deep Link & b23.tv Short Link Resolution (QQ / Browser)
+    # ------------------------------------------------------------------
+    def resolve_bilibili_link(self, raw_text: str) -> dict[str, Any]:
+        """Resolve QQ/WeChat/browser Bilibili URLs, b23.tv short links, or bare BV/av IDs."""
+        text = str(raw_text or "").strip()
+        if not text:
+            return {"code": -400, "message": "未提供链接"}
+
+        # Unwrap bilipc://open?url=... or bilipc://video/BV...
+        if text.lower().startswith("bilipc://"):
+            p_custom = urllib.parse.urlparse(text)
+            qs_c = urllib.parse.parse_qs(p_custom.query)
+            inner = (qs_c.get("url") or [""])[0].strip()
+            if inner:
+                text = inner
+            else:
+                host_c = (p_custom.hostname or "").lower()
+                tail_c = p_custom.path.strip("/")
+                if host_c in ("video", "av", "bv") and tail_c:
+                    text = f"https://www.bilibili.com/video/{tail_c}"
+                elif host_c == "live" and tail_c.isdigit():
+                    text = f"https://live.bilibili.com/{tail_c}"
+                elif host_c == "space" and tail_c.isdigit():
+                    text = f"https://space.bilibili.com/{tail_c}"
+                elif host_c in ("anime", "bangumi") and tail_c:
+                    text = f"https://www.bilibili.com/bangumi/play/{tail_c}"
+
+        # Extract embedded URL from QQ/WeChat share text (e.g. "【标题】 https://b23.tv/xxxx")
+        m_url = re.search(r"https?://[^\s\"'<>，。！？）】》]+", text, re.IGNORECASE)
+        target_url = m_url.group(0).rstrip(".,;:!?)]}>，。！？）】》") if m_url else ""
+
+        # Allowlist for short-link redirect resolution (prevents SSRF)
+        short_hosts = ("b23.tv", "acg.tv", "bili2233.cn", "b22.top")
+        allowed_bili_suffixes = ("bilibili.com", "b23.tv", "acg.tv", "bili2233.cn", "b22.top")
+
+        def _is_allowed_bili_host(u: str) -> bool:
+            try:
+                pu = urllib.parse.urlparse(u)
+                h = (pu.hostname or "").lower().rstrip(".")
+                return pu.scheme in ("http", "https") and any(
+                    h == s or h.endswith("." + s) for s in allowed_bili_suffixes
+                )
+            except Exception:
+                return False
+
+        # Resolve b23.tv / acg.tv short link manually step-by-step (staying inside allowed Bilibili domains)
+        if target_url:
+            parsed_u = urllib.parse.urlparse(target_url)
+            host_u = (parsed_u.hostname or "").lower().rstrip(".")
+            if any(host_u == sh or host_u.endswith("." + sh) for sh in short_hosts):
+                cur_u = target_url
+                headers = {"User-Agent": WEB_UA, "Accept": "text/html,*/*;q=0.8"}
+                for _ in range(5):
+                    resp = None
+                    for sess in (self._http_direct, self._http):
+                        try:
+                            resp = sess.get(cur_u, headers=headers, allow_redirects=False, timeout=6)
+                            break
+                        except Exception:
+                            continue
+                    if resp is None:
+                        break
+                    loc = (resp.headers.get("Location") or "").strip()
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    if not loc:
+                        break
+                    nxt = urllib.parse.urljoin(cur_u, loc)
+                    if not _is_allowed_bili_host(nxt):
+                        break
+                    cur_u = nxt
+                    nxt_host = (urllib.parse.urlparse(cur_u).hostname or "").lower().rstrip(".")
+                    if not any(nxt_host == sh or nxt_host.endswith("." + sh) for sh in short_hosts):
+                        break
+                target_url = cur_u
+
+        probe = target_url or text
+        parsed = urllib.parse.urlparse(target_url) if target_url else None
+        host = (parsed.hostname or "").lower().rstrip(".") if parsed else ""
+        path = (parsed.path or "") if parsed else ""
+        qs = urllib.parse.parse_qs(parsed.query) if parsed else {}
+
+        # Optional timestamp & multi-part page
+        start_sec = 0
+        raw_t = (qs.get("t") or qs.get("start_progress") or [""])[0].strip()
+        if raw_t:
+            try:
+                val = float(raw_t)
+                # start_progress from mobile share links is often milliseconds
+                if "start_progress" in qs and val > 10000:
+                    val = val / 1000.0
+                start_sec = max(0, int(val))
+            except Exception:
+                start_sec = 0
+        part_num = 1
+        raw_p = (qs.get("p") or [""])[0].strip()
+        if raw_p.isdigit():
+            part_num = max(1, int(raw_p))
+
+        # 1. Live room: https://live.bilibili.com/12345 or /h5/12345
+        if host == "live.bilibili.com" or host.endswith(".live.bilibili.com"):
+            m_live = re.search(r"/(?:h5/|blanc/)?(\d+)", path)
+            if m_live:
+                return {
+                    "code": 0,
+                    "data": {
+                        "type": "live",
+                        "room_id": m_live.group(1),
+                        "url": target_url,
+                    },
+                }
+
+        # 2. UP Space: https://space.bilibili.com/12345 or m.bilibili.com/space/12345
+        if host == "space.bilibili.com":
+            m_sp = re.search(r"/(\d+)", path)
+            if m_sp:
+                return {
+                    "code": 0,
+                    "data": {"type": "space", "mid": m_sp.group(1), "url": target_url},
+                }
+        m_msp = re.search(r"bilibili\.com/space/(\d+)", probe, re.IGNORECASE)
+        if m_msp:
+            return {
+                "code": 0,
+                "data": {"type": "space", "mid": m_msp.group(1), "url": target_url or probe},
+            }
+
+        # 3. Bangumi / Anime: /bangumi/play/ep123 or /bangumi/play/ss123 or b23.tv/ep123
+        m_ep = re.search(r"(?:/bangumi/play/|b23\.tv/)ep(\d+)", probe, re.IGNORECASE)
+        if m_ep:
+            return {
+                "code": 0,
+                "data": {"type": "anime", "ep_id": m_ep.group(1), "season_id": "", "url": target_url or probe},
+            }
+        m_ss = re.search(r"(?:/bangumi/play/|b23\.tv/)ss(\d+)", probe, re.IGNORECASE)
+        if m_ss:
+            return {
+                "code": 0,
+                "data": {"type": "anime", "ep_id": "", "season_id": m_ss.group(1), "url": target_url or probe},
+            }
+
+        # 4. Standard Video (BV or av)
+        m_bv = re.search(r"\b(BV[0-9A-Za-z]{10})\b", probe)
+        if m_bv:
+            return {
+                "code": 0,
+                "data": {
+                    "type": "video",
+                    "bvid": m_bv.group(1),
+                    "aid": "",
+                    "p": part_num,
+                    "t": start_sec,
+                    "url": target_url or f"https://www.bilibili.com/video/{m_bv.group(1)}",
+                },
+            }
+        m_av = re.search(r"(?:video/|b23\.tv/|\b)av(\d+)\b", probe, re.IGNORECASE)
+        if m_av:
+            return {
+                "code": 0,
+                "data": {
+                    "type": "video",
+                    "bvid": "",
+                    "aid": m_av.group(1),
+                    "p": part_num,
+                    "t": start_sec,
+                    "url": target_url or f"https://www.bilibili.com/video/av{m_av.group(1)}",
+                },
+            }
+        # Query param ?bvid=... or ?aid=...
+        q_bv = (qs.get("bvid") or [""])[0].strip()
+        q_aid = (qs.get("aid") or [""])[0].strip()
+        if q_bv or q_aid.isdigit():
+            return {
+                "code": 0,
+                "data": {
+                    "type": "video",
+                    "bvid": q_bv,
+                    "aid": q_aid if q_aid.isdigit() else "",
+                    "p": part_num,
+                    "t": start_sec,
+                    "url": target_url,
+                },
+            }
+
+        return {"code": -404, "message": "未识别到支持的 B 站视频 / 番剧 / 直播 / UP 主链接", "data": {"type": "unknown", "url": target_url or probe}}
 
 
 def _xml_esc(s: str) -> str:

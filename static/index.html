@@ -130,7 +130,7 @@
         <button class="sidebar-version-btn" id="checkUpdateBtn" title="检查 GitHub 新版本">
           <span class="ver-left">
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span id="appVersionLabel">v1.0.13</span>
+            <span id="appVersionLabel">v1.0.14</span>
           </span>
           <span class="ver-right">
             <span id="updateStatusText">检查更新</span>
@@ -485,6 +485,12 @@
             <div class="settings-card">
               <div class="settings-row">
                 <div class="settings-info">
+                  <div class="settings-label">短视频切换实测</div>
+                  <div class="settings-desc" id="storyTimingSummary">刷几条短视频后可查看首帧等待时间。仅在本机内存保留最近 32 次切换。</div>
+                </div>
+              </div>
+              <div class="settings-row">
+                <div class="settings-info">
                   <div class="settings-label">短视频播完自动连播下一条</div>
                   <div class="settings-desc">开启后自动下滑到下一条，关闭则单条循环播放</div>
                 </div>
@@ -509,6 +515,51 @@
             </div>
           </section>
 
+          <!-- QQ / 外部链接直达 BiliPC -->
+          <section class="settings-section">
+            <div class="settings-section-title">QQ 与外部链接跳转</div>
+            <div class="settings-card">
+              <div class="settings-row col-layout">
+                <div class="deeplink-panel">
+                  <div class="deeplink-head">
+                    <div class="deeplink-title-wrap">
+                      <span class="deeplink-badge">LINK</span>
+                      <span class="deeplink-title">点击 QQ / 微信的 B 站分享卡片直达 BiliPC</span>
+                    </div>
+                    <span class="deeplink-status-pill" id="deeplinkStatusPill">检测中...</span>
+                  </div>
+                  <div class="deeplink-sub" id="deeplinkDesc">
+                    已自动注册 <code>bilipc://</code> 协议，支持解析 <code>b23.tv</code> 短链、视频、番剧、直播与 UP 主主页，并自动唤起已有窗口（也支持界面内随时 Ctrl+V 粘贴链接直达）。
+                  </div>
+                  <div class="deeplink-actions">
+                    <button type="button" class="primary-btn" id="deeplinkSetDefaultBtn">设为系统默认链接路由（推荐 · 零闪烁）</button>
+                    <button type="button" class="ghost-btn" id="deeplinkExportExtBtn">导出 Edge / Chrome 跳转扩展</button>
+                    <button type="button" class="ghost-btn" id="deeplinkRefreshBtn">刷新状态</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-row">
+                <div class="settings-info">
+                  <div class="settings-label">非 B 站网页回退浏览器</div>
+                  <div class="settings-desc">启用系统链接路由后，其他普通网址会自动秒转此浏览器打开</div>
+                </div>
+                <select class="quality-select" id="deeplinkFallbackBrowser" style="min-width: 180px;"></select>
+              </div>
+
+              <div class="settings-row">
+                <div class="settings-info">
+                  <div class="settings-label">直接打开分享链接 / BV 号</div>
+                  <div class="settings-desc">粘贴 QQ 分享卡片文本、b23.tv 短链或 BV 号立即在 BiliPC 播放</div>
+                </div>
+                <div class="deeplink-quick-open">
+                  <input type="text" class="deeplink-input" id="deeplinkQuickInput" placeholder="粘贴 https://b23.tv/... 或 BV 号" />
+                  <button type="button" class="ghost-btn" id="deeplinkQuickOpenBtn">打开</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
           <!-- 数据与关于 -->
           <section class="settings-section">
             <div class="settings-section-title">数据与关于</div>
@@ -524,7 +575,7 @@
               <div class="settings-row">
                 <div class="settings-info">
                   <div class="settings-label">版本与更新</div>
-                  <div class="settings-desc" id="setVersionDesc">当前版本 v1.0.13</div>
+                  <div class="settings-desc" id="setVersionDesc">当前版本 v1.0.14</div>
                 </div>
                 <button type="button" class="ghost-btn" id="setCheckUpdateBtn">检查更新</button>
               </div>
@@ -604,6 +655,8 @@
                 disablepictureinpicture
                 controlsList="nodownload nofullscreen noremoteplayback"
               ></video>
+              <video id="storyVideoRescue" class="story-video-standby" playsinline muted
+                preload="auto" disablepictureinpicture controlsList="nodownload nofullscreen noremoteplayback"></video>
               <img id="storyFirstFrameCover" class="story-first-frame" hidden alt="" />
               <audio id="storyAudio" preload="auto"></audio>
               <canvas class="upscale-canvas hidden" id="storyUpscaleCanvas"></canvas>

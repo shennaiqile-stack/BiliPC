@@ -124,3 +124,78 @@ class IntegrationTests(unittest.TestCase):
         with patch.object(server, "media_http_get", return_value=remote):
             status, _, data = self.request("/proxy/video?url=https://test.bilivideo.com/media")
         self.assertEqual((status, data), (200, b"video"))
+
+    def test_deeplink_target_filter_and_ipc_roundtrip(self):
+        self.assertTrue(server.is_bilibili_target_url("https://b23.tv/abc1234"))
+        self.assertTrue(server.is_bilibili_target_url("https://www.bilibili.com/video/BV1xx411c7mD?t=42"))
+        self.assertTrue(server.is_bilibili_target_url("https://live.bilibili.com/21452505"))
+        self.assertTrue(server.is_bilibili_target_url("bilipc://open?url=https%3A%2F%2Fb23.tv%2Fabc"))
+        self.assertFalse(server.is_bilibili_target_url("https://member.bilibili.com/platform/home"))
+        self.assertFalse(server.is_bilibili_target_url("https://github.com/shennaiqile-stack/BiliPC"))
+
+        with patch.object(server, "bring_bilipc_to_front", return_value=True) as wake:
+            status, _, body = self.request("/api/deeplink/push", {"url": "https://www.bilibili.com/video/BV1xx411c7mD?t=35"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["code"], 0)
+        wake.assert_called_once()
+
+        status2, _, body2 = self.request("/api/deeplink/next")
+        self.assertEqual(status2, 200)
+        payload = json.loads(body2)["data"]
+        self.assertEqual(payload["type"], "video")
+        self.assertEqual(payload["bvid"], "BV1xx411c7mD")
+        self.assertEqual(payload["t"], 35)
+
+    def test_slow_primary_does_not_block_a_working_mirror(self):
+        gate = threading.Event()
+        closed = threading.Event()
+        slow = Mock(status_code=206)
+        slow.raw.read1.return_value = b"primary"
+        slow.close.side_effect = closed.set
+        fast = Mock(status_code=206)
+        fast.raw.read1.return_value = b"backup"
+
+        def remote(url, **kw):
+            if url == "slow":
+                gate.wait(3)
+                return slow
+            return fast
+
+        with patch.object(server, "media_http_get", side_effect=remote), patch.object(server, "HEDGE_DELAY", .02):
+            it = server._try_mirrors(["slow", "fast"], {"Range": "bytes=0-500"}, True)
+            try:
+                self.assertEqual(next(it)[:3], ("fast", fast, b"backup"))
+            finally:
+                it.close()
+                gate.set()
+            self.assertTrue(closed.wait(1))
+            fast.close.assert_not_called()
+
+    def test_fast_primary_never_requests_backup(self):
+        fast = Mock(status_code=206)
+        fast.raw.read1.return_value = b"ok"
+        with patch.object(server, "media_http_get", return_value=fast) as remote:
+            it = server._try_mirrors(["fast", "backup"], {}, True)
+            self.assertEqual(next(it)[2], b"ok")
+            it.close()
+            remote.assert_called_once()
+
+    def test_buffered_prefix_and_ignored_range_do_not_truncate_media(self):
+        url = "https://test.bilivideo.com/preload"
+        remote = Mock(status_code=200, headers={"Content-Length": "3000000"})
+        remote.iter_content.return_value = [b"x" * 65536, b"y" * 65536]
+        try:
+            with patch.object(server, "media_http_get", return_value=remote), patch.object(server, "ACTIVE_VIDEO_STREAMS", 1):
+                self.assertTrue(server.prefetch_media_prefix(url, 131072, buffered=True))
+            size, _, prefix = server.SEG_PREFIX_CACHE[url]
+            self.assertEqual((size, len(prefix)), (3000000, 131072))
+        finally:
+            server.SEG_PREFIX_CACHE.pop(url, None)
+
+    def test_timings_only_store_bounded_anonymous_measurements(self):
+        with patch.object(server, "STORY_TIMINGS", server.deque(maxlen=32)):
+            self.request("/api/story/timings", {"frameMs": 312, "waitMs": 110, "urlMs": 100000,
+                                                 "url": "invalid", "title": "ignored", "ready": True})
+            packet = json.loads(self.request("/api/story/timings")[2])["data"][0]
+            self.assertEqual(packet, {"frameMs":312, "waitMs":110, "urlMs":60000, "ready":True,
+                                      "dash":False, "skipped":False, "fallback":False})
