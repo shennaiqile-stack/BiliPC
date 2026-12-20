@@ -11,6 +11,7 @@ function setup() {
   const delays = new Map();
   function element() {
     return {
+      setAttribute(name, val) { this[name] = val; },
       getAttribute(name) { return this[name]; },
       dataset: {}, children: [], style: { removeProperty() {} },
       classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
@@ -35,7 +36,7 @@ function setup() {
     },
     window: {}, localStorage: { getItem() {}, setItem() {} }, URLSearchParams, AbortController, Image: class {},
     requestAnimationFrame() {},
-    setTimeout(fn, ms) { delays.set(fn, ms); return fn; },
+    setTimeout(fn, ms) { const id = () => fn(); delays.set(id, ms); return id; },
     clearTimeout(fn) { delays.delete(fn); },
     setInterval(fn) { timers.add(fn); return fn; },
     clearInterval(fn) { timers.delete(fn); },
@@ -46,7 +47,7 @@ function setup() {
     },
   };
   vm.runInNewContext(source.replace("  boot();", `
-    globalThis.app = { state, switchView, loadFeed, loadPopular, loadSearch, loadSimpleList,
+    globalThis.app = { state, initNetworkSettings, switchView, loadFeed, loadPopular, loadSearch, loadSimpleList,
       renderCards, openLivePlayer, closeLivePlayer, pollLiveChat, loadLiveSchedule,
       loadAnimeIndex, loadAnimeTimeline, loadAnimeCurrentTab, openAnimePlayer, playAnimeEpisode,
       tryPlayNextAnimeEpisode, restorePlayer, runStoryMusicRecognition,
@@ -861,4 +862,77 @@ test("an explicit pause cancels startup recovery even if a backup frame arrives 
   assert.equal(a.getStoryVideo(),a.primary);
   assert.equal(a.primary.paused,true);
   assert.equal(a.backup.src,undefined);
+});
+
+async function delayedSeek() {
+  const a = rescueSetup();
+  await tick();
+  a.stepStory(1);
+  a.fb()[0].reply({mode:"mp4",aid:"2",cid:"22",quality:64,url:"rescue"});
+  finishSlide(a);
+  await tick();
+  a.primary.seeking = true;
+  a.fire(120);
+  await tick();
+  assert.equal(a.backup.src,undefined);
+  a.primary.seeking = false;
+  return a;
+}
+
+test("a transient seek at 120ms still permits recovery before the long watchdog", async () => {
+  const a = await delayedSeek();
+  a.fire(750);
+  await tick();
+  assert.equal(a.fb().length,1);
+  assert.match(a.backup.src,/url=rescue/);
+  a.backup.readyState = 3;
+  a.present();
+  assert.equal(a.getStoryVideo(),a.backup);
+});
+
+test("the delayed recheck respects pause, playback, new sources and swipes", async () => {
+  for (const change of [
+    a => a.pauseStoryByUser(a.primary),
+    a => { a.primary.readyState = 3; },
+    a => { a.primary.dataset.mediaGen = "changed"; },
+    a => a.stepStory(1),
+  ]) {
+    const a = await delayedSeek();
+    change(a);
+    a.fire(750);
+    await tick();
+    assert.equal(a.backup.src,undefined);
+  }
+});
+
+test("the second check shares a pending fallback lookup", async () => {
+  const a = rescueSetup();
+  await tick();
+  a.stepStory(1);
+  finishSlide(a);
+  await tick();
+  a.fire(120);
+  a.fire(750);
+  assert.equal(a.fb().length,1);
+  a.fb()[0].reply({mode:"mp4",aid:"2",cid:"22",quality:64,url:"rescue"});
+  await tick();
+  assert.match(a.backup.src,/url=rescue/);
+  assert.equal(a.cancelled, undefined);
+});
+
+test("network settings distinguish the active connection from the next launch", async () => {
+  const a = setup();
+  a.initNetworkSettings();
+  assert.equal(a.requests[0].url,"/api/network/config");
+  a.requests[0].reply({active:false,use_system_proxy:false});
+  await tick();
+  const btn = a.get("setProxySwitch");
+  assert.equal(btn["aria-checked"],"false");
+  const save = btn.click();
+  assert.equal(btn.disabled,true);
+  assert.equal(a.requests[1].body.use_system_proxy,true);
+  a.requests[1].reply({active:false,use_system_proxy:true});
+  await save;
+  assert.equal(btn["aria-checked"],"true");
+  assert.match(a.get("setProxyDesc").textContent,/当前直连.*重新打开.*使用系统代理/);
 });
