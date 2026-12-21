@@ -4038,6 +4038,7 @@
   }
 
   function pauseStoryVideo() {
+    stopStoryStartup();
     cancelStoryRace();
     finishStoryTiming(storyTiming, true);
     const v = getStoryVideo();
@@ -4052,12 +4053,22 @@
 
   let storyPlaySeq = 0;
   let storyWatchdogTimer = null;
+  let storyStartup = null;
+
+  function stopStoryStartup() {
+    if (!storyStartup) return;
+    clearTimeout(storyStartup.first);
+    clearTimeout(storyStartup.retry);
+    storyStartup = null;
+  }
+
   let rescueSlot = null;
   let storyRace = null;
   let manuallyPausedSeq = -1;
 
   function pauseStoryByUser(video) {
     manuallyPausedSeq = storyPlaySeq;
+    stopStoryStartup();
     cancelStoryRace();
     video.pause();
   }
@@ -4087,8 +4098,8 @@
     clearMediaSource(rescueSlot, null);
   }
 
-  async function raceStoryStart(video, item, entry, seq, gen) {
-    const current = () => state.view === "story" && !storySwipeAnimating && !video.seeking &&
+  async function raceStoryStart(video, item, entry, seq, gen, startup) {
+    const current = () => startup === storyStartup && state.view === "story" && !storySwipeAnimating && !video.seeking &&
       manuallyPausedSeq !== seq && seq === storyPlaySeq && video === activeStoryVideo && video.dataset.mediaGen === gen &&
       state.storyList[state.storyIndex] === item && !state.playerOpen && !state.liveOpen &&
       !(video.currentTime > 0 || video.readyState >= 2);
@@ -4103,6 +4114,7 @@
     race.present = () => {
       if (storyRace !== race) return;
       if (!current() || slot.readyState < 2) return race.fail();
+      stopStoryStartup();
       // Commit only a decoded frame. The primary keeps playing until this point.
       storyRace = null;
       clearTimeout(race.timeout);
@@ -4208,6 +4220,7 @@
     if (!item) return;
     cancelStoryRace();
     const mySeq = ++storyPlaySeq;
+    stopStoryStartup();
     const sample = storyTiming;
     if (sample) sample.landed = performance.now();
     storyBackground.clear();
@@ -4423,7 +4436,11 @@
       if (preDecodedHit) finishStoryTiming(sample);
       else if (typeof video.requestVideoFrameCallback === "function") {
         video.requestVideoFrameCallback(() => {
-          if (mySeq === storyPlaySeq && video === activeStoryVideo) finishStoryTiming(sample);
+          if (mySeq === storyPlaySeq && video === activeStoryVideo) {
+            if (storyStartup?.video === video) stopStoryStartup();
+            if (storyRace?.primary === video) cancelStoryRace();
+            finishStoryTiming(sample);
+          }
         });
       }
     }
@@ -4446,7 +4463,12 @@
     // (120ms caused frequent downgrades to throttled single-host 720P MP4 streams).
     const startupGen = video.dataset.mediaGen;
     if (!preDecodedHit && entry.playData?.mode === "dash") {
-      storyWatchdogTimer = setTimeout(() => raceStoryStart(video, item, entry, mySeq, startupGen), 650);
+      // Give healthy multi-mirror DASH 650ms before racing a fallback MP4, and recheck once at 1400ms
+      // if a transient seek or failed URL lookup skipped the first attempt.
+      const startup = storyStartup = { video };
+      const check = () => raceStoryStart(video, item, entry, mySeq, startupGen, startup);
+      startup.first = setTimeout(check, 650);
+      startup.retry = setTimeout(check, 1400);
     } else if (!preDecodedHit && entry.playData?.dash_fallback) {
       storyWatchdogTimer = setTimeout(() => {
         if (mySeq === storyPlaySeq && video.dataset.mediaGen === startupGen) useGuestDash(video);
@@ -4979,6 +5001,7 @@
     const useLivePrev = delta < 0 && isPrevReadyFor(nextItem);
     const incomingVideo = useLiveNext ? standbyStoryVideo : (useLivePrev ? prevStoryVideo : null);
     const incomingCard = !incomingVideo ? $(delta > 0 ? "storyNextPreview" : "storyPrevPreview") : null;
+    stopStoryStartup();
     cancelStoryRace();
     finishStoryTiming(storyTiming, true);
     if (typeof window.performance !== "undefined") {
@@ -7657,6 +7680,7 @@
     for (const vSlot of storySlots) {
       vSlot.addEventListener("playing", () => {
         if (vSlot !== activeStoryVideo) return;
+        if (storyStartup?.video === vSlot) stopStoryStartup();
         if (storyRace?.primary === vSlot) cancelStoryRace();
         clearStoryResumeWatchdog();
         if (storyIdleReleaseTimer) {
@@ -10104,6 +10128,11 @@
       parts.push(`已出画 ${n} 次，其中 ${ready} 次提前就绪`,
         `滑动结束后等待中位数 ${median} 毫秒，最长 ${sorted[n-1]} 毫秒`);
     }
+    const slow = completed.filter(r => r.waitMs >= 1000);
+    if (slow.length) {
+      const cached = slow.filter(r => r.urlMs === 0).length;
+      parts.push(`等待至少 1 秒的有 ${slow.length} 次，其中 ${cached} 次切换时已有播放地址`);
+    }
     const rescued = completed.filter(r => r.fallback).length;
     if (rescued) parts.push(`备用线路接管 ${rescued} 次`);
     if (rows.length > n) parts.push(`${rows.length - n} 次在出画前离开`);
@@ -10287,7 +10316,36 @@
     } catch {}
   }
 
+  function initNetworkSettings() {
+    const btn = $("setProxySwitch");
+    const desc = $("setProxyDesc");
+    const route = enabled => enabled ? "使用系统代理" : "直连";
+    function render({ active, use_system_proxy: saved }) {
+      btn.classList.toggle("on", saved);
+      btn.setAttribute("aria-checked", String(saved));
+      desc.textContent = active === saved
+        ? `当前${route(active)}。修改后需完全退出并重新打开 BiliPC。`
+        : `当前${route(active)}。完全退出并重新打开 BiliPC 后将${route(saved)}。`;
+      btn.disabled = false;
+    }
+    apiGet("/api/network/config").then(res => {
+      if (res.code === 0) render(res.data);
+      else desc.textContent = "读取网络设置失败，请重新打开 BiliPC。";
+    });
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      const choice = btn.getAttribute("aria-checked") !== "true";
+      const res = await apiPost("/api/network/config", { use_system_proxy: choice });
+      if (res.code === 0) render(res.data);
+      else {
+        btn.disabled = false;
+        toast(res.message || "网络设置保存失败");
+      }
+    });
+  }
+
   function initSettingsPage() {
+    initNetworkSettings();
     document.querySelectorAll("#setThemeSeg .settings-seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const next = btn.dataset.themeVal;

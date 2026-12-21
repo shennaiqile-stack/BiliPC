@@ -1,5 +1,9 @@
 """Offline checks for the merged episode, music and media routes."""
 import json
+import os
+import tempfile
+import urllib.request
+from pathlib import Path
 import threading
 import unittest
 from http.client import HTTPConnection
@@ -251,7 +255,7 @@ class IntegrationTests(unittest.TestCase):
         import requests as _req
         direct_resp = Mock(status_code=206)
         proxy_resp = Mock(status_code=206)
-        with patch.object(server, "DIRECT_CDN_BACKOFF_UNTIL", 0.0):
+        with patch.object(server, "USE_SYSTEM_PROXY", True), patch.object(server, "DIRECT_CDN_BACKOFF_UNTIL", 0.0):
             with patch.object(server.MEDIA_SESSION_DIRECT, "get", return_value=direct_resp) as dget, \
                  patch.object(server.MEDIA_SESSION, "get", return_value=proxy_resp) as pget:
                 r = server.media_http_get("https://upos-sz-mirrorcos.bilivideo.com/x.m4s", {}, 3.0, stream=True)
@@ -265,3 +269,43 @@ class IntegrationTests(unittest.TestCase):
                 self.assertIs(r, proxy_resp)
                 dget.assert_called_once()
                 pget.assert_called_once()
+
+    def test_proxy_choice_is_strict_persistent_and_applied_on_next_start(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(server, "USE_SYSTEM_PROXY", False), \
+             patch.object(server, "NETWORK_CONFIG_FILE", Path(folder) / "network_config.json"):
+            path = "/api/network/config"
+            self.assertFalse(server.read_proxy_choice())
+            for bad in ("true", 1, None):
+                self.assertEqual(self.request(path, {"use_system_proxy": bad})[0], 400)
+            for value in (True, False):
+                self.assertEqual(self.request(path, {"use_system_proxy": value})[0], 200)
+                self.assertEqual(json.loads(self.request(path)[2])["data"],
+                                 {"active": False, "use_system_proxy": value})
+            for invalid in ('{"use_system_proxy":"true"}', 'null', '{'):
+                server.NETWORK_CONFIG_FILE.write_text(invalid)
+                self.assertFalse(server.read_proxy_choice())
+
+    def test_direct_clients_ignore_environment_proxy(self):
+        url = "http://127.0.0.1:%s/api/ping" % self.httpd.server_port
+        env = {"HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1",
+               "NO_PROXY": "", "no_proxy": ""}
+        self.assertEqual(server.client._http.trust_env, server.USE_SYSTEM_PROXY)
+        self.assertFalse(server.client._http_direct.trust_env)
+        self.assertEqual(server.MEDIA_SESSION.trust_env, server.USE_SYSTEM_PROXY)
+        with patch.object(server.client._http, "trust_env", False), \
+             patch.object(server.MEDIA_SESSION, "trust_env", False), \
+             patch.dict(os.environ, env), patch.object(server, "USE_SYSTEM_PROXY", False), \
+             patch("urllib.request.getproxies", side_effect=AssertionError("unexpected proxy lookup")), \
+             patch("requests.sessions.get_environ_proxies", side_effect=AssertionError("unexpected proxy lookup")):
+            self.assertEqual(server.client._http.get(url, timeout=2).json()["code"], 0)
+            self.assertEqual(server.media_http_get(url, {}, 2).json()["code"], 0)
+            with server.open_external(urllib.request.Request(url), 2) as response:
+                self.assertEqual(json.load(response)["code"], 0)
+
+    def test_system_proxy_is_opt_in(self):
+        with patch.object(server, "USE_SYSTEM_PROXY", True), \
+             patch("urllib.request.getproxies", return_value={}) as lookup:
+            url = "http://127.0.0.1:%s/api/ping" % self.httpd.server_port
+            with server.open_external(urllib.request.Request(url), 2) as response:
+                self.assertEqual(json.load(response)["code"], 0)
+            lookup.assert_called_once()

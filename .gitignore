@@ -2,6 +2,7 @@
 session.json
 custom_bg.*
 gpu_config.json
+network_config.json
 runtime_state.json
 link_router.json
 .edge_profile/

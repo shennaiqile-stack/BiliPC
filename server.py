@@ -214,14 +214,29 @@ DIRECT_CDN_BACKOFF_UNTIL: float = 0.0
 
 MAX_JSON_BODY_BYTES = 40 * 1024 * 1024
 
+NETWORK_CONFIG_FILE = ROOT_DIR / "network_config.json"
+NETWORK_CONFIG_LOCK = threading.Lock()
+
+
+def read_proxy_choice() -> bool:
+    try:
+        data = json.loads(NETWORK_CONFIG_FILE.read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("use_system_proxy") is True
+    except (OSError, ValueError):
+        return False
+
+
+# Keep all HTTP pools and the embedded Edge profile on one route per launch.
+USE_SYSTEM_PROXY = read_proxy_choice()
 client = BiliClient()
+client._http.trust_env = USE_SYSTEM_PROXY
 
 MEDIA_SSL_CTX = ssl.create_default_context()
 MEDIA_SSL_CTX.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0x80000000)
 
-# Persistent Keep-Alive connection pool for Bilibili images & DASH video/audio CDNs (respects system proxy)
+# Persistent Keep-Alive connection pool for Bilibili images & DASH video/audio CDNs
 MEDIA_SESSION = requests.Session()
-MEDIA_SESSION.trust_env = True
+MEDIA_SESSION.trust_env = USE_SYSTEM_PROXY
 _MEDIA_ADAPTER = HTTPAdapter(pool_connections=32, pool_maxsize=64)
 MEDIA_SESSION.mount("https://", _MEDIA_ADAPTER)
 MEDIA_SESSION.mount("http://", _MEDIA_ADAPTER)
@@ -241,6 +256,14 @@ def _prefer_direct_cdn(url: str) -> bool:
     return any(host == s or host.endswith("." + s) for s in DIRECT_CDN_SUFFIXES)
 
 
+def open_external(req: urllib.request.Request, timeout: float):
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler(None if USE_SYSTEM_PROXY else {}),
+        urllib.request.HTTPSHandler(context=MEDIA_SSL_CTX),
+    )
+    return opener.open(req, timeout=timeout)
+
+
 def media_http_get(
     url: str,
     headers: dict[str, str],
@@ -248,17 +271,18 @@ def media_http_get(
     stream: bool = False,
 ) -> requests.Response:
     global DIRECT_CDN_BACKOFF_UNTIL
-    if _prefer_direct_cdn(url):
+    if USE_SYSTEM_PROXY and _prefer_direct_cdn(url):
         try:
             return MEDIA_SESSION_DIRECT.get(url, headers=headers, timeout=timeout, stream=stream)
         except (requests.exceptions.ConnectionError, requests.exceptions.ConnectTimeout):
             # Environment may require a corporate/system proxy; fall back cleanly and pause direct attempts briefly.
             DIRECT_CDN_BACKOFF_UNTIL = time.time() + 60.0
             return MEDIA_SESSION.get(url, headers=headers, timeout=timeout, stream=stream)
-    # Respect the system proxy and bypass list on the first attempt; only fall back to direct if the local proxy is unreachable.
     try:
         return MEDIA_SESSION.get(url, headers=headers, timeout=timeout, stream=stream)
     except requests.exceptions.ProxyError:
+        if not USE_SYSTEM_PROXY:
+            raise
         return MEDIA_SESSION_DIRECT.get(url, headers=headers, timeout=timeout, stream=stream)
 
 
@@ -1245,7 +1269,7 @@ def check_github_update() -> dict[str, Any]:
     api_err = ""
     try:
         req = urllib.request.Request(api_url, headers=headers)
-        with urllib.request.urlopen(req, timeout=8, context=MEDIA_SSL_CTX) as resp:
+        with open_external(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         tag = str(data.get("tag_name") or "").strip()
         release_name = str(data.get("name") or tag).strip()
@@ -1270,7 +1294,7 @@ def check_github_update() -> dict[str, Any]:
                 f"https://github.com/{GITHUB_REPO}/releases/latest",
                 headers={"User-Agent": f"BiliPC/{APP_VERSION}"},
             )
-            with urllib.request.urlopen(req, timeout=8, context=MEDIA_SSL_CTX) as resp:
+            with open_external(req, timeout=8) as resp:
                 final_url = resp.geturl()
             m = re.search(r"/releases/tag/([^/?#]+)", final_url)
             if m:
@@ -1290,7 +1314,7 @@ def check_github_update() -> dict[str, Any]:
                 f"https://api.github.com/repos/{GITHUB_REPO}/tags?per_page=10",
                 headers=headers,
             )
-            with urllib.request.urlopen(req, timeout=8, context=MEDIA_SSL_CTX) as resp:
+            with open_external(req, timeout=8) as resp:
                 tags_data = json.loads(resp.read().decode("utf-8", errors="replace"))
             if isinstance(tags_data, list) and tags_data:
                 best = max(
@@ -1408,7 +1432,7 @@ def start_update_download(download_url: str, latest_version: str) -> dict[str, A
                 download_url,
                 headers={"User-Agent": f"BiliPC/{APP_VERSION}"},
             )
-            with urllib.request.urlopen(req, timeout=30, context=MEDIA_SSL_CTX) as resp:
+            with open_external(req, timeout=30) as resp:
                 total = int(resp.headers.get("Content-Length") or 0)
                 if expected_size and total and total != expected_size:
                     raise RuntimeError("更新包大小与 GitHub 发布信息不一致，已中止下载")
@@ -2096,6 +2120,10 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
 
+        if path == "/api/network/config":
+            self._send_json({"code": 0, "data": {"active": USE_SYSTEM_PROXY, "use_system_proxy": read_proxy_choice()}})
+            return
+
         if path == "/api/story/timings":
             with STORY_TIMINGS_LOCK:
                 samples = list(STORY_TIMINGS)
@@ -2537,6 +2565,22 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 return default
 
+        if path == "/api/network/config":
+            choice = body.get("use_system_proxy")
+            if not isinstance(choice, bool):
+                self._send_json({"code": -400, "message": "代理选项无效"}, status=400)
+                return
+            try:
+                with NETWORK_CONFIG_LOCK:
+                    temp = NETWORK_CONFIG_FILE.with_suffix(".json.tmp")
+                    temp.write_text(json.dumps({"use_system_proxy": choice}), encoding="utf-8")
+                    temp.replace(NETWORK_CONFIG_FILE)
+            except OSError:
+                self._send_json({"code": -500, "message": "网络设置保存失败"}, status=500)
+                return
+            self._send_json({"code": 0, "data": {"active": USE_SYSTEM_PROXY, "use_system_proxy": choice}})
+            return
+
         if path == "/api/story/timings":
             sample = {k: max(-1, min(60000, bint(k, -1))) for k in ("urlMs", "frameMs", "waitMs")}
             sample.update({k: body.get(k) is True for k in ("ready", "dash", "skipped", "fallback")})
@@ -2796,7 +2840,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                             "Referer": "https://www.bilibili.com/",
                         },
                     )
-                    with urllib.request.urlopen(req, timeout=15, context=MEDIA_SSL_CTX) as resp:
+                    with open_external(req, timeout=15) as resp:
                         data = resp.read(20 * 1024 * 1024 + 1)
                         ctype = resp.headers.get("Content-Type") or "image/png"
                     if len(data) > 20 * 1024 * 1024:
@@ -3103,6 +3147,8 @@ def main() -> None:
             "--disable-backgrounding-occluded-windows",
             f"--disable-features={','.join(disabled_feats)}",
         ]
+        if not USE_SYSTEM_PROXY:
+            edge_cmd.append("--no-proxy-server")
         if use_rtx_vsr:
             edge_cmd.append("--enable-features=NvidiaVideoSuperResolution,IntelVpSuperResolution")
         if use_force_dgpu and gpu_info.get("has_nvidia"):
