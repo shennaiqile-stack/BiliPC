@@ -83,7 +83,7 @@
     prevView: "feed",
     loggedIn: false,
     user: null,
-    appVersion: "1.0.14",
+    appVersion: "1.0.15",
     imgOrigin: "",
     updateInfo: null,
     updatePollTimer: null,
@@ -472,14 +472,16 @@
 
   function dashBufferSettings(playData, standby) {
     const hiSpec = Number(playData?.quality || 0) >= 120 || Number(playData?.fps || 0) >= 90;
-    const target = standby ? 4 : hiSpec ? 20 : 14;
+    const target = standby ? 4 : hiSpec ? 32 : 26;
     return {
       fastSwitchEnabled: true,
       bufferTimeAtTopQuality: target,
       // dash.js otherwise switches to a 60 second target for long videos.
       bufferTimeAtTopQualityLongForm: standby ? 4 : 60,
-      stableBufferTime: standby ? 4 : hiSpec ? 16 : 12,
+      stableBufferTime: standby ? 4 : hiSpec ? 26 : 22,
       bufferToKeep: standby ? 4 : 20,
+      bufferPruningInterval: standby ? 10 : 20,
+      stallThreshold: 0.3,
     };
   }
 
@@ -501,13 +503,36 @@
     }
 
     const mpdUrl = playData?.mpd_url || "";
-    const directUrl = playData?.url ? (playData.url.startsWith("/proxy/") ? playData.url : proxyVideo(playData.url)) : "";
+    const rawMp4Src = playData?.proxy_url || playData?.url || "";
+    const directUrl = rawMp4Src ? (rawMp4Src.startsWith("/proxy/") ? rawMp4Src : proxyVideo(rawMp4Src)) : "";
 
     if (playData?.mode === "dash" && mpdUrl && window.dashjs) {
       const player = window.dashjs.MediaPlayer().create();
       player.updateSettings({
         debug: { logLevel: 0 },
-        streaming: { buffer: dashBufferSettings(playData, isStandby) },
+        streaming: {
+          buffer: dashBufferSettings(playData, isStandby),
+          gaps: {
+            jumpGaps: true,
+            jumpLargeGaps: true,
+            smallGapLimit: 1.5,
+            threshold: 0.3,
+          },
+          retryAttempts: {
+            MPD: 2,
+            MediaSegment: 4,
+            InitializationSegment: 3,
+            BitstreamSwitchingSegment: 2,
+            IndexSegment: 3,
+          },
+          retryIntervals: {
+            MPD: 400,
+            MediaSegment: 350,
+            InitializationSegment: 350,
+            BitstreamSwitchingSegment: 350,
+            IndexSegment: 350,
+          },
+        },
       });
       let fellBack = false;
       player.on(window.dashjs.MediaPlayer.events.ERROR, async () => {
@@ -3703,7 +3728,7 @@
     if (!item || !item.aid || !playData || state.view !== "story") return;
     getStoryVideo();
     if (!standbyStoryVideo) return;
-    if (!selected && !storyHasHeadroom(1.5)) return;
+    if (!selected && !storyHasHeadroom(4)) return;
     if (hasStandbyStream(item)) return;
     standbyStoryAid = item.aid;
     standbyStoryQn = state.quality;
@@ -3715,19 +3740,18 @@
     if (!selected && playData.mode === "dash") {
       const slot = standbyStoryVideo;
       const gen = slot.dataset.mediaGen;
-      // A preloaded clip still waiting after 800 ms may be on a slow CDN.
-      // Warm just the MP4 prefix while the playing clip has a safe buffer.
+      // Only warm an MP4 backup prefix if standby truly stalls (>2.2s) AND the playing clip has generous buffer (>=8s).
       const stalled = () => slot === standbyStoryVideo && slot.dataset.mediaGen === gen &&
         state.view === "story" && state.storyList[state.storyIndex + 1] === item &&
-        !slot.error && slot.readyState < 2 && storyHasHeadroom(4);
+        !slot.error && slot.readyState < 2 && storyHasHeadroom(8);
       setTimeout(async () => {
         const entry = storyPreloadCache.get(item.aid);
         if (!stalled() || entry?.playData !== playData) return;
         const backup = await lookupStoryBackup(item, entry);
         if (backup && stalled() && entry === storyPreloadCache.get(item.aid)) {
-          apiPost("/api/prefetch", { video_url: backup.url, buffered: true });
+          apiPost("/api/prefetch", { mpd_key: backup.mpd_key || "", video_url: backup.url, buffered: true });
         }
-      }, 800);
+      }, 2200);
     }
   }
 
@@ -3802,7 +3826,9 @@
   function warmStoryNeighbor(item, entry) {
     const offset = state.storyList[state.storyIndex + 1]?.aid === item.aid ? 1 : 2;
     if (state.storyList[state.storyIndex + offset]?.aid !== item.aid) return;
-    deferStoryWork("warm" + offset, offset === 1 ? 1.5 : 4, () => {
+    // Wait until the foreground video has solid buffer headroom (4s for next slot, 8s for +2 prefix)
+    // so background transfers never saturate Chromium's 6 HTTP/1.1 sockets or cause mid-playback stalls.
+    deferStoryWork("warm" + offset, offset === 1 ? 4 : 8, () => {
       if (storyPreloadCache.get(item.aid) !== entry || !isStoryEntryFresh(entry) ||
           state.storyList[state.storyIndex + offset]?.aid !== item.aid) return;
       if (offset === 1) {
@@ -3885,16 +3911,16 @@
     const seq = storyPlaySeq;
     const prepare = (offset) => {
       if (seq !== storyPlaySeq || state.view !== "story") return;
-      // Look up the next URL early. warmStoryNeighbor still gates the
-      // actual background media transfer on 1.5 seconds of buffered playback.
-      deferStoryWork("prepare" + offset, offset === 1 ? 0.4 : 4, () => {
+      // Look up the next URL early once playback is underway; warmStoryNeighbor still
+      // gates the actual media transfer on >=4s / >=8s of contiguous foreground buffer.
+      deferStoryWork("prepare" + offset, offset === 1 ? 1.0 : 8, () => {
         const item = state.storyList[state.storyIndex + offset];
         if (item) preloadStoryItem(item, true);
       });
     };
     prepare(1);
-    // Keep a small prefix one slot beyond the decoder, even on quick swipes.
-    preloadTimers.push(setTimeout(() => prepare(2), 240));
+    // Keep a small prefix one slot beyond the decoder once the active clip is well-buffered.
+    preloadTimers.push(setTimeout(() => prepare(2), 600));
     // Keep queue well-stocked (at least 8 upcoming videos, even during rapid scrolling)
     ensureStoryQueueStocked();
   }
@@ -4416,9 +4442,11 @@
 
     // Limit startup recovery to this source, never interrupt a stream that
     // has already presented a frame or was changed by the user.
+    // Give healthy multi-mirror DASH 650ms to render its first frame before racing a fallback MP4
+    // (120ms caused frequent downgrades to throttled single-host 720P MP4 streams).
     const startupGen = video.dataset.mediaGen;
     if (!preDecodedHit && entry.playData?.mode === "dash") {
-      storyWatchdogTimer = setTimeout(() => raceStoryStart(video, item, entry, mySeq, startupGen), 120);
+      storyWatchdogTimer = setTimeout(() => raceStoryStart(video, item, entry, mySeq, startupGen), 650);
     } else if (!preDecodedHit && entry.playData?.dash_fallback) {
       storyWatchdogTimer = setTimeout(() => {
         if (mySeq === storyPlaySeq && video.dataset.mediaGen === startupGen) useGuestDash(video);
@@ -4619,8 +4647,8 @@
     storyMusicTimer = setTimeout(() => {
       storyMusicTimer = null;
       if (playSeq !== storyPlaySeq || state.view !== "story") return;
-      deferStoryWork("music", 3, () => runStoryMusicRecognition(item, entry, playSeq, false, -1));
-    }, 1250);
+      deferStoryWork("music", 6, () => runStoryMusicRecognition(item, entry, playSeq, false, -1));
+    }, 1800);
   }
 
   async function runStoryMusicRecognition(item, entry, playSeq, forceAcoustic = false, targetTimeSec = -1) {
@@ -4665,8 +4693,8 @@
     }
 
     // Recheck after the metadata round trip, before downloading audio.
-    if (!forceAcoustic && !storyHasHeadroom(3)) {
-      deferStoryWork("music", 3, () => runStoryMusicRecognition(item, entry, playSeq, false, -1));
+    if (!forceAcoustic && !storyHasHeadroom(6)) {
+      deferStoryWork("music", 6, () => runStoryMusicRecognition(item, entry, playSeq, false, -1));
       return;
     }
 
@@ -4976,7 +5004,6 @@
         if (storyTiming) storyTiming.urlMs ??= Math.round(performance.now() - storyTiming.start);
         if (delta > 0) warmStandbyStoryVideo(nextItem, entry.playData, true);
         else warmPrevStoryVideo(nextItem, entry.playData);
-        if (entry.playData.mode === "dash") lookupStoryBackup(nextItem, entry);
       };
       if (entry?.playData) startSelected();
       else entry?.promise?.then(startSelected);
@@ -7701,18 +7728,80 @@
       });
       vSlot.addEventListener("loadeddata", () => {
         if (vSlot === storyRace?.primary && vSlot.readyState >= 2) cancelStoryRace();
-        if (vSlot !== activeStoryVideo && vSlot !== rescueSlot) {
+        if (vSlot !== activeStoryVideo && vSlot !== rescueSlot && !vSlot.classList.contains("swipe-slot-active")) {
           primeStandbyVideoFrame(vSlot);
         }
       });
       vSlot.addEventListener("progress", () => {
         if (vSlot === activeStoryVideo && storyBackground.size) flushStoryWork();
       });
+      const clearMidStall = () => {
+        if (vSlot._midStallTimer) {
+          clearTimeout(vSlot._midStallTimer);
+          vSlot._midStallTimer = null;
+        }
+      };
       vSlot.addEventListener("waiting", () => {
         if (vSlot !== activeStoryVideo) return;
         $("storyLoading").classList.remove("hidden");
+        clearMidStall();
+        const waitSeq = storyPlaySeq;
+        const waitGen = vSlot.dataset.mediaGen || "";
+        const startCt = vSlot.currentTime || 0;
+        const bufEndAtStart = (() => {
+          const r = vSlot.buffered;
+          for (let i = 0; i < (r?.length || 0); i++) {
+            if (r.start(i) <= startCt + 0.15 && startCt <= r.end(i) + 0.15) return r.end(i);
+          }
+          return startCt;
+        })();
+        // Mid-playback stall recovery: if active video stays stuck in waiting for >3.8s without advancing,
+        // jump any MSE timestamp gap or refresh the stream onto a healthier CDN mirror.
+        vSlot._midStallTimer = setTimeout(() => {
+          vSlot._midStallTimer = null;
+          if (state.view !== "story" || waitSeq !== storyPlaySeq || vSlot !== activeStoryVideo) return;
+          if ((vSlot.dataset.mediaGen || "") !== waitGen || vSlot.paused || vSlot.ended || vSlot.seeking) return;
+          const curCt = vSlot.currentTime || 0;
+          if (curCt - startCt > 0.25 || vSlot.readyState >= 3) return;
+          const r = vSlot.buffered;
+          // 1) Jump tiny MSE timeline gaps if future buffer already exists just ahead of currentTime.
+          for (let i = 0; i < (r?.length || 0); i++) {
+            if (r.start(i) > curCt + 0.05 && r.start(i) - curCt <= 2.0 && r.end(i) > r.start(i) + 0.3) {
+              try {
+                const dp = dashPlayers.get(vSlot);
+                if (dp) dp.seek(r.start(i) + 0.05);
+                else vSlot.currentTime = r.start(i) + 0.05;
+                vSlot.play().catch(() => {});
+                return;
+              } catch {}
+            }
+          }
+          // 2) If buffer frontier hasn't grown meaningfully either, refresh stream to switch off a throttled edge.
+          let curBufEnd = curCt;
+          for (let i = 0; i < (r?.length || 0); i++) {
+            if (r.start(i) <= curCt + 0.15 && curCt <= r.end(i) + 0.15) {
+              curBufEnd = r.end(i);
+              break;
+            }
+          }
+          const retries = Number(vSlot.dataset.midStallRetries || "0");
+          if (curBufEnd <= bufEndAtStart + 0.5 && retries < 2 && curCt > 0.5) {
+            vSlot.dataset.midStallRetries = String(retries + 1);
+            refreshActiveStoryStream(curCt);
+          }
+        }, 3800);
       });
+      vSlot.addEventListener("playing", () => {
+        clearMidStall();
+        if (vSlot === activeStoryVideo) {
+          delete vSlot.dataset.midStallRetries;
+          $("storyLoading").classList.add("hidden");
+        }
+      });
+      vSlot.addEventListener("pause", clearMidStall);
+      vSlot.addEventListener("seeking", clearMidStall);
       vSlot.addEventListener("canplay", () => {
+        clearMidStall();
         if (vSlot !== activeStoryVideo) return;
         if (!storySwipeAnimating && vSlot.videoWidth > 0) hideFallbackStoryCards();
         $("storyLoading").classList.add("hidden");
@@ -10086,7 +10175,7 @@
     $("setPhoneTopmostSwitch")?.classList.toggle("on", Boolean(state.phoneTopmost));
 
     const verDesc = $("setVersionDesc");
-    if (verDesc) verDesc.textContent = `当前版本 v${state.appVersion || "1.0.14"}`;
+    if (verDesc) verDesc.textContent = `当前版本 v${state.appVersion || "1.0.15"}`;
     const histDesc = $("setSearchHistDesc");
     if (histDesc) {
       try {

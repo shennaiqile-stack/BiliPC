@@ -199,3 +199,69 @@ class IntegrationTests(unittest.TestCase):
             packet = json.loads(self.request("/api/story/timings")[2])["data"][0]
             self.assertEqual(packet, {"frameMs":312, "waitMs":110, "urlMs":60000, "ready":True,
                                       "dash":False, "skipped":False, "fallback":False})
+
+    def test_mountaintoys_allowed_and_distinct_hosts_ranked_first(self):
+        from bili_api import _pick_fast_cdn_urls
+        self.assertTrue(server.is_allowed_media_url("https://b-test.edge.mountaintoys.cn/stream.m4s"))
+        ordered = _pick_fast_cdn_urls({
+            "baseUrl": "https://upos-sz-estgoss.bilivideo.com/a.m4s?t=1",
+            "backupUrl": [
+                "https://upos-sz-estgoss.bilivideo.com/a.m4s?t=2",
+                "https://b-test.edge.mountaintoys.cn/a.m4s",
+                "https://upos-sz-mirrorhwo1.bilivideo.com/a.m4s",
+            ],
+        })
+        self.assertEqual(ordered[0], "https://upos-sz-estgoss.bilivideo.com/a.m4s?t=1")
+        self.assertEqual(ordered[1], "https://b-test.edge.mountaintoys.cn/a.m4s")
+        self.assertEqual(ordered[-1], "https://upos-sz-estgoss.bilivideo.com/a.m4s?t=2")
+
+    def test_mid_video_range_still_hedges_distinct_mirror_host(self):
+        gate = threading.Event()
+        slow = Mock(status_code=206)
+        slow.raw.read1.return_value = b"primary"
+        fast = Mock(status_code=206)
+        fast.raw.read1.return_value = b"distinct-backup"
+        seen = []
+
+        def remote(url, **kw):
+            seen.append(url)
+            if "same.bilivideo.com" in url:
+                gate.wait(2)
+                return slow
+            return fast
+
+        urls = [
+            "https://same.bilivideo.com/v.m4s?1",
+            "https://same.bilivideo.com/v.m4s?2",
+            "https://alt.bilivideo.com/v.m4s",
+        ]
+        with patch.object(server, "media_http_get", side_effect=remote), patch.object(server, "HEDGE_DELAY", 0.02):
+            it = server._try_mirrors(urls, {"Range": "bytes=4000000-6000000"}, True)
+            try:
+                winner = next(it)
+                self.assertEqual(winner[0], "https://alt.bilivideo.com/v.m4s")
+                self.assertEqual(winner[2], b"distinct-backup")
+            finally:
+                it.close()
+                gate.set()
+        self.assertIn("https://alt.bilivideo.com/v.m4s", seen)
+        self.assertNotIn("https://same.bilivideo.com/v.m4s?2", seen)
+
+    def test_domestic_cdn_prefers_direct_with_proxy_fallback(self):
+        import requests as _req
+        direct_resp = Mock(status_code=206)
+        proxy_resp = Mock(status_code=206)
+        with patch.object(server, "DIRECT_CDN_BACKOFF_UNTIL", 0.0):
+            with patch.object(server.MEDIA_SESSION_DIRECT, "get", return_value=direct_resp) as dget, \
+                 patch.object(server.MEDIA_SESSION, "get", return_value=proxy_resp) as pget:
+                r = server.media_http_get("https://upos-sz-mirrorcos.bilivideo.com/x.m4s", {}, 3.0, stream=True)
+                self.assertIs(r, direct_resp)
+                dget.assert_called_once()
+                pget.assert_not_called()
+
+            with patch.object(server.MEDIA_SESSION_DIRECT, "get", side_effect=_req.exceptions.ConnectionError("blocked")) as dget, \
+                 patch.object(server.MEDIA_SESSION, "get", return_value=proxy_resp) as pget:
+                r = server.media_http_get("https://b-test.edge.mountaintoys.cn/x.m4s", {}, 3.0, stream=True)
+                self.assertIs(r, proxy_resp)
+                dget.assert_called_once()
+                pget.assert_called_once()

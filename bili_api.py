@@ -881,6 +881,17 @@ class BiliClient:
             durl = mp4_dd.get("durl") or []
             if mp4_res.get("code") == 0 and durl and durl[0].get("url"):
                 q_val = int(mp4_dd.get("quality", 64) or 64)
+                mp4_urls = _pick_fast_cdn_urls(durl[0]) or [durl[0]["url"]]
+                mp4_key = ""
+                mp4_proxy = ""
+                if len(mp4_urls) > 1:
+                    self._dash_tracks = getattr(self, "_dash_tracks", {})
+                    self._mpd_seq = getattr(self, "_mpd_seq", 0) + 1
+                    mp4_key = f"{aid}_{cid}_{q_val}_mp4_v{self._mpd_seq}"
+                    self._dash_tracks[mp4_key] = (mp4_urls, [], [])
+                    if len(self._dash_tracks) > 64:
+                        self._dash_tracks.pop(next(iter(self._dash_tracks)), None)
+                    mp4_proxy = f"/proxy/dash/{urllib.parse.quote(mp4_key)}/video.m4s"
                 return {
                     "code": 0,
                     "data": {
@@ -893,7 +904,9 @@ class BiliClient:
                         "available_qualities": [q_val],
                         "mode": "mp4",
                         "mpd_url": "",
-                        "url": durl[0]["url"],
+                        "mpd_key": mp4_key,
+                        "proxy_url": mp4_proxy,
+                        "url": mp4_urls[0],
                         "audio_url": "",
                         "is_preview": bool(mp4_dd.get("is_preview")),
                     },
@@ -1171,6 +1184,17 @@ class BiliClient:
             mp4_qn = int((mp4_res.get("data") or {}).get("quality", 0) or 0)
             if mp4_res.get("code") == 0 and durl and durl[0].get("url") and mp4_qn > dash_actual_qn:
                 avail = sorted(set(available_qns + [mp4_qn]), reverse=True)
+                mp4_urls = _pick_fast_cdn_urls(durl[0]) or [durl[0]["url"]]
+                mp4_key = ""
+                mp4_proxy = ""
+                if len(mp4_urls) > 1:
+                    self._dash_tracks = getattr(self, "_dash_tracks", {})
+                    self._mpd_seq = getattr(self, "_mpd_seq", 0) + 1
+                    mp4_key = f"{aid}_{cid}_{mp4_qn}_mp4_v{self._mpd_seq}"
+                    self._dash_tracks[mp4_key] = (mp4_urls, [], [])
+                    if len(self._dash_tracks) > 64:
+                        self._dash_tracks.pop(next(iter(self._dash_tracks)), None)
+                    mp4_proxy = f"/proxy/dash/{urllib.parse.quote(mp4_key)}/video.m4s"
                 return {
                     "code": 0,
                     "data": {
@@ -1189,7 +1213,9 @@ class BiliClient:
                             "accept_quality": avail, "available_qualities": avail,
                         } if mpd_url else None,
                         "mode": "mp4",
-                        "url": durl[0]["url"],
+                        "mpd_key": mp4_key,
+                        "proxy_url": mp4_proxy,
+                        "url": mp4_urls[0],
                         "audio_url": "",
                     },
                 }
@@ -1249,6 +1275,17 @@ class BiliClient:
         durl = (mp4_res.get("data") or {}).get("durl") or []
         if mp4_res.get("code") == 0 and durl and durl[0].get("url"):
             q_val = int(mp4_res["data"].get("quality", qn) or qn)
+            mp4_urls = _pick_fast_cdn_urls(durl[0]) or [durl[0]["url"]]
+            mp4_key = ""
+            mp4_proxy = ""
+            if len(mp4_urls) > 1:
+                self._dash_tracks = getattr(self, "_dash_tracks", {})
+                self._mpd_seq = getattr(self, "_mpd_seq", 0) + 1
+                mp4_key = f"{aid}_{cid}_{q_val}_mp4_v{self._mpd_seq}"
+                self._dash_tracks[mp4_key] = (mp4_urls, [], [])
+                if len(self._dash_tracks) > 64:
+                    self._dash_tracks.pop(next(iter(self._dash_tracks)), None)
+                mp4_proxy = f"/proxy/dash/{urllib.parse.quote(mp4_key)}/video.m4s"
             return {
                 "code": 0,
                 "data": {
@@ -1259,7 +1296,9 @@ class BiliClient:
                     "accept_description": mp4_res["data"].get("accept_description", [f"{q_val}P"]),
                     "available_qualities": [q_val],
                     "mode": "mp4",
-                    "url": durl[0]["url"],
+                    "mpd_key": mp4_key,
+                    "proxy_url": mp4_proxy,
+                    "url": mp4_urls[0],
                     "audio_url": "",
                 },
             }
@@ -4638,9 +4677,9 @@ def _xml_esc(s: str) -> str:
 
 
 def _pick_fast_cdn_urls(track: dict[str, Any]) -> list[str]:
-    """Return all candidate CDN URLs ordered from fastest/most reliable to slowest."""
+    """Return candidate CDN URLs ordered from fastest to slowest, prioritizing distinct hosts first."""
     candidates: list[str] = []
-    base = track.get("baseUrl") or track.get("base_url") or ""
+    base = track.get("baseUrl") or track.get("base_url") or track.get("url") or ""
     if base:
         candidates.append(base)
     for b in track.get("backupUrl") or track.get("backup_url") or []:
@@ -4657,12 +4696,25 @@ def _pick_fast_cdn_urls(track: dict[str, Any]) -> list[str]:
             return 3
         if "upos-" in host and "bilivideo.com" in host:
             return 1
+        if "mountaintoys.cn" in host:
+            return 1
         if "mcdn" in host or "szbdyd" in host or "xycdn" in host:
             return 4
         return 2
 
     candidates.sort(key=rank)
-    return candidates
+    # Put one URL per distinct hostname first so mirror hedging & failover hit genuinely different CDNs.
+    distinct: list[str] = []
+    dups: list[str] = []
+    seen_hosts: set[str] = set()
+    for u in candidates:
+        host = (urllib.parse.urlparse(u).hostname or "").lower()
+        if host and host not in seen_hosts:
+            seen_hosts.add(host)
+            distinct.append(u)
+        else:
+            dups.append(u)
+    return distinct + dups
 
 
 def _pick_fast_cdn_url(track: dict[str, Any]) -> str:

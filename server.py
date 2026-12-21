@@ -170,7 +170,7 @@ def trigger_self_restart() -> dict[str, Any]:
     threading.Thread(target=_do_restart, daemon=True).start()
     return {"code": 0, "message": "正在重启 BiliPC 以应用显卡硬件超分配置..."}
 
-APP_VERSION = "1.0.14"
+APP_VERSION = "1.0.15"
 GITHUB_REPO = "shennaiqile-stack/BiliPC"
 ALLOWED_UPDATE_HOSTS = (
     "github.com",
@@ -186,6 +186,9 @@ ALLOWED_PROXY_SUFFIXES = (
     "biliimg.com",
     "bilivideo.com",
     "bilivideo.cn",
+    "bilivideo.net",
+    "mountaintoys.cn",
+    "bstarstatic.com",
     "akamaized.net",
     "bilibili.com",
     "biliapi.com",
@@ -195,6 +198,19 @@ ALLOWED_PROXY_SUFFIXES = (
     "mzstatic.com",
     "shazam.com",
 )
+
+# Domestic Bilibili CDN hosts are significantly faster and less prone to mid-stream drops
+# when connected directly without bouncing through a local proxy tunnel.
+DIRECT_CDN_SUFFIXES = (
+    "bilivideo.com",
+    "bilivideo.cn",
+    "bilivideo.net",
+    "mountaintoys.cn",
+    "hdslb.com",
+    "biliimg.com",
+    "szbdyd.com",
+)
+DIRECT_CDN_BACKOFF_UNTIL: float = 0.0
 
 MAX_JSON_BODY_BYTES = 40 * 1024 * 1024
 
@@ -210,9 +226,19 @@ _MEDIA_ADAPTER = HTTPAdapter(pool_connections=32, pool_maxsize=64)
 MEDIA_SESSION.mount("https://", _MEDIA_ADAPTER)
 MEDIA_SESSION.mount("http://", _MEDIA_ADAPTER)
 
-# Loopback deep-link dispatch must never go through an external proxy.
+# Direct Keep-Alive connection pool for domestic Bilibili CDNs & loopback IPC.
 MEDIA_SESSION_DIRECT = requests.Session()
 MEDIA_SESSION_DIRECT.trust_env = False
+_MEDIA_DIRECT_ADAPTER = HTTPAdapter(pool_connections=32, pool_maxsize=64)
+MEDIA_SESSION_DIRECT.mount("https://", _MEDIA_DIRECT_ADAPTER)
+MEDIA_SESSION_DIRECT.mount("http://", _MEDIA_DIRECT_ADAPTER)
+
+
+def _prefer_direct_cdn(url: str) -> bool:
+    if time.time() < DIRECT_CDN_BACKOFF_UNTIL:
+        return False
+    host = (urllib.parse.urlparse(url).hostname or "").lower().rstrip(".")
+    return any(host == s or host.endswith("." + s) for s in DIRECT_CDN_SUFFIXES)
 
 
 def media_http_get(
@@ -221,6 +247,14 @@ def media_http_get(
     timeout: tuple[float, float] | float,
     stream: bool = False,
 ) -> requests.Response:
+    global DIRECT_CDN_BACKOFF_UNTIL
+    if _prefer_direct_cdn(url):
+        try:
+            return MEDIA_SESSION_DIRECT.get(url, headers=headers, timeout=timeout, stream=stream)
+        except (requests.exceptions.ConnectionError, requests.exceptions.ConnectTimeout):
+            # Environment may require a corporate/system proxy; fall back cleanly and pause direct attempts briefly.
+            DIRECT_CDN_BACKOFF_UNTIL = time.time() + 60.0
+            return MEDIA_SESSION.get(url, headers=headers, timeout=timeout, stream=stream)
     # Respect the system proxy and bypass list on the first attempt; only fall back to direct if the local proxy is unreachable.
     try:
         return MEDIA_SESSION.get(url, headers=headers, timeout=timeout, stream=stream)
@@ -282,14 +316,24 @@ def _try_mirrors(urls, headers, video):
 
     start_at = 0
     match = re.match(r"bytes=(\d+)-", headers.get("Range", ""))
-    if (video and len(urls) > 1 and (not match or int(match[1]) < 1572864)
-            and HEDGE_SLOTS.acquire(blocking=False)):
+    hedge_wait = HEDGE_DELAY if (not match or int(match[1]) < 1572864) else max(HEDGE_DELAY, 0.45)
+    # Pick a backup mirror with a distinct hostname from urls[0] when available so hedging never races the same stalled edge.
+    hedge_idx = 1
+    if len(urls) > 2:
+        h0 = (urllib.parse.urlparse(urls[0]).hostname or "").lower()
+        for cand_i in range(1, len(urls)):
+            if (urllib.parse.urlparse(urls[cand_i]).hostname or "").lower() != h0:
+                hedge_idx = cand_i
+                break
+    tried: set[int] = set()
+    if video and len(urls) > 1 and HEDGE_SLOTS.acquire(blocking=False):
         pending = {launch(0)}
+        tried.add(0)
         start_at = 1
         try:
-            if not wait(pending, timeout=HEDGE_DELAY).done and HEDGE_SLOTS.acquire(blocking=False):
-                pending.add(launch(1))
-                start_at = 2
+            if not wait(pending, timeout=hedge_wait).done and HEDGE_SLOTS.acquire(blocking=False):
+                pending.add(launch(hedge_idx))
+                tried.add(hedge_idx)
             while pending:
                 completed = wait(pending, return_when=FIRST_COMPLETED).done
                 f = next(iter(completed))
@@ -299,6 +343,8 @@ def _try_mirrors(urls, headers, video):
             for f in pending:
                 f.add_done_callback(discard)
     for i in range(start_at, len(urls)):
+        if i in tried:
+            continue
         yield attempt(i)
 
 
@@ -1601,7 +1647,8 @@ def prefetch_media_prefix(url_or_urls: str | list[str], max_bytes: int = 3145728
                     if len(buf) >= max_bytes:
                         break
                     with ACTIVE_VIDEO_LOCK:
-                        if not buffered and ACTIVE_VIDEO_STREAMS > 0:
+                        # Always yield when non-buffered; even buffered prefetches yield when 2+ foreground streams (A+V) are pulling.
+                        if (not buffered and ACTIVE_VIDEO_STREAMS > 0) or (buffered and ACTIVE_VIDEO_STREAMS >= 2):
                             aborted = True
                             break
                 if aborted:
@@ -1853,6 +1900,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             headers["Range"] = range_hdr
 
         resp: requests.Response | None = None
+        chosen_url = ""
         first_chunk = b""
         last_err: Exception | None = None
         upstream_4xx: tuple[int, str] | None = None
@@ -1896,6 +1944,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                     if is_video and elapsed > 1.15 and len(ordered_urls) > 1:
                         mark_bad_host(cand_url, ttl=180.0)
                     resp = cand_resp
+                    chosen_url = cand_url
                     first_chunk = chunk0
                     break
             finally:
@@ -1943,15 +1992,29 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
 
+                stream_t0 = time.perf_counter()
+                stream_bytes = 0
+                marked_slow = False
                 if first_chunk:
                     self.wfile.write(first_chunk)
+                    stream_bytes += len(first_chunk)
 
                 read_chunk = getattr(resp.raw, "read1", resp.raw.read)
                 while True:
+                    chunk_t0 = time.perf_counter()
                     chunk = read_chunk(65536)
+                    chunk_dt = time.perf_counter() - chunk_t0
                     if not chunk:
                         break
+                    stream_bytes += len(chunk)
                     self.wfile.write(chunk)
+                    # Mid-stream throttle/stall circuit breaker: demote nodes that stall or throttle below ~250 KB/s
+                    # so subsequent DASH segments switch immediately to a fast mirror instead of rebuffering mid-video.
+                    if not marked_slow and chosen_url and len(ordered_urls) > 1:
+                        total_dt = time.perf_counter() - stream_t0
+                        if chunk_dt > 2.5 or (stream_bytes >= 262144 and total_dt >= 2.2 and (stream_bytes / total_dt) < 256000):
+                            mark_bad_host(chosen_url, ttl=180.0)
+                            marked_slow = True
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 # Never reuse an HTTP/1.1 Keep-Alive connection after a partial/aborted stream!
                 self.close_connection = True
@@ -2907,6 +2970,16 @@ def find_edge_exe() -> str | None:
     return None
 
 
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """Suppress noisy tracebacks when the browser legitimately aborts an in-flight media request on swipe."""
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def main() -> None:
     global IMG_ORIGIN
     no_window = "--no-window" in sys.argv
@@ -2925,7 +2998,7 @@ def main() -> None:
     if not no_window:
         ensure_bilipc_protocol_registered()
     port = find_free_port(22330)
-    server = ThreadingHTTPServer(("127.0.0.1", port), BiliRequestHandler)
+    server = QuietThreadingHTTPServer(("127.0.0.1", port), BiliRequestHandler)
     try:
         RUNTIME_STATE_FILE.write_text(
             json.dumps({"port": port, "pid": os.getpid()}, ensure_ascii=False),
@@ -2937,7 +3010,7 @@ def main() -> None:
     # Dedicated loopback port for /proxy/img so thumbnails/avatars get their own 6 HTTP/1.1 connections
     # and never starve API calls or DASH video/audio streams on the main origin.
     img_port = find_free_port(port + 10)
-    img_server = ThreadingHTTPServer(("127.0.0.1", img_port), BiliRequestHandler)
+    img_server = QuietThreadingHTTPServer(("127.0.0.1", img_port), BiliRequestHandler)
     IMG_ORIGIN = f"http://127.0.0.1:{img_port}"
     threading.Thread(target=img_server.serve_forever, daemon=True).start()
 
