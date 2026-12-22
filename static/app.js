@@ -83,7 +83,7 @@
     prevView: "feed",
     loggedIn: false,
     user: null,
-    appVersion: "1.0.15",
+    appVersion: "1.0.16",
     imgOrigin: "",
     updateInfo: null,
     updatePollTimer: null,
@@ -1696,6 +1696,7 @@
     messages: "消息中心",
     watch_later: "稍后再看",
     history: "历史记录",
+    downloads: "下载管理",
     settings: "设置",
     search: "搜索结果",
     space: "UP 主空间",
@@ -1731,25 +1732,33 @@
     const isStory = view === "story";
     const isMessages = view === "messages";
     const isSettings = view === "settings";
+    const isDownloads = view === "downloads";
     document.querySelector(".topbar")?.classList.toggle("hidden", isStory);
     $("refreshBtn")?.classList.toggle("hidden", view !== "feed");
-    $("gridView").classList.toggle("hidden", isStory || isMessages || isSettings);
+    $("gridView").classList.toggle("hidden", isStory || isMessages || isSettings || isDownloads);
     $("storyView").classList.toggle("hidden", !isStory);
     $("messagesView").classList.toggle("hidden", !isMessages);
     $("settingsView")?.classList.toggle("hidden", !isSettings);
+    $("downloadsView")?.classList.toggle("hidden", !isDownloads);
     $("subBar").classList.add("hidden");
     $("animeFilterBar")?.classList.add("hidden");
     $("spaceBanner").classList.add("hidden");
     $("videoGrid")?.classList.remove("anime-poster-grid", "anime-timeline-grid");
     if (view !== "space") resetSpaceHeaderDock(false);
     if (!isStory) {
-      triggerAnim(isMessages ? $("messagesView") : (isSettings ? $("settingsView") : $("gridView")), "view-enter");
+      triggerAnim(isMessages ? $("messagesView") : (isSettings ? $("settingsView") : (isDownloads ? $("downloadsView") : $("gridView"))), "view-enter");
     }
     if (view !== "feed") $("gridView").scrollTop = 0;
     if (isSettings) {
       pauseStoryVideo();
       syncUpscalerUI();
       syncSettingsPageUI();
+      return;
+    }
+    if (isDownloads) {
+      pauseStoryVideo();
+      syncUpscalerUI();
+      refreshDownloadsView();
       return;
     }
 
@@ -7307,6 +7316,19 @@
       });
     });
 
+    $("playerDownloadBtn")?.addEventListener("click", () => {
+      if (!state.playerAid && !state.playerEpId) return;
+      openDownloadModal({
+        aid: state.playerAid || "",
+        cid: state.playerCid || "",
+        bvid: state.playerBvid || "",
+        ep_id: state.playerIsAnime ? (state.playerEpId || "") : "",
+        title: state.playerTitle || "视频",
+        cover: state.playerCover || "",
+        up_name: state.playerUpName || "UP主",
+      });
+    });
+
     $("storyShareBtn").addEventListener("click", () => {
       const item = state.storyList[state.storyIndex];
       if (!item) return;
@@ -7317,6 +7339,21 @@
         title: item.title,
         cover: item.cover,
         upName: item.owner?.name || "UP主",
+      });
+    });
+
+    $("storyDownloadBtn")?.addEventListener("click", () => {
+      const item = state.storyList[state.storyIndex];
+      if (!item) return;
+      const entry = storyPreloadCache.get(item.aid);
+      openDownloadModal({
+        aid: item.aid,
+        cid: entry?.cid || item.cid || "",
+        bvid: item.bvid || "",
+        ep_id: "",
+        title: item.title || "短视频",
+        cover: item.cover || "",
+        up_name: item.owner?.name || "UP主",
       });
     });
 
@@ -10204,7 +10241,7 @@
     $("setPhoneTopmostSwitch")?.classList.toggle("on", Boolean(state.phoneTopmost));
 
     const verDesc = $("setVersionDesc");
-    if (verDesc) verDesc.textContent = `当前版本 v${state.appVersion || "1.0.15"}`;
+    if (verDesc) verDesc.textContent = `当前版本 v${state.appVersion || "1.0.16"}`;
     const histDesc = $("setSearchHistDesc");
     if (histDesc) {
       try {
@@ -10610,6 +10647,306 @@
   }
 
   // ------------------------------------------------------------------
+  // Video Download Manager (Multi-Quality MP4 & Audio Only)
+  // ------------------------------------------------------------------
+  let dlPollTimer = null;
+  let dlModalTarget = null;
+  let dlSelectedOpt = null;
+  const dlKnownDone = new Set();
+
+  function fmtBytes(n) {
+    const v = Number(n || 0);
+    if (v <= 0) return "0 B";
+    if (v >= 1073741824) return `${(v / 1073741824).toFixed(2)} GB`;
+    if (v >= 1048576) return `${(v / 1048576).toFixed(1)} MB`;
+    if (v >= 1024) return `${(v / 1024).toFixed(0)} KB`;
+    return `${v} B`;
+  }
+
+  function updateDlNavBadge(count) {
+    const b = $("dlNavBadge");
+    if (!b) return;
+    if (count > 0) {
+      b.textContent = count > 99 ? "99+" : String(count);
+      b.classList.remove("hidden");
+    } else {
+      b.classList.add("hidden");
+    }
+  }
+
+  function closeDownloadModal() {
+    $("downloadModal")?.classList.add("hidden");
+    dlModalTarget = null;
+    dlSelectedOpt = null;
+  }
+
+  async function openDownloadModal(meta) {
+    if (!meta || (!meta.aid && !meta.ep_id)) return;
+    dlModalTarget = { ...meta };
+    dlSelectedOpt = null;
+    $("dlModalCover").src = meta.cover ? proxyImg(meta.cover, "@320w.webp") : "";
+    $("dlModalTitle").textContent = meta.title || "视频";
+    $("dlModalUp").textContent = meta.up_name ? `UP主：${meta.up_name}` : "";
+    $("dlModalDir").textContent = "读取中...";
+    $("dlModalQualities").innerHTML = `<div class="empty-tip">正在解析可用画质...</div>`;
+    $("dlModalStartBtn").disabled = true;
+    $("downloadModal")?.classList.remove("hidden");
+
+    const epParam = meta.ep_id ? `&ep_id=${encodeURIComponent(meta.ep_id)}` : "";
+    const res = await apiGet(`/api/download/options?aid=${encodeURIComponent(meta.aid || "")}&cid=${encodeURIComponent(meta.cid || "")}${epParam}`);
+    if (!dlModalTarget || (dlModalTarget.aid !== meta.aid && dlModalTarget.ep_id !== meta.ep_id)) return;
+    if (res.code !== 0 || !res.data) {
+      $("dlModalQualities").innerHTML = `<div class="empty-tip">${escapeHtml(res.message || "获取画质失败")}</div>`;
+      return;
+    }
+    const d = res.data;
+    dlModalTarget.cid = d.cid || dlModalTarget.cid;
+    $("dlModalDir").textContent = d.download_dir || "";
+    $("dlModalDir").title = d.download_dir || "";
+    $("dlModalEngine").textContent = d.mux_engine === "ffmpeg" ? "FFmpeg 无损封装" : "内置无损合成 MP4";
+
+    const opts = [...(d.options || [])];
+    if (d.supports_audio_only) {
+      opts.push({ qn: 0, label: "仅音频", mode: "audio", sub: "M4A" });
+    }
+    if (!opts.length) {
+      $("dlModalQualities").innerHTML = `<div class="empty-tip">暂无可下载的视频流</div>`;
+      return;
+    }
+
+    const preferQn = Number(state.quality || d.default_qn || 80);
+    const defaultOpt = opts.find((o) => o.mode === "video" && o.qn === preferQn)
+      || opts.find((o) => o.mode === "video" && o.qn === d.default_qn)
+      || opts[0];
+    dlSelectedOpt = defaultOpt;
+
+    const grid = $("dlModalQualities");
+    grid.innerHTML = "";
+    for (const opt of opts) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "dl-quality-pill" + (opt === defaultOpt ? " active" : "");
+      btn.innerHTML = `<span>${escapeHtml(opt.label)}</span><span class="dl-quality-sub">${opt.mode === "audio" ? "M4A" : "MP4"}</span>`;
+      btn.addEventListener("click", () => {
+        dlSelectedOpt = opt;
+        grid.querySelectorAll(".dl-quality-pill").forEach((el) => el.classList.remove("active"));
+        btn.classList.add("active");
+      });
+      grid.appendChild(btn);
+    }
+    $("dlModalStartBtn").disabled = false;
+  }
+
+  function renderDownloadTasks(data) {
+    if (!data) return;
+    const dirEl = $("dlDirPath");
+    if (dirEl && data.download_dir) {
+      dirEl.textContent = data.download_dir;
+      dirEl.title = data.download_dir;
+    }
+    updateDlNavBadge(Number(data.active_count || 0));
+
+    const tasks = data.tasks || [];
+    for (const t of tasks) {
+      if (t.status === "done" && !dlKnownDone.has(t.id)) {
+        dlKnownDone.add(t.id);
+        if (t._justFinished) {
+          toast(`下载完成：${t.title}`);
+        }
+      }
+    }
+
+    const listEl = $("dlTaskList");
+    if (!listEl) return;
+    if (!tasks.length) {
+      listEl.innerHTML = `<div class="empty-tip">暂无下载任务，可在视频播放页或短视频页点击「下载」</div>`;
+      return;
+    }
+
+    listEl.innerHTML = tasks.map((t) => {
+      const isRun = t.status === "queued" || t.status === "downloading" || t.status === "muxing";
+      const isDone = t.status === "done";
+      const isErr = t.status === "error";
+      const pct = Math.max(0, Math.min(100, Number(t.percent || 0)));
+      const speedText = t.speed_bps > 0 ? `${fmtBytes(t.speed_bps)}/s` : "";
+      const sizeText = t.total > 0
+        ? (isDone ? fmtBytes(t.total) : `${fmtBytes(t.downloaded)} / ${fmtBytes(t.total)}`)
+        : (t.downloaded > 0 ? fmtBytes(t.downloaded) : "");
+      const statusCls = isDone ? "dl-status-done" : (isErr ? "dl-status-error" : "");
+      const statusTxt = isErr ? `${t.stage || "下载失败"}${t.error ? `：${t.error}` : ""}` : (t.stage || "");
+      const cov = t.cover ? proxyImg(t.cover, "@320w.webp") : "";
+
+      let actionsHtml = "";
+      if (isRun) {
+        actionsHtml = `<button type="button" class="ghost-btn dl-sm-btn" data-dl-act="cancel" data-dl-id="${escapeHtml(t.id)}">取消</button>`;
+      } else if (isDone) {
+        actionsHtml = `
+          <button type="button" class="primary-btn dl-sm-btn" data-dl-act="file" data-dl-id="${escapeHtml(t.id)}">播放</button>
+          <button type="button" class="ghost-btn dl-sm-btn" data-dl-act="folder" data-dl-id="${escapeHtml(t.id)}">文件夹</button>
+          <button type="button" class="ghost-btn dl-sm-btn" data-dl-act="delete" data-dl-id="${escapeHtml(t.id)}">移除</button>`;
+      } else {
+        actionsHtml = `
+          <button type="button" class="ghost-btn dl-sm-btn" data-dl-act="retry" data-dl-id="${escapeHtml(t.id)}">重试</button>
+          <button type="button" class="ghost-btn dl-sm-btn" data-dl-act="delete" data-dl-id="${escapeHtml(t.id)}">移除</button>`;
+      }
+
+      return `
+        <div class="dl-task-card" data-dl-id="${escapeHtml(t.id)}">
+          <img class="dl-task-cover" src="${escapeHtml(cov)}" alt="" />
+          <div class="dl-task-body">
+            <div class="dl-task-head">
+              <div class="dl-task-title" title="${escapeHtml(t.file_name || t.title)}">${escapeHtml(t.title)}</div>
+              <span class="dl-task-tag">${escapeHtml(t.qn_label || "")}</span>
+            </div>
+            <div class="dl-progress-track">
+              <div class="dl-progress-fill ${isDone ? "done" : (isErr ? "error" : "")}" style="width:${pct}%"></div>
+            </div>
+            <div class="dl-task-meta">
+              <span class="${statusCls}">${escapeHtml(statusTxt)}</span>
+              <span>${[sizeText, speedText, isRun ? `${pct}%` : ""].filter(Boolean).join(" · ")}</span>
+            </div>
+          </div>
+          <div class="dl-task-actions">${actionsHtml}</div>
+        </div>`;
+    }).join("");
+  }
+
+  let dlTaskCache = [];
+  let dlHadActive = false;
+
+  async function refreshDownloadsView(silent = false) {
+    const res = await apiGet("/api/download/list");
+    if (res.code !== 0 || !res.data) return;
+    const prevRunning = new Set(dlTaskCache.filter((t) => ["queued", "downloading", "muxing"].includes(t.status)).map((t) => t.id));
+    dlTaskCache = res.data.tasks || [];
+    for (const t of dlTaskCache) {
+      if (t.status === "done" && prevRunning.has(t.id)) {
+        t._justFinished = true;
+      } else if (t.status === "done" && !silent) {
+        dlKnownDone.add(t.id);
+      }
+    }
+    renderDownloadTasks(res.data);
+
+    const hasActive = Number(res.data.active_count || 0) > 0;
+    dlHadActive = hasActive;
+    if (hasActive || state.view === "downloads") {
+      if (!dlPollTimer) {
+        dlPollTimer = setInterval(() => {
+          if (state.view !== "downloads" && !dlHadActive) {
+            clearInterval(dlPollTimer);
+            dlPollTimer = null;
+            return;
+          }
+          refreshDownloadsView(true);
+        }, 800);
+      }
+    } else if (dlPollTimer) {
+      clearInterval(dlPollTimer);
+      dlPollTimer = null;
+    }
+  }
+
+  function bindDownloadEvents() {
+    $("closeDownloadModal")?.addEventListener("click", closeDownloadModal);
+    $("downloadModal")?.addEventListener("click", (e) => {
+      if (e.target === $("downloadModal")) closeDownloadModal();
+    });
+
+    const pickDir = async () => {
+      const res = await apiPost("/api/download/choose_dir", {});
+      if (res.code === 0 && res.data?.download_dir) {
+        if ($("dlModalDir")) $("dlModalDir").textContent = res.data.download_dir;
+        if ($("dlDirPath")) $("dlDirPath").textContent = res.data.download_dir;
+        if (!res.data.cancelled) toast(`已设置保存目录：${res.data.download_dir}`);
+      } else if (res.message) {
+        toast(res.message);
+      }
+    };
+    $("dlModalChooseDirBtn")?.addEventListener("click", pickDir);
+    $("dlChooseDirBtn")?.addEventListener("click", pickDir);
+
+    $("dlOpenDirBtn")?.addEventListener("click", async () => {
+      const res = await apiPost("/api/download/open", { action: "dir" });
+      if (res.code !== 0) toast(res.message || "打开目录失败");
+    });
+
+    $("dlClearDoneBtn")?.addEventListener("click", async () => {
+      await apiPost("/api/download/clear", {});
+      refreshDownloadsView();
+    });
+
+    $("dlModalGoListBtn")?.addEventListener("click", () => {
+      closeDownloadModal();
+      if (state.playerOpen) closePlayer();
+      switchView("downloads");
+    });
+
+    $("dlModalStartBtn")?.addEventListener("click", async () => {
+      if (!dlModalTarget || !dlSelectedOpt) return;
+      const btn = $("dlModalStartBtn");
+      btn.disabled = true;
+      const res = await apiPost("/api/download/start", {
+        aid: dlModalTarget.aid,
+        cid: dlModalTarget.cid,
+        bvid: dlModalTarget.bvid,
+        ep_id: dlModalTarget.ep_id,
+        title: dlModalTarget.title,
+        cover: dlModalTarget.cover,
+        up_name: dlModalTarget.up_name,
+        qn: dlSelectedOpt.qn,
+        qn_label: dlSelectedOpt.label,
+        mode: dlSelectedOpt.mode,
+      });
+      if (res.code === 0) {
+        closeDownloadModal();
+        toast(`已加入下载队列：${res.data?.title || "视频"}`);
+        dlHadActive = true;
+        refreshDownloadsView(true);
+      } else {
+        btn.disabled = false;
+        toast(res.message || "创建下载任务失败");
+      }
+    });
+
+    $("dlTaskList")?.addEventListener("click", async (e) => {
+      const btn = e.target?.closest?.("[data-dl-act]");
+      if (!btn) return;
+      const act = btn.dataset.dlAct;
+      const id = btn.dataset.dlId;
+      if (!id) return;
+      if (act === "cancel") {
+        await apiPost("/api/download/cancel", { id });
+        refreshDownloadsView(true);
+      } else if (act === "delete") {
+        await apiPost("/api/download/delete", { id });
+        refreshDownloadsView(true);
+      } else if (act === "file" || act === "folder") {
+        const res = await apiPost("/api/download/open", { id, action: act });
+        if (res.code !== 0) toast(res.message || "打开失败");
+      } else if (act === "retry") {
+        const old = dlTaskCache.find((t) => t.id === id);
+        if (!old) return;
+        await apiPost("/api/download/delete", { id });
+        await apiPost("/api/download/start", {
+          aid: old.aid,
+          cid: old.cid,
+          bvid: old.bvid,
+          ep_id: old.ep_id,
+          title: old.title,
+          cover: old.cover,
+          up_name: old.up_name,
+          qn: old.qn,
+          qn_label: old.qn_label,
+          mode: old.mode,
+        });
+        dlHadActive = true;
+        refreshDownloadsView(true);
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------
   // Bootstrap
   // ------------------------------------------------------------------
   async function boot() {
@@ -10643,9 +10980,11 @@
     initSelectionSearchBar();
     initEvents();
     initSettingsPage();
+    bindDownloadEvents();
     bindUpdateEvents();
     bindMessageEvents();
     await Promise.all([refreshStatus(), detectHardware4k120Codecs(), refreshGpuInfo()]);
+    refreshDownloadsView(false);
     pollPendingDeepLinks();
     refreshMsgUnread();
     setInterval(() => refreshMsgUnread(), 60000);

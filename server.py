@@ -28,6 +28,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from bili_api import BiliClient, WEB_UA, get_data_dir
+from download_manager import DownloadManager
 
 if getattr(sys, "frozen", False):
     BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
@@ -170,7 +171,7 @@ def trigger_self_restart() -> dict[str, Any]:
     threading.Thread(target=_do_restart, daemon=True).start()
     return {"code": 0, "message": "正在重启 BiliPC 以应用显卡硬件超分配置..."}
 
-APP_VERSION = "1.0.15"
+APP_VERSION = "1.0.16"
 GITHUB_REPO = "shennaiqile-stack/BiliPC"
 ALLOWED_UPDATE_HOSTS = (
     "github.com",
@@ -1735,6 +1736,16 @@ def is_allowed_media_url(url: str) -> bool:
         return False
 
 
+DOWNLOAD_MANAGER = DownloadManager(
+    root_dir=ROOT_DIR,
+    client=client,
+    media_http_get=lambda url, **kw: media_http_get(url, **kw),
+    sort_by_health=lambda urls: sort_by_health(urls),
+    mark_bad_host=lambda url, **kw: mark_bad_host(url, **kw),
+    web_ua=WEB_UA,
+)
+
+
 class BiliRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
@@ -2128,6 +2139,17 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             with STORY_TIMINGS_LOCK:
                 samples = list(STORY_TIMINGS)
             self._send_json({"code": 0, "data": samples})
+            return
+
+        if path == "/api/download/list":
+            self._send_json(DOWNLOAD_MANAGER.list_tasks())
+            return
+
+        if path == "/api/download/options":
+            aid = (qs.get("aid") or [""])[0]
+            cid = (qs.get("cid") or [""])[0]
+            ep_id = (qs.get("ep_id") or [""])[0]
+            self._send_json(DOWNLOAD_MANAGER.get_options(aid=aid, cid=cid, ep_id=ep_id))
             return
 
         if path == "/api/ping":
@@ -2587,6 +2609,34 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             with STORY_TIMINGS_LOCK:
                 STORY_TIMINGS.append(sample)
             self._send_json({"code": 0})
+            return
+
+        if path == "/api/download/start":
+            self._send_json(DOWNLOAD_MANAGER.start_download(body))
+            return
+
+        if path == "/api/download/cancel":
+            self._send_json(DOWNLOAD_MANAGER.cancel_task(str(body.get("id") or "")))
+            return
+
+        if path == "/api/download/delete":
+            self._send_json(DOWNLOAD_MANAGER.delete_task(str(body.get("id") or ""), bool(body.get("delete_file"))))
+            return
+
+        if path == "/api/download/clear":
+            self._send_json(DOWNLOAD_MANAGER.clear_finished())
+            return
+
+        if path == "/api/download/open":
+            self._send_json(DOWNLOAD_MANAGER.open_target(str(body.get("id") or ""), str(body.get("action") or "folder")))
+            return
+
+        if path == "/api/download/set_dir":
+            self._send_json(DOWNLOAD_MANAGER.set_download_dir(str(body.get("download_dir") or "")))
+            return
+
+        if path == "/api/download/choose_dir":
+            self._send_json(DOWNLOAD_MANAGER.choose_download_dir_dialog())
             return
 
         if path == "/api/dislike":

@@ -309,3 +309,62 @@ class IntegrationTests(unittest.TestCase):
             with server.open_external(urllib.request.Request(url), 2) as response:
                 self.assertEqual(json.load(response)["code"], 0)
             lookup.assert_called_once()
+
+    def test_download_options_dir_and_sanitization(self):
+        import download_manager as dm
+        self.assertEqual(dm.sanitize_filename('a/b:c*d?"e<f>g|h  '), "a b c d e f g h")
+        self.assertEqual(dm.sanitize_filename("CON"), "BiliPC_Video")
+        fake_play = {
+            "code": 0,
+            "data": {
+                "aid": "123", "cid": "456", "quality": 80, "mode": "dash", "mpd_key": "k1",
+                "available_qualities": [80, 64, 32],
+                "accept_quality": [80, 64, 32],
+                "accept_description": ["1080P 高清", "720P 高清", "480P 清晰"],
+            },
+        }
+        with patch.object(server.client, "get_play_url", return_value=fake_play):
+            status, _, body = self.request("/api/download/options?aid=123&cid=456")
+        self.assertEqual(status, 200)
+        data = json.loads(body)["data"]
+        self.assertEqual([o["qn"] for o in data["options"]], [80, 64, 32])
+        self.assertTrue(data["supports_audio_only"])
+
+        status2, _, body2 = self.request("/api/download/list")
+        self.assertEqual(status2, 200)
+        self.assertIn("tasks", json.loads(body2)["data"])
+
+    def test_mp4_muxer_combines_fmp4_with_mfra(self):
+        import struct
+        import mp4_muxer
+
+        def make_track_file(path: Path, timescale: int, tfdt_val: int, payload: bytes):
+            ftyp = mp4_muxer._make_box(b"ftyp", b"iso5" + struct.pack(">I", 512) + b"iso5mp41")
+            mvhd = mp4_muxer._make_box(b"mvhd", b"\x00" * 12 + struct.pack(">II", 1000, 10000) + b"\x00" * 76 + struct.pack(">I", 2))
+            tkhd = mp4_muxer._make_box(b"tkhd", b"\x00" * 12 + struct.pack(">I", 1) + b"\x00" * 68)
+            mdhd = mp4_muxer._make_box(b"mdhd", b"\x00" * 12 + struct.pack(">II", timescale, timescale * 10) + b"\x00" * 4)
+            mdia = mp4_muxer._make_box(b"mdia", mdhd)
+            trak = mp4_muxer._make_box(b"trak", tkhd + mdia)
+            trex = mp4_muxer._make_box(b"trex", struct.pack(">IIIIII", 0, 1, 1, 0, 0, 0))
+            mvex = mp4_muxer._make_box(b"mvex", trex)
+            moov = mp4_muxer._make_box(b"moov", mvhd + trak + mvex)
+            mfhd = mp4_muxer._make_box(b"mfhd", struct.pack(">II", 0, 1))
+            tfhd = mp4_muxer._make_box(b"tfhd", struct.pack(">II", 0, 1))
+            tfdt = mp4_muxer._make_box(b"tfdt", struct.pack(">II", 0, tfdt_val))
+            traf = mp4_muxer._make_box(b"traf", tfhd + tfdt)
+            moof = mp4_muxer._make_box(b"moof", mfhd + traf)
+            mdat = mp4_muxer._make_box(b"mdat", payload)
+            path.write_bytes(ftyp + moov + moof + mdat)
+
+        with tempfile.TemporaryDirectory() as folder:
+            vp = Path(folder) / "v.m4s"
+            ap = Path(folder) / "a.m4s"
+            out = Path(folder) / "out.mp4"
+            make_track_file(vp, 16000, 0, b"VIDEO_DATA")
+            make_track_file(ap, 48000, 0, b"AUDIO_DATA")
+            mp4_muxer.mux_fmp4_pure(vp, ap, out)
+            with open(out, "rb") as f:
+                boxes = [bt for bt, _, _, _ in mp4_muxer._iter_boxes_file(f, out.stat().st_size)]
+            self.assertEqual(boxes[:2], [b"ftyp", b"moov"])
+            self.assertEqual(boxes.count(b"moof"), 2)
+            self.assertEqual(boxes[-1], b"mfra")
