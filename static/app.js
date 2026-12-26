@@ -83,7 +83,7 @@
     prevView: "feed",
     loggedIn: false,
     user: null,
-    appVersion: "1.0.16",
+    appVersion: "1.0.17",
     imgOrigin: "",
     updateInfo: null,
     updatePollTimer: null,
@@ -1743,6 +1743,7 @@
     $("subBar").classList.add("hidden");
     $("animeFilterBar")?.classList.add("hidden");
     $("spaceBanner").classList.add("hidden");
+    $("spaceFavBar")?.classList.add("hidden");
     $("videoGrid")?.classList.remove("anime-poster-grid", "anime-timeline-grid");
     if (view !== "space") resetSpaceHeaderDock(false);
     if (!isStory) {
@@ -1753,6 +1754,7 @@
       pauseStoryVideo();
       syncUpscalerUI();
       syncSettingsPageUI();
+      refreshBlocklistSettingsUI();
       return;
     }
     if (isDownloads) {
@@ -1919,6 +1921,7 @@
       const card = document.createElement("article");
       card.className = "video-card";
       card.dataset.aid = item.aid;
+      if (item.up_id) card.dataset.upMid = String(item.up_id);
 
       const badgeHtml = item.is_vertical
         ? `<span class="thumb-badge">竖屏短视频</span>`
@@ -3016,12 +3019,19 @@
     state.spaceTab = "videos";
     state.spaceDynOffset = "";
     state.spaceDynHasMore = false;
+    state.spaceFavFolders = null;
+    state.spaceFavMediaId = "";
+    state.spaceFavFolderType = 0;
+    state.spaceFavPage = 1;
+    state.spaceFavHasMore = false;
+    $("spaceFavBar")?.classList.add("hidden");
 
     const bar = $("subBar");
     bar.classList.remove("hidden");
     bar.innerHTML = `
       <button class="sub-pill active" data-stab="videos">投稿视频 (${res.data.total || state.spaceVideoItems.length})</button>
       <button class="sub-pill" data-stab="dynamics">TA 的动态</button>
+      <button class="sub-pill" data-stab="favorites">TA 的收藏</button>
     `;
     bar.querySelectorAll(".sub-pill").forEach((btn) => {
       btn.onclick = () => {
@@ -3031,12 +3041,15 @@
         state.spaceTab = tab;
         bar.querySelectorAll(".sub-pill").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
+        $("spaceFavBar")?.classList.toggle("hidden", tab !== "favorites");
         if (tab === "videos") {
           $("loadMoreWrap").classList.toggle("hidden", !state.spaceVideoHasMore);
           $("loadMoreBtn").textContent = "加载更多投稿";
           renderCards(state.spaceVideoItems, false);
-        } else {
+        } else if (tab === "dynamics") {
           loadSpaceDynamics(true);
+        } else if (tab === "favorites") {
+          loadSpaceFavorites();
         }
         $("gridView").scrollTop = 0;
         spaceLastScrollTop = 0;
@@ -3083,6 +3096,93 @@
     state.spaceVideoHasMore = Boolean(res.data.has_more) && !stuck;
     $("loadMoreWrap").classList.toggle("hidden", !state.spaceVideoHasMore);
     $("loadMoreBtn").textContent = "加载更多投稿";
+  }
+
+  async function loadSpaceFavorites() {
+    if (!state.spaceMid) return;
+    const favBar = $("spaceFavBar");
+    const finish = startGridRequest();
+    $("loadMoreWrap").classList.add("hidden");
+    $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">正在加载 TA 的公开收藏夹...</div>`;
+
+    let folders = state.spaceFavFolders;
+    if (!Array.isArray(folders)) {
+      const res = await apiGet(`/api/fav/folders?up_mid=${encodeURIComponent(state.spaceMid)}`);
+      if (!finish() || state.view !== "space" || state.spaceTab !== "favorites") return;
+      if (res.code !== 0) {
+        if (favBar) favBar.classList.add("hidden");
+        $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">${escapeHtml(res.message || "该 UP 主未公开收藏夹")}</div>`;
+        return;
+      }
+      folders = (res.data?.folders || []).filter((f) => !f.is_private || String(state.spaceMid) === String(state.user?.mid || ""));
+      state.spaceFavFolders = folders;
+    } else if (!finish()) {
+      return;
+    }
+
+    if (!folders.length) {
+      if (favBar) favBar.classList.add("hidden");
+      $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">该 UP 主未公开收藏夹（或暂无公开收藏）</div>`;
+      return;
+    }
+
+    if (!state.spaceFavMediaId || !folders.some((f) => String(f.id) === String(state.spaceFavMediaId))) {
+      state.spaceFavMediaId = String(folders[0].id);
+      state.spaceFavFolderType = Number(folders[0].folder_type || 0);
+    }
+
+    if (favBar) {
+      favBar.innerHTML = folders
+        .map((f) => {
+          const isAct = String(f.id) === String(state.spaceFavMediaId) && Number(f.folder_type || 0) === Number(state.spaceFavFolderType || 0);
+          const kindBadge = f.kind === "season"
+            ? `<span class="space-fav-kind">合集</span>`
+            : (f.kind === "collected" ? `<span class="space-fav-kind">订阅</span>` : "");
+          return `<button type="button" class="space-fav-pill ${isAct ? "active" : ""}" data-fid="${f.id}" data-ftype="${Number(f.folder_type || 0)}">${kindBadge}<span>${escapeHtml(f.title)}</span><span>(${Number(f.media_count || 0)})</span></button>`;
+        })
+        .join("");
+      favBar.classList.remove("hidden");
+      favBar.querySelectorAll(".space-fav-pill").forEach((btn) => {
+        btn.onclick = () => {
+          state.spaceFavMediaId = btn.dataset.fid;
+          state.spaceFavFolderType = Number(btn.dataset.ftype || 0);
+          favBar.querySelectorAll(".space-fav-pill").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          loadSpaceFavVideos(true);
+        };
+      });
+    }
+    loadSpaceFavVideos(true);
+  }
+
+  async function loadSpaceFavVideos(reset = false) {
+    if (!state.spaceFavMediaId) return;
+    if (!reset && (activeGridRequest || !state.spaceFavHasMore)) return;
+    const finish = startGridRequest();
+    if (reset) {
+      state.spaceFavPage = 1;
+      $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">正在加载收藏夹内容...</div>`;
+    } else {
+      $("loadMoreBtn").textContent = "加载中...";
+    }
+    const res = await apiGet(
+      `/api/fav/list?media_id=${encodeURIComponent(state.spaceFavMediaId)}&pn=${state.spaceFavPage}&folder_type=${state.spaceFavFolderType || 0}`
+    );
+    if (!finish() || state.view !== "space" || state.spaceTab !== "favorites") return;
+    if (res.code !== 0) {
+      showGridError(res.message || "该收藏夹未公开或加载失败", reset);
+      return;
+    }
+    const items = res.data?.items || [];
+    state.spaceFavHasMore = Boolean(res.data?.has_more);
+    $("loadMoreWrap").classList.toggle("hidden", !state.spaceFavHasMore);
+    $("loadMoreBtn").textContent = "加载更多收藏";
+    if (reset && !items.length) {
+      $("videoGrid").innerHTML = `<div class="empty-tip" style="grid-column:1/-1;">该收藏夹暂无公开视频</div>`;
+    } else {
+      renderCards(items, !reset);
+    }
+    state.spaceFavPage += 1;
   }
 
   function renderDynBodyHtml(d) {
@@ -3283,6 +3383,23 @@
     };
     pop.appendChild(shareCardBtn);
 
+    const dlCardBtn = document.createElement("button");
+    dlCardBtn.className = "popover-item";
+    dlCardBtn.textContent = "⬇ 下载视频";
+    dlCardBtn.onclick = () => {
+      hidePopover();
+      openDownloadModal({
+        aid: item.aid,
+        cid: item.cid || "",
+        bvid: item.bvid || "",
+        ep_id: "",
+        title: item.title || "视频",
+        cover: item.cover || "",
+        up_name: item.up_name || "UP主",
+      });
+    };
+    pop.appendChild(dlCardBtn);
+
     const openStoryBtn = document.createElement("button");
     openStoryBtn.className = "popover-item";
     openStoryBtn.textContent = "📱 在短视频模式打开";
@@ -3319,42 +3436,279 @@
     const reasons = item.dislike_reasons && item.dislike_reasons.length
       ? item.dislike_reasons
       : [
-          { id: 1, name: "不感兴趣", toast: "将减少类似内容推荐" },
-          { id: 4, name: `不看 UP主: ${item.up_name || "此作者"}`, toast: "将减少该 UP 主推荐" },
+          { id: 1, name: "不感兴趣（屏蔽此视频）", toast: "已屏蔽该视频，将减少类似推荐" },
+          ...(item.up_id ? [{ id: 4, name: `屏蔽 UP 主: ${item.up_name || "此作者"}`, toast: `已屏蔽 UP 主 ${item.up_name || ""}` }] : []),
         ];
 
     const title = document.createElement("div");
     title.className = "popover-title";
-    title.textContent = "减少此类推荐";
+    title.textContent = "屏蔽 / 不感兴趣";
     pop.appendChild(title);
 
     for (const r of reasons) {
       const btn = document.createElement("button");
       btn.className = "popover-item";
-      btn.textContent = `👎 ${r.name}`;
+      const isUpBlock = Number(r.id) === 4 && Boolean(item.up_id);
+      btn.textContent = isUpBlock ? `🚫 ${r.name}` : `👎 ${r.name}`;
       btn.onclick = async () => {
         hidePopover();
-        cardEl.classList.add("removing");
-        setTimeout(() => cardEl.remove(), 240);
-        const res = await apiPost("/api/dislike", {
-          goto: item.goto || "av",
-          id: item.aid,
-          reason_id: r.id || 1,
-          mid: item.up_id || 0,
-          rid: item.tid || 0,
-        });
-        toast(res.code === 0 ? (r.toast || "将减少类似内容推荐") : "已隐藏该视频");
+        if (cardEl) {
+          cardEl.classList.add("removing");
+          setTimeout(() => cardEl.remove(), 220);
+        }
+        if (isUpBlock) {
+          removeCardsByUpMid(item.up_id);
+          await apiPost("/api/blocklist/add", {
+            type: "up",
+            mid: String(item.up_id),
+            name: item.up_name || "",
+            aid: item.aid,
+            goto: item.goto || "av",
+            reason_id: 4,
+            rid: item.tid || 0,
+          });
+          toast(r.toast || `已屏蔽 UP 主「${item.up_name || item.up_id}」`);
+        } else {
+          await apiPost("/api/blocklist/add", {
+            type: "video",
+            aid: item.aid,
+            title: item.title || "",
+            up_name: item.up_name || "",
+            goto: item.goto || "av",
+            reason_id: r.id || 1,
+            mid: item.up_id || 0,
+            rid: item.tid || 0,
+          });
+          toast(r.toast || "已标记不感兴趣并屏蔽此视频");
+        }
       };
       pop.appendChild(btn);
     }
 
+    if (item.up_id && !reasons.some((r) => Number(r.id) === 4)) {
+      const blkUpBtn = document.createElement("button");
+      blkUpBtn.className = "popover-item";
+      blkUpBtn.textContent = `🚫 屏蔽 UP 主: ${item.up_name || "此作者"}`;
+      blkUpBtn.onclick = async () => {
+        hidePopover();
+        removeCardsByUpMid(item.up_id);
+        await apiPost("/api/blocklist/add", {
+          type: "up",
+          mid: String(item.up_id),
+          name: item.up_name || "",
+          aid: item.aid,
+          goto: item.goto || "av",
+          reason_id: 4,
+        });
+        toast(`已屏蔽 UP 主「${item.up_name || item.up_id}」，可在设置中管理`);
+      };
+      pop.appendChild(blkUpBtn);
+    }
+
+    if (item.tname) {
+      const blkZoneBtn = document.createElement("button");
+      blkZoneBtn.className = "popover-item";
+      blkZoneBtn.textContent = `🏷️ 屏蔽分区: ${item.tname}`;
+      blkZoneBtn.onclick = async () => {
+        hidePopover();
+        if (cardEl) {
+          cardEl.classList.add("removing");
+          setTimeout(() => cardEl.remove(), 220);
+        }
+        await apiPost("/api/blocklist/add", { type: "tag", tag: item.tname });
+        toast(`已屏蔽标签/分区「${item.tname}」，可在设置中管理`);
+      };
+      pop.appendChild(blkZoneBtn);
+    }
+
     const rect = anchorEl.getBoundingClientRect();
     pop.classList.remove("hidden");
-    const popW = 240;
+    const popW = 248;
     const left = Math.min(window.innerWidth - popW - 12, Math.max(12, rect.right - popW));
-    const top = Math.min(window.innerHeight - pop.offsetHeight - 12, rect.bottom + 6);
+    const top = Math.min(window.innerHeight - pop.offsetHeight - 12, Math.max(12, rect.bottom + 6));
     pop.style.left = `${left}px`;
     pop.style.top = `${top}px`;
+  }
+
+  function removeCardsByUpMid(mid) {
+    const target = String(mid || "");
+    if (!target) return;
+    document.querySelectorAll(`.video-card[data-up-mid="${CSS.escape(target)}"]`).forEach((el) => {
+      el.classList.add("removing");
+      setTimeout(() => el.remove(), 220);
+    });
+    if (Array.isArray(state.feedCache) && state.feedCache.length) {
+      state.feedCache = state.feedCache.filter((it) => String(it.up_id || "") !== target);
+    }
+  }
+
+  function showBlockActionPopover(anchorEl, opts) {
+    const pop = $("dislikePopover");
+    pop.innerHTML = "";
+    const titleEl = document.createElement("div");
+    titleEl.className = "popover-title";
+    titleEl.textContent = "不感兴趣 / 屏蔽内容";
+    pop.appendChild(titleEl);
+
+    const addItem = (label, onClick) => {
+      const btn = document.createElement("button");
+      btn.className = "popover-item";
+      btn.textContent = label;
+      btn.onclick = async () => {
+        hidePopover();
+        await onClick();
+      };
+      pop.appendChild(btn);
+    };
+
+    if (opts.aid) {
+      addItem("👎 不感兴趣（屏蔽此视频）", async () => {
+        await apiPost("/api/blocklist/add", {
+          type: "video",
+          aid: String(opts.aid),
+          title: opts.title || "",
+          up_name: opts.upName || "",
+          goto: opts.goto || "av",
+          mid: opts.upMid || 0,
+          reason_id: 1,
+        });
+        toast("已屏蔽此视频，后续不再推荐");
+        if (typeof opts.onBlockedVideo === "function") opts.onBlockedVideo();
+      });
+    }
+
+    if (opts.upMid) {
+      addItem(`🚫 屏蔽 UP 主: ${opts.upName || opts.upMid}`, async () => {
+        removeCardsByUpMid(opts.upMid);
+        await apiPost("/api/blocklist/add", {
+          type: "up",
+          mid: String(opts.upMid),
+          name: opts.upName || "",
+          aid: String(opts.aid || ""),
+          goto: opts.goto || "av",
+          reason_id: 4,
+        });
+        toast(`已屏蔽 UP 主「${opts.upName || opts.upMid}」，可在设置中解除`);
+        if (typeof opts.onBlockedUp === "function") opts.onBlockedUp(String(opts.upMid));
+      });
+    }
+
+    const tags = (opts.tags || []).slice(0, 4);
+    if (tags.length) {
+      const tHead = document.createElement("div");
+      tHead.className = "popover-title";
+      tHead.textContent = "屏蔽此视频标签";
+      pop.appendChild(tHead);
+      for (const tg of tags) {
+        const name = typeof tg === "string" ? tg : tg.tag_name;
+        if (!name) continue;
+        addItem(`🏷️ 屏蔽标签: #${name}`, async () => {
+          await apiPost("/api/blocklist/add", { type: "tag", tag: name });
+          toast(`已屏蔽标签「#${name}」，可在设置中管理`);
+          if (typeof opts.onBlockedTag === "function") opts.onBlockedTag(name);
+        });
+      }
+    }
+
+    const rect = anchorEl.getBoundingClientRect();
+    pop.classList.remove("hidden");
+    const popW = 248;
+    const left = Math.min(window.innerWidth - popW - 12, Math.max(12, rect.right - popW));
+    const preferTop = rect.bottom + pop.offsetHeight + 12 <= window.innerHeight
+      ? rect.bottom + 6
+      : Math.max(12, rect.top - pop.offsetHeight - 8);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${preferTop}px`;
+  }
+
+  function searchByVideoTag(tagName) {
+    const kw = String(tagName || "").trim();
+    if (!kw) return;
+    if (state.playerOpen) closePlayer();
+    state.searchKeyword = kw;
+    const inp = $("searchInput");
+    if (inp) inp.value = kw;
+    switchView("search");
+  }
+
+  function renderPlayerTags(tags, tname = "") {
+    const bar = $("playerTagsBar");
+    if (!bar) return;
+    state.playerTags = Array.isArray(tags) ? tags : [];
+    const list = [];
+    if (tname) list.push({ name: tname, isZone: true });
+    const seen = new Set(tname ? [tname] : []);
+    for (const t of state.playerTags) {
+      const n = String(t?.tag_name || t || "").trim();
+      if (!n || seen.has(n)) continue;
+      seen.add(n);
+      list.push({ name: n, isZone: false });
+    }
+    if (!list.length) {
+      bar.innerHTML = "";
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.innerHTML = "";
+    for (const item of list) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `video-tag-chip${item.isZone ? " zone-chip" : ""}`;
+      btn.textContent = item.isZone ? item.name : `# ${item.name}`;
+      btn.title = `左键搜索「${item.name}」 · 右键屏蔽该标签`;
+      btn.addEventListener("click", () => searchByVideoTag(item.name));
+      btn.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        showBlockActionPopover(btn, { tags: [item.name] });
+      });
+      bar.appendChild(btn);
+    }
+    bar.classList.remove("hidden");
+  }
+
+  const storyTagsCache = new Map();
+  async function loadStoryVideoTags(aid, playSeq) {
+    const box = $("storyTags");
+    if (!box) return;
+    box.innerHTML = "";
+    box.classList.add("hidden");
+    state.storyTags = [];
+    if (!aid) return;
+    let tags = storyTagsCache.get(String(aid));
+    if (!tags) {
+      const res = await apiGet(`/api/video/tags?aid=${encodeURIComponent(aid)}`);
+      if (playSeq !== storyPlaySeq || state.view !== "story" || String(state.storyList[state.storyIndex]?.aid || "") !== String(aid)) return;
+      tags = (res.code === 0 && Array.isArray(res.data?.tags)) ? res.data.tags : [];
+      if (tags.length) storyTagsCache.set(String(aid), tags);
+    }
+    if (playSeq !== storyPlaySeq || state.view !== "story") return;
+    state.storyTags = tags;
+    if (!tags.length) return;
+    box.innerHTML = "";
+    for (const t of tags.slice(0, 5)) {
+      const name = String(t.tag_name || "").trim();
+      if (!name) continue;
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "dy-tag-chip";
+      chip.textContent = `#${name}`;
+      chip.title = `搜索 #${name} · 右键屏蔽`;
+      chip.addEventListener("click", (e) => {
+        e.stopPropagation();
+        searchByVideoTag(name);
+      });
+      chip.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        showBlockActionPopover(chip, {
+          tags: [name],
+          onBlockedTag: () => stepStory(1),
+        });
+      });
+      box.appendChild(chip);
+    }
+    box.classList.remove("hidden");
   }
 
   // ------------------------------------------------------------------
@@ -3458,6 +3812,11 @@
     if (!fullUrl) return;
     currentViewerImgUrl = fullUrl;
     $("imageViewerImg").src = fullUrl;
+    const copyBtn = $("copyViewerImgBtn");
+    if (copyBtn) {
+      const lower = decodeURIComponent(fullUrl).toLowerCase();
+      copyBtn.textContent = lower.includes(".gif") ? "复制动图 (GIF)" : "复制图片";
+    }
     $("imageViewerModal").classList.remove("hidden");
   }
 
@@ -3518,11 +3877,30 @@
 
   async function copyViewerImageToClipboard() {
     const img = $("imageViewerImg");
-    if (!img || !img.complete || !img.naturalWidth) {
+    const url = currentViewerImgUrl || img?.src || "";
+    if (!url) {
       toast("图片正在加载中，请稍候再试");
       return;
     }
+    const btn = $("copyViewerImgBtn");
+    const oldText = btn ? btn.textContent : "复制图片";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "复制中...";
+    }
     try {
+      // Use native Windows clipboard backend first so animated GIFs & animated WebPs stay animated when pasted into QQ/WeChat/browsers!
+      const res = await apiPost("/api/image/copy", { url });
+      if (res.code === 0 && res.data) {
+        if (res.data.is_animated) {
+          toast("GIF 动图已复制，可在 QQ / 微信 / 浏览器直接 Ctrl+V 发送");
+        } else {
+          toast("图片已复制到剪贴板，可直接 Ctrl+V 粘贴");
+        }
+        return;
+      }
+      // Fallback to browser Clipboard API for static PNG if native clipboard is unavailable
+      if (!img || !img.complete || !img.naturalWidth) throw new Error(res.message || "not ready");
       const canvas = document.createElement("canvas");
       canvas.width = img.naturalWidth;
       canvas.height = img.naturalHeight;
@@ -3534,6 +3912,11 @@
       toast("图片已复制到剪贴板，可直接 Ctrl+V 粘贴");
     } catch {
       toast("复制图片失败，可点击「保存图片」下载");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = oldText;
+      }
     }
   }
 
@@ -4494,6 +4877,10 @@
 
     // Trigger automatic music recognition (Bilibili official BGM -> Shazam acoustic fingerprint)
     initStoryMusicForItem(item, entry, mySeq);
+    // Load video tags asynchronously without blocking playback startup
+    setTimeout(() => {
+      if (mySeq === storyPlaySeq && state.view === "story") loadStoryVideoTags(item.aid, mySeq);
+    }, 450);
 
     startHistoryHeartbeat(() => {
       const cur = state.storyList[state.storyIndex];
@@ -5369,6 +5756,120 @@
     return { label, full };
   }
 
+  const commentTransCache = new Map();
+
+  function looksForeignComment(text) {
+    const cleaned = String(text || "")
+      .replace(/\[[^\[\]\n]{1,28}\]/g, " ")
+      .replace(/https?:\/\/\S+/g, " ")
+      .replace(/\bBV[0-9A-Za-z]{10}\b/gi, " ")
+      .replace(/\bav\d+\b/gi, " ")
+      .replace(/@[^\s:：,，]+/g, " ")
+      .trim();
+    if (!cleaned) return false;
+    // Kana, Hangul, Cyrillic, Arabic, Thai, Greek, etc.
+    if (/[\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff\u0e00-\u0e7f\u0370-\u03ff]/.test(cleaned)) {
+      return true;
+    }
+    const cjkCount = (cleaned.match(/[\u4e00-\u9fff]/g) || []).length;
+    const latinWords = cleaned.match(/[A-Za-z]{2,}/g) || [];
+    const latinChars = latinWords.join("").length;
+    return latinChars >= 6 && latinChars > cjkCount * 1.5;
+  }
+
+  async function translateCommentElement(btn, rawMessage, textContainer) {
+    if (!btn || !textContainer) return;
+    const existing = textContainer.parentElement?.querySelector(":scope > .comment-trans-box");
+    if (existing) {
+      const hidden = existing.classList.toggle("hidden");
+      btn.textContent = hidden ? "译 翻译" : "收起译文";
+      return;
+    }
+    const text = String(rawMessage || "").trim();
+    if (!text) return;
+    const isForeign = looksForeignComment(text);
+    const target = isForeign ? "zh-CN" : "en";
+    const key = `${target}::${text}`;
+
+    const showBox = (translated) => {
+      const box = document.createElement("div");
+      box.className = "comment-trans-box";
+      box.innerHTML = `<span class="comment-trans-label">${target === "zh-CN" ? "译文" : "EN"}</span>${escapeHtml(translated)}`;
+      textContainer.insertAdjacentElement("afterend", box);
+      btn.textContent = "收起译文";
+    };
+
+    if (commentTransCache.has(key)) {
+      showBox(commentTransCache.get(key));
+      return;
+    }
+
+    const oldTxt = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "翻译中...";
+    try {
+      const res = await apiPost("/api/translate", { text, target });
+      if (res.code === 0 && res.data?.translated) {
+        commentTransCache.set(key, res.data.translated);
+        showBox(res.data.translated);
+      } else {
+        btn.textContent = oldTxt;
+        toast(res.message || "翻译失败，请稍后重试");
+      }
+    } catch {
+      btn.textContent = oldTxt;
+      toast("翻译请求失败");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function translateAllForeignIn(containerEl, triggerBtn) {
+    if (!containerEl) return;
+    const btns = Array.from(containerEl.querySelectorAll(".comment-translate-btn.is-foreign")).filter((b) => {
+      const body = b.closest(".comment-body, .sub-reply-body");
+      return body && !body.querySelector(":scope > .comment-trans-box");
+    });
+    if (!btns.length) {
+      toast("当前评论区暂无未翻译的外语评论");
+      return;
+    }
+    const batch = btns.slice(0, 20);
+    const texts = batch.map((b) => b.dataset.rawMsg || "");
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.querySelector("span").textContent = "翻译中...";
+    }
+    try {
+      const res = await apiPost("/api/translate", { texts, target: "zh-CN" });
+      if (res.code === 0 && Array.isArray(res.data?.items)) {
+        let okCount = 0;
+        res.data.items.forEach((it, idx) => {
+          const b = batch[idx];
+          if (!it?.ok || !it.translated || !b) return;
+          const body = b.closest(".comment-body, .sub-reply-body");
+          const txtEl = body?.querySelector(":scope > .comment-text, :scope > .sub-reply-text");
+          if (!txtEl || body.querySelector(":scope > .comment-trans-box")) return;
+          commentTransCache.set(`zh-CN::${texts[idx]}`, it.translated);
+          const box = document.createElement("div");
+          box.className = "comment-trans-box";
+          box.innerHTML = `<span class="comment-trans-label">译文</span>${escapeHtml(it.translated)}`;
+          txtEl.insertAdjacentElement("afterend", box);
+          b.textContent = "收起译文";
+          okCount += 1;
+        });
+        toast(okCount > 0 ? `已翻译 ${okCount} 条外语评论` : "未获得有效译文");
+      } else {
+        toast(res.message || "批量翻译失败");
+      }
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.querySelector("span").textContent = "翻译外语";
+      }
+    }
+  }
+
   function renderCommentsInto(container, replies, aid = "", scope = "main", upMid = "") {
     if (!replies || replies.length === 0) {
       container.innerHTML = `<div class="empty-tip">暂无热门评论</div>`;
@@ -5409,6 +5910,7 @@
         const likeTxt = Number(sr.like || 0) > 0 ? `<span class="sub-reply-like">赞 ${fmtNum(sr.like)}</span>` : "";
         const upTag = isUp(sr.mid) ? `<span class="comment-up-tag">UP</span>` : "";
         const srMedalHtml = renderMedalHtml(sr.medal);
+        const srForeign = looksForeignComment(sr.message);
         return `
           ${avHtml}
           <div class="sub-reply-body">
@@ -5423,6 +5925,7 @@
               ${sr.location ? `<span class="comment-loc">${escapeHtml(sr.location)}</span>` : ""}
               ${likeTxt}
               ${sr.rpid ? `<button class="comment-reply-btn sub-reply-trigger">回复</button>` : ""}
+              <button type="button" class="comment-translate-btn${srForeign ? " is-foreign" : ""}" data-raw-msg="${escapeHtml(sr.message || "")}" title="${srForeign ? "翻译成中文" : "翻译此条回复"}">译 翻译</button>
             </div>
           </div>
         `;
@@ -5439,7 +5942,11 @@
       const picsHtml =
         r.pictures && r.pictures.length
           ? `<div class="comment-pics">${r.pictures
-              .map((p) => `<img src="${proxyImg(p, "@240w_240h_1c.webp")}" data-full="${proxyImg(p)}" loading="lazy" alt="" />`)
+              .map((p) => {
+                const isGif = String(p || "").toLowerCase().split("?", 1)[0].endsWith(".gif");
+                const thumb = isGif ? proxyImg(p) : proxyImg(p, "@240w_240h_1c.webp");
+                return `<img src="${thumb}" data-full="${proxyImg(p)}" loading="lazy" alt="" />`;
+              })
               .join("")}</div>`
           : "";
 
@@ -5450,6 +5957,7 @@
       const rootUpTag = isUp(r.mid) ? `<span class="comment-up-tag">UP</span>` : "";
       const rootMedalHtml = renderMedalHtml(r.medal);
       const rootCardBgHtml = renderCardBgHtml(r.cardbg);
+      const rootForeign = looksForeignComment(r.message);
 
       itemEl.innerHTML = `
         ${rootCardBgHtml}
@@ -5469,6 +5977,7 @@
             ${r.location ? `<span class="comment-loc">${escapeHtml(r.location)}</span>` : ""}
             <span>赞 ${fmtNum(r.like)}</span>
             ${r.rpid ? `<button class="comment-reply-btn root-reply-trigger">回复</button>` : ""}
+            <button type="button" class="comment-translate-btn${rootForeign ? " is-foreign" : ""}" data-raw-msg="${escapeHtml(r.message || "")}" title="${rootForeign ? "翻译成中文" : "翻译此条评论"}">译 翻译</button>
           </div>
           <div class="sub-replies ${subs.length || needExpand ? "" : "hidden"}">
             <div class="sub-replies-list">${subHtml}</div>
@@ -5476,6 +5985,20 @@
           </div>
         </div>
       `;
+
+      const bindTranslateButtons = (rootNode) => {
+        rootNode.querySelectorAll(".comment-translate-btn").forEach((tBtn) => {
+          if (tBtn.dataset.boundTrans) return;
+          tBtn.dataset.boundTrans = "1";
+          tBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const body = tBtn.closest(".comment-body, .sub-reply-body");
+            const txtEl = body?.querySelector(":scope > .comment-text, :scope > .sub-reply-text");
+            translateCommentElement(tBtn, tBtn.dataset.rawMsg || "", txtEl);
+          });
+        });
+      };
+      bindTranslateButtons(itemEl);
 
       itemEl.querySelectorAll("[data-mid]").forEach((uEl) => {
         const midVal = uEl.dataset.mid;
@@ -5538,6 +6061,7 @@
                 uname: sr.uname,
               });
             });
+            bindTranslateButtons(row);
             listBox.appendChild(row);
           }
           pn += 1;
@@ -5681,6 +6205,7 @@
     $("playerLoading").classList.remove("hidden");
     $("playerTitle").textContent = "加载视频信息中...";
     $("playerDesc").textContent = "";
+    renderPlayerTags([], "");
     $("mainDanmakuCount").textContent = "加载弹幕...";
     $("playerCommentsPanel").innerHTML = `<div class="empty-tip">加载评论中...</div>`;
     $("playerRelatedPanel").innerHTML = `<div class="empty-tip">加载相关推荐...</div>`;
@@ -5754,6 +6279,7 @@
     const isLongDesc = descText.length > 90 || descText.split("\n").length > 2;
     descToggle.classList.toggle("hidden", !isLongDesc);
     descToggle.textContent = "展开简介";
+    renderPlayerTags(d.tags || [], d.tname || "");
 
     const partsEl = $("playerParts");
     if (d.pages && d.pages.length > 1) {
@@ -5908,6 +6434,7 @@
     const isLongDesc = descText.length > 90 || descText.split("\n").length > 2;
     descToggle.classList.toggle("hidden", !isLongDesc);
     descToggle.textContent = "展开简介";
+    renderPlayerTags(d.styles || d.tags || [], d.season_type_name || d.tname || "");
 
     const eps = d.episodes || [];
     setPlayerRelatedTabLabel(`选集 (${eps.length})`);
@@ -6829,6 +7356,7 @@
       else if (state.view === "search") loadSearch(false);
       else if (state.view === "space" && state.spaceTab === "videos") loadMoreSpaceVideos();
       else if (state.view === "space" && state.spaceTab === "dynamics") loadSpaceDynamics(false);
+      else if (state.view === "space" && state.spaceTab === "favorites") loadSpaceFavVideos(false);
     });
 
     $("gridView").addEventListener("scroll", () => {
@@ -6861,6 +7389,7 @@
         else if (state.view === "search") loadSearch(false);
         else if (state.view === "space" && state.spaceTab === "videos") loadMoreSpaceVideos();
         else if (state.view === "space" && state.spaceTab === "dynamics") loadSpaceDynamics(false);
+        else if (state.view === "space" && state.spaceTab === "favorites") loadSpaceFavVideos(false);
       }
     }, { passive: true });
 
@@ -8470,17 +8999,49 @@
       openPlayer(item.aid, "", item.cid, true);
     });
 
-    $("storyDislikeBtn").addEventListener("click", async () => {
+    $("storyDislikeBtn").addEventListener("click", (e) => {
+      e.stopPropagation();
       const item = state.storyList[state.storyIndex];
       if (!item) return;
-      await apiPost("/api/dislike", {
+      showBlockActionPopover(e.currentTarget, {
+        aid: item.aid,
+        title: item.title || "",
+        upMid: item.owner?.mid || 0,
+        upName: item.owner?.name || "",
         goto: item.goto || "vertical_av",
-        id: item.aid,
-        reason_id: 1,
-        mid: item.owner?.mid || 0,
+        tags: state.storyTags || [],
+        onBlockedVideo: () => stepStory(1),
+        onBlockedUp: (blockedMid) => {
+          // Strip remaining queued stories from the blocked UP immediately
+          state.storyList = state.storyList.filter((it, idx) => idx <= state.storyIndex || String(it.owner?.mid || "") !== String(blockedMid));
+          stepStory(1);
+        },
+        onBlockedTag: () => stepStory(1),
       });
-      toast("已减少类似推荐");
-      stepStory(1);
+    });
+
+    $("playerDislikeBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!state.playerAid) return;
+      showBlockActionPopover(e.currentTarget, {
+        aid: state.playerAid,
+        title: state.playerTitle || "",
+        upMid: state.playerUpMid || "",
+        upName: state.playerUpName || "",
+        goto: "av",
+        tags: state.playerTags || [],
+        onBlockedVideo: () => {
+          const card = document.querySelector(`.video-card[data-aid="${CSS.escape(String(state.playerAid))}"]`);
+          if (card) card.remove();
+        },
+      });
+    });
+
+    $("mainTranslateAllBtn")?.addEventListener("click", () => {
+      translateAllForeignIn($("playerCommentsPanel"), $("mainTranslateAllBtn"));
+    });
+    $("storyTranslateAllBtn")?.addEventListener("click", () => {
+      translateAllForeignIn($("storyCommentList"), $("storyTranslateAllBtn"));
     });
 
     $("storyCommentForm").addEventListener("submit", async (e) => {
@@ -8532,13 +9093,13 @@
     });
 
     document.addEventListener("click", (e) => {
-      const picImg = e.target.closest(".comment-pics img, .dyn-imgs img");
+      const picImg = e.target.closest(".comment-pics img, .dyn-imgs img, .comment-emote.large");
       if (picImg) {
         e.stopPropagation();
         openImageViewer(picImg.dataset.full || picImg.src);
         return;
       }
-      if (!e.target.closest("#dislikePopover") && !e.target.closest(".more-btn")) {
+      if (!e.target.closest("#dislikePopover") && !e.target.closest(".more-btn") && !e.target.closest("#playerDislikeBtn") && !e.target.closest("#storyDislikeBtn")) {
         hidePopover();
       }
       if (
@@ -10241,7 +10802,7 @@
     $("setPhoneTopmostSwitch")?.classList.toggle("on", Boolean(state.phoneTopmost));
 
     const verDesc = $("setVersionDesc");
-    if (verDesc) verDesc.textContent = `当前版本 v${state.appVersion || "1.0.16"}`;
+    if (verDesc) verDesc.textContent = `当前版本 v${state.appVersion || "1.0.17"}`;
     const histDesc = $("setSearchHistDesc");
     if (histDesc) {
       try {
@@ -10644,6 +11205,101 @@
     });
 
     syncSettingsPageUI();
+    initBlocklistSettings();
+  }
+
+  async function refreshBlocklistSettingsUI() {
+    const res = await apiGet("/api/blocklist");
+    if (res.code !== 0 || !res.data) return;
+    renderBlocklistSettings(res.data);
+  }
+
+  function renderBlocklistSettings(data) {
+    const ups = data.ups || [];
+    const tags = data.tags || [];
+    const videos = data.videos || [];
+    const sumEl = $("setBlockSummary");
+    if (sumEl) {
+      sumEl.textContent = `已屏蔽 ${ups.length} 位 UP 主 · ${tags.length} 个标签/关键词 · ${videos.length} 条视频`;
+    }
+    const box = $("setBlocklistGroups");
+    if (!box) return;
+    if (!ups.length && !tags.length && !videos.length) {
+      box.innerHTML = `<div class="empty-tip" style="padding: 10px 0;">暂无屏蔽记录，可在首页卡片、播放器或短视频中点击「不感兴趣 / 屏蔽」</div>`;
+      return;
+    }
+    const sections = [];
+    if (ups.length) {
+      sections.push(`
+        <div>
+          <div class="blocklist-group-title">已屏蔽 UP 主 (${ups.length})</div>
+          <div class="blocklist-chips">
+            ${ups.map((u) => `<span class="blocklist-chip"><span class="blocklist-chip-text" title="${escapeHtml(u.name)}">UP: ${escapeHtml(u.name || u.mid)}</span><button type="button" class="blocklist-chip-rm" data-blk-type="up" data-blk-id="${escapeHtml(u.mid)}" title="解除屏蔽">×</button></span>`).join("")}
+          </div>
+        </div>`);
+    }
+    if (tags.length) {
+      sections.push(`
+        <div>
+          <div class="blocklist-group-title">已屏蔽标签 / 关键词 (${tags.length})</div>
+          <div class="blocklist-chips">
+            ${tags.map((t) => `<span class="blocklist-chip"><span class="blocklist-chip-text" title="${escapeHtml(t.tag)}">#${escapeHtml(t.tag)}</span><button type="button" class="blocklist-chip-rm" data-blk-type="tag" data-blk-id="${escapeHtml(t.tag)}" title="解除屏蔽">×</button></span>`).join("")}
+          </div>
+        </div>`);
+    }
+    if (videos.length) {
+      sections.push(`
+        <div>
+          <div class="blocklist-group-title">已屏蔽视频 (${videos.length})</div>
+          <div class="blocklist-chips">
+            ${videos.slice(0, 30).map((v) => `<span class="blocklist-chip"><span class="blocklist-chip-text" title="${escapeHtml(v.title || v.aid)}">${escapeHtml(v.title || `av${v.aid}`)}</span><button type="button" class="blocklist-chip-rm" data-blk-type="video" data-blk-id="${escapeHtml(v.aid)}" title="解除屏蔽">×</button></span>`).join("")}
+          </div>
+        </div>`);
+    }
+    box.innerHTML = sections.join("");
+  }
+
+  function initBlocklistSettings() {
+    const inp = $("setBlockTagInput");
+    const addTag = async () => {
+      const kw = (inp?.value || "").trim();
+      if (!kw) return;
+      const res = await apiPost("/api/blocklist/add", { type: "tag", tag: kw });
+      if (res.code === 0 && res.data) {
+        if (inp) inp.value = "";
+        renderBlocklistSettings(res.data);
+        toast(`已添加屏蔽标签「#${kw}」`);
+      } else {
+        toast(res.message || "添加失败");
+      }
+    };
+    $("setBlockTagAddBtn")?.addEventListener("click", addTag);
+    inp?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        addTag();
+      }
+    });
+    $("setBlockClearAllBtn")?.addEventListener("click", async () => {
+      const res = await apiPost("/api/blocklist/clear", { type: "all" });
+      if (res.code === 0 && res.data) {
+        renderBlocklistSettings(res.data);
+        toast("已清空全部本地屏蔽规则");
+      }
+    });
+    $("setBlocklistGroups")?.addEventListener("click", async (e) => {
+      const btn = e.target?.closest?.(".blocklist-chip-rm");
+      if (!btn) return;
+      const res = await apiPost("/api/blocklist/remove", {
+        type: btn.dataset.blkType,
+        id: btn.dataset.blkId,
+      });
+      if (res.code === 0 && res.data) {
+        renderBlocklistSettings(res.data);
+        toast("已解除屏蔽");
+      }
+    });
+    refreshBlocklistSettingsUI();
   }
 
   // ------------------------------------------------------------------

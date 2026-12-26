@@ -368,3 +368,103 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(boxes[:2], [b"ftyp", b"moov"])
             self.assertEqual(boxes.count(b"moof"), 2)
             self.assertEqual(boxes[-1], b"mfra")
+
+    def test_blocklist_filters_feed_and_persists(self):
+        from content_tools import BlocklistManager
+        with tempfile.TemporaryDirectory() as folder:
+            bm = BlocklistManager(Path(folder))
+            with patch.object(server, "BLOCKLIST", bm), patch.object(server.client, "dislike_item") as dl:
+                self.assertEqual(self.request("/api/blocklist/add", {"type": "video", "aid": "101", "title": "bad", "notify_bili": False})[0], 200)
+                self.assertEqual(self.request("/api/blocklist/add", {"type": "up", "mid": "888", "name": "BadUP", "notify_bili": False})[0], 200)
+                self.assertEqual(self.request("/api/blocklist/add", {"type": "tag", "tag": "营销号"})[0], 200)
+                dl.assert_not_called()
+
+                fake_feed = {
+                    "code": 0,
+                    "data": {
+                        "items": [
+                            {"aid": "101", "up_id": "1", "title": "ok"},
+                            {"aid": "102", "up_id": "888", "title": "from blocked up"},
+                            {"aid": "103", "up_id": "2", "title": "震惊！营销号内容"},
+                            {"aid": "104", "up_id": "3", "title": "优质科技视频"},
+                        ]
+                    },
+                }
+                with patch.object(server.client, "get_app_feed", return_value=fake_feed):
+                    st, _, body = self.request("/api/feed")
+                self.assertEqual(st, 200)
+                kept = [x["aid"] for x in json.loads(body)["data"]["items"]]
+                self.assertEqual(kept, ["104"])
+
+                # Reload from disk to verify persistence and removal
+                bm2 = BlocklistManager(Path(folder))
+                self.assertEqual(len(bm2.get_all()["data"]["ups"]), 1)
+                self.assertEqual(self.request("/api/blocklist/remove", {"type": "up", "id": "888"})[0], 200)
+                self.assertEqual(len(bm.get_all()["data"]["ups"]), 0)
+
+    def test_comment_translate_route_and_emote_preservation(self):
+        with patch.object(server.TRANSLATOR, "_translate_youdao", return_value="太好笑了"):
+            st, _, body = self.request("/api/translate", {"text": "So funny [doge]", "target": "zh-CN"})
+        self.assertEqual(st, 200)
+        data = json.loads(body)["data"]
+        self.assertEqual(data["translated"], "太好笑了 [doge]")
+        self.assertEqual(data["engine"], "youdao")
+
+        with patch.object(server.TRANSLATOR, "_translate_youdao", side_effect=["你好", "世界"]):
+            st2, _, body2 = self.request("/api/translate", {"texts": ["Hello", "World"], "target": "zh-CN"})
+        self.assertEqual(st2, 200)
+        items = json.loads(body2)["data"]["items"]
+        self.assertEqual([x["translated"] for x in items], ["你好", "世界"])
+
+    def test_video_tags_route(self):
+        fake_tags = [{"tag_id": 1, "tag_name": "科技", "tag_type": "common"}]
+        with patch.object(server.client, "get_video_tags", return_value=fake_tags):
+            st, _, body = self.request("/api/video/tags?aid=12345")
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)["data"]["tags"][0]["tag_name"], "科技")
+
+    def test_image_copy_preserves_animated_gif_and_strips_resize_suffix(self):
+        import content_tools as ct
+        gif_bytes = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+        remote = Mock(status_code=200, headers={"Content-Type": "image/gif"})
+        remote.iter_content.return_value = [gif_bytes]
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(server, "ROOT_DIR", Path(folder)), \
+             patch.object(server, "media_http_get", return_value=remote) as mget, \
+             patch.object(ct, "set_windows_clipboard_image") as clip:
+            st, _, body = self.request(
+                "/api/image/copy",
+                {"url": "/proxy/img?url=https%3A%2F%2Fi0.hdslb.com%2Fbfs%2Fnew_dyn%2Fdemo.gif%40240w_240h_1c.webp"},
+            )
+        self.assertEqual(st, 200)
+        data = json.loads(body)["data"]
+        self.assertTrue(data["is_animated"])
+        self.assertEqual(data["ext"], "gif")
+        # Must strip @240w...webp to fetch original animated .gif
+        self.assertEqual(mget.call_args.args[0], "https://i0.hdslb.com/bfs/new_dyn/demo.gif")
+        # Animated GIFs must NOT write static CF_DIB (dib_bytes == b"") so QQ/WeChat paste as animated GIF
+        clip.assert_called_once()
+        self.assertTrue(clip.call_args.kwargs["is_animated"])
+        self.assertEqual(clip.call_args.kwargs["dib_bytes"], b"")
+
+    def test_other_user_public_fav_folders_and_season_list(self):
+        with patch.object(server.client, "_request_json", side_effect=[
+            {"code": 0, "data": {"list": [{"id": 59638506, "title": "默认收藏夹", "media_count": 67, "attr": 0}]}},
+            {"code": 0, "data": {"list": [{"id": 86222, "title": "教学合集", "media_count": 37, "type": 21}]}},
+        ]):
+            st, _, body = self.request("/api/fav/folders?up_mid=8942706")
+        self.assertEqual(st, 200)
+        folders = json.loads(body)["data"]["folders"]
+        self.assertEqual([(f["id"], f["kind"], f["folder_type"]) for f in folders], [(59638506, "created", 0), (86222, "season", 21)])
+
+        with patch.object(server.client, "_request_json", return_value={
+            "code": 0,
+            "data": {
+                "info": {"media_count": 1},
+                "medias": [{"id": 807017046, "bvid": "BV1xx", "title": "测试合集视频", "cover": "", "duration": 60, "upper": {"mid": 1, "name": "UP"}, "cnt_info": {"play": 100, "danmaku": 1}}],
+            },
+        }) as req:
+            st2, _, body2 = self.request("/api/fav/list?media_id=86222&pn=1&folder_type=21")
+        self.assertEqual(st2, 200)
+        self.assertIn("/x/space/fav/season/list", req.call_args.args[0])
+        self.assertEqual(json.loads(body2)["data"]["items"][0]["title"], "测试合集视频")

@@ -28,6 +28,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from bili_api import BiliClient, WEB_UA, get_data_dir
+from content_tools import BlocklistManager, CommentTranslator, copy_image_bytes_to_clipboard
 from download_manager import DownloadManager
 
 if getattr(sys, "frozen", False):
@@ -171,7 +172,7 @@ def trigger_self_restart() -> dict[str, Any]:
     threading.Thread(target=_do_restart, daemon=True).start()
     return {"code": 0, "message": "正在重启 BiliPC 以应用显卡硬件超分配置..."}
 
-APP_VERSION = "1.0.16"
+APP_VERSION = "1.0.17"
 GITHUB_REPO = "shennaiqile-stack/BiliPC"
 ALLOWED_UPDATE_HOSTS = (
     "github.com",
@@ -1744,6 +1745,16 @@ DOWNLOAD_MANAGER = DownloadManager(
     mark_bad_host=lambda url, **kw: mark_bad_host(url, **kw),
     web_ua=WEB_UA,
 )
+BLOCKLIST = BlocklistManager(ROOT_DIR)
+TRANSLATOR = CommentTranslator(use_system_proxy=USE_SYSTEM_PROXY)
+
+
+def _filter_blocked_response(res: dict[str, Any], list_key: str = "items") -> dict[str, Any]:
+    if isinstance(res, dict) and res.get("code") == 0 and isinstance(res.get("data"), dict):
+        raw = res["data"].get(list_key)
+        if isinstance(raw, list):
+            res["data"][list_key] = BLOCKLIST.filter_items(raw)
+    return res
 
 
 class BiliRequestHandler(BaseHTTPRequestHandler):
@@ -2152,6 +2163,16 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             self._send_json(DOWNLOAD_MANAGER.get_options(aid=aid, cid=cid, ep_id=ep_id))
             return
 
+        if path == "/api/blocklist":
+            self._send_json(BLOCKLIST.get_all())
+            return
+
+        if path == "/api/video/tags":
+            aid = (qs.get("aid") or [""])[0]
+            tags = client.get_video_tags(aid) if aid else []
+            self._send_json({"code": 0, "data": {"aid": str(aid), "tags": tags}})
+            return
+
         if path == "/api/ping":
             self._send_json({"code": 0})
             return
@@ -2207,23 +2228,24 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             pull = q("pull", "true").lower() != "false"
             flush = qint("flush", 0)
             login_event = qint("login_event", 2)
-            self._send_json(
-                client.get_app_feed(
-                    idx=idx, pull=pull, flush=flush, login_event=login_event
-                )
+            res = client.get_app_feed(
+                idx=idx, pull=pull, flush=flush, login_event=login_event
             )
+            self._send_json(_filter_blocked_response(res, "items"))
             return
 
         if path == "/api/story":
             aid = q("aid", "0")
             display_id = qint("display_id", 1)
             pull = qint("pull", 1)
-            self._send_json(client.get_story_feed(aid=aid, display_id=display_id, pull=pull))
+            res = client.get_story_feed(aid=aid, display_id=display_id, pull=pull)
+            self._send_json(_filter_blocked_response(res, "items"))
             return
 
         if path == "/api/popular":
             pn = qint("pn", 1)
-            self._send_json(client.get_popular(pn=pn))
+            res = client.get_popular(pn=pn)
+            self._send_json(_filter_blocked_response(res, "items"))
             return
 
         if path == "/api/search/suggest":
@@ -2269,7 +2291,8 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/video":
             aid = q("aid", "")
             bvid = q("bvid", "")
-            self._send_json(client.get_video_detail(aid=aid, bvid=bvid))
+            res = client.get_video_detail(aid=aid, bvid=bvid)
+            self._send_json(_filter_blocked_response(res, "related"))
             return
 
         if path == "/api/stein/edgeinfo":
@@ -2386,7 +2409,8 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/ranking":
-            self._send_json(client.get_ranking(rid=qint("rid", 0)))
+            res = client.get_ranking(rid=qint("rid", 0))
+            self._send_json(_filter_blocked_response(res, "items"))
             return
 
         if path == "/api/anime/index":
@@ -2428,13 +2452,15 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/fav/folders":
-            self._send_json(client.get_fav_folders(aid=q("aid", "")))
+            self._send_json(client.get_fav_folders(aid=q("aid", ""), up_mid=q("up_mid", "")))
             return
 
         if path == "/api/fav/list":
             self._send_json(
                 client.get_fav_resources(
-                    media_id=q("media_id", ""), pn=qint("pn", 1)
+                    media_id=q("media_id", ""),
+                    pn=qint("pn", 1),
+                    folder_type=qint("folder_type", 0),
                 )
             )
             return
@@ -2639,13 +2665,69 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             self._send_json(DOWNLOAD_MANAGER.choose_download_dir_dialog())
             return
 
+        if path == "/api/translate":
+            target = str(body.get("target") or "zh-CN")
+            if isinstance(body.get("texts"), list):
+                self._send_json(TRANSLATOR.translate_batch(body["texts"], target=target))
+            else:
+                self._send_json(TRANSLATOR.translate(str(body.get("text") or ""), target=target))
+            return
+
+        if path == "/api/blocklist/add":
+            kind = str(body.get("type") or "video").strip().lower()
+            aid = str(body.get("aid") or body.get("id") or "").strip()
+            mid = str(body.get("mid") or "").strip()
+            res = BLOCKLIST.add(
+                kind,
+                aid=aid,
+                mid=mid,
+                name=str(body.get("name") or body.get("up_name") or ""),
+                title=str(body.get("title") or ""),
+                up_name=str(body.get("up_name") or ""),
+                tag=str(body.get("tag") or ""),
+            )
+            # Also notify Bilibili's recommendation algorithm in background when an aid is provided
+            if body.get("notify_bili", True) is not False and aid and kind in ("video", "up"):
+                goto_val = str(body.get("goto") or "av")
+                reason_val = bint("reason_id", 4 if kind == "up" else 1)
+                mid_int = bint("mid", 0)
+                rid_int = bint("rid", 0)
+                threading.Thread(
+                    target=lambda: client.dislike_item(
+                        goto=goto_val,
+                        item_id=aid,
+                        reason_id=reason_val,
+                        mid=mid_int,
+                        rid=rid_int,
+                    ),
+                    daemon=True,
+                ).start()
+            self._send_json(res)
+            return
+
+        if path == "/api/blocklist/remove":
+            self._send_json(BLOCKLIST.remove(str(body.get("type") or ""), str(body.get("id") or body.get("tag") or "")))
+            return
+
+        if path == "/api/blocklist/clear":
+            self._send_json(BLOCKLIST.clear(str(body.get("type") or "all")))
+            return
+
         if path == "/api/dislike":
+            item_id = str(body.get("id", ""))
+            reason_id = bint("reason_id", 0)
+            mid_val = bint("mid", 0)
+            if item_id:
+                if reason_id == 4 and mid_val:
+                    BLOCKLIST.add("up", mid=str(mid_val), name=str(body.get("up_name") or ""))
+                else:
+                    BLOCKLIST.add("video", aid=item_id, title=str(body.get("title") or ""), up_name=str(body.get("up_name") or ""))
             res = client.dislike_item(
                 goto=body.get("goto", "av"),
-                item_id=str(body.get("id", "")),
-                reason_id=bint("reason_id", 0),
+                item_id=item_id,
+                reason_id=reason_id,
                 feedback_id=bint("feedback_id", 0),
-                mid=bint("mid", 0),
+                mid=mid_val,
                 rid=bint("rid", 0),
             )
             self._send_json(res)
@@ -2866,7 +2948,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if path == "/api/image/save":
+        if path in ("/api/image/save", "/api/image/copy"):
             raw_url = str(body.get("url") or "").strip()
             if "/proxy/img?" in raw_url:
                 qs_img = urllib.parse.parse_qs(urllib.parse.urlparse(raw_url).query)
@@ -2876,29 +2958,68 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             if not raw_url or not is_allowed_media_url(raw_url):
                 self._send_json({"code": -400, "message": "无效的图片地址"})
                 return
+            # Strip Bilibili CDN thumbnail resize suffix (@240w_...webp) to preserve original animated GIF/full-res image
+            orig_candidates = [raw_url]
+            if "@" in raw_url:
+                stripped_u = raw_url.split("@", 1)[0]
+                if stripped_u and is_allowed_media_url(stripped_u):
+                    orig_candidates = [stripped_u, raw_url]
             try:
                 data = None
                 ctype = ""
-                with IMG_CACHE_LOCK:
-                    if raw_url in IMG_CACHE:
-                        ctype, data = IMG_CACHE[raw_url]
-                if data is None:
-                    req = urllib.request.Request(
-                        raw_url,
-                        headers={
-                            "User-Agent": WEB_UA,
-                            "Referer": "https://www.bilibili.com/",
-                        },
+                used_url = orig_candidates[0]
+                for cand_u in orig_candidates:
+                    with IMG_CACHE_LOCK:
+                        if cand_u in IMG_CACHE:
+                            ctype, data = IMG_CACHE[cand_u]
+                            used_url = cand_u
+                            break
+                    try:
+                        resp_img = media_http_get(
+                            cand_u,
+                            headers={"User-Agent": WEB_UA, "Referer": "https://www.bilibili.com/"},
+                            timeout=(5.0, 15.0),
+                            stream=True,
+                        )
+                        try:
+                            if resp_img.status_code >= 400:
+                                continue
+                            buf = bytearray()
+                            for chunk in resp_img.iter_content(65536):
+                                if not chunk:
+                                    continue
+                                buf.extend(chunk)
+                                if len(buf) > 20 * 1024 * 1024:
+                                    raise RuntimeError("图片过大（上限 20MB）")
+                            data = bytes(buf)
+                            ctype = resp_img.headers.get("Content-Type") or "image/png"
+                            used_url = cand_u
+                            break
+                        finally:
+                            resp_img.close()
+                    except RuntimeError:
+                        raise
+                    except Exception:
+                        continue
+                if not data:
+                    raise RuntimeError("无法拉取原图数据")
+
+                if path == "/api/image/copy":
+                    info = copy_image_bytes_to_clipboard(
+                        data=data,
+                        content_type=ctype,
+                        raw_url=used_url,
+                        cache_dir=ROOT_DIR / ".clip_cache",
                     )
-                    with open_external(req, timeout=15) as resp:
-                        data = resp.read(20 * 1024 * 1024 + 1)
-                        ctype = resp.headers.get("Content-Type") or "image/png"
-                    if len(data) > 20 * 1024 * 1024:
-                        raise RuntimeError("图片过大（上限 20MB）")
+                    self._send_json({"code": 0, "data": info})
+                    return
+
                 ext = "png"
                 low_ct = ctype.lower()
-                low_u = raw_url.lower().split("?", 1)[0]
-                if "jpeg" in low_ct or "jpg" in low_ct or low_u.endswith((".jpg", ".jpeg")):
+                low_u = used_url.lower().split("?", 1)[0]
+                if len(data) >= 6 and data[:6] in (b"GIF87a", b"GIF89a"):
+                    ext = "gif"
+                elif "jpeg" in low_ct or "jpg" in low_ct or low_u.endswith((".jpg", ".jpeg")):
                     ext = "jpg"
                 elif "webp" in low_ct or low_u.endswith(".webp"):
                     ext = "webp"
@@ -2926,7 +3047,8 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                     }
                 )
             except Exception as e:
-                self._send_json({"code": -1, "message": f"保存图片失败: {e}"})
+                act_name = "复制图片" if path == "/api/image/copy" else "保存图片"
+                self._send_json({"code": -1, "message": f"{act_name}失败: {e}"})
             return
 
         if path == "/api/window/fullscreen":

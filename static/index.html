@@ -137,7 +137,7 @@
         <button class="sidebar-version-btn" id="checkUpdateBtn" title="检查 GitHub 新版本">
           <span class="ver-left">
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span id="appVersionLabel">v1.0.16</span>
+            <span id="appVersionLabel">v1.0.17</span>
           </span>
           <span class="ver-right">
             <span id="updateStatusText">检查更新</span>
@@ -193,6 +193,7 @@
           </div>
         </div>
 
+        <div class="space-fav-bar hidden" id="spaceFavBar"></div>
         <div class="video-grid" id="videoGrid"></div>
         <div class="load-more-wrap" id="loadMoreWrap">
           <button class="secondary-btn" id="loadMoreBtn">加载更多</button>
@@ -580,6 +581,33 @@
             </div>
           </section>
 
+          <!-- 内容屏蔽与不感兴趣管理 -->
+          <section class="settings-section">
+            <div class="settings-section-title">内容屏蔽与不感兴趣</div>
+            <div class="settings-card">
+              <div class="settings-row">
+                <div class="settings-info">
+                  <div class="settings-label">添加屏蔽标签 / 关键词</div>
+                  <div class="settings-desc">匹配视频标题、分区或标签的推荐视频将自动隐藏（不影响主动搜索与收藏）</div>
+                </div>
+                <div class="deeplink-quick-open">
+                  <input type="text" class="deeplink-input" id="setBlockTagInput" placeholder="输入想屏蔽的标签或关键词" />
+                  <button type="button" class="ghost-btn" id="setBlockTagAddBtn">添加屏蔽</button>
+                </div>
+              </div>
+
+              <div class="settings-row col-layout">
+                <div class="blocklist-summary-row">
+                  <span class="blocklist-summary-text" id="setBlockSummary">已屏蔽 0 位 UP 主 · 0 个标签 · 0 条视频</span>
+                  <button type="button" class="ghost-btn dl-sm-btn" id="setBlockClearAllBtn">清空全部屏蔽</button>
+                </div>
+                <div class="blocklist-groups" id="setBlocklistGroups">
+                  <div class="empty-tip" style="padding: 10px 0;">暂无屏蔽记录</div>
+                </div>
+              </div>
+            </div>
+          </section>
+
           <!-- 数据与关于 -->
           <section class="settings-section">
             <div class="settings-section-title">数据与关于</div>
@@ -595,7 +623,7 @@
               <div class="settings-row">
                 <div class="settings-info">
                   <div class="settings-label">版本与更新</div>
-                  <div class="settings-desc" id="setVersionDesc">当前版本 v1.0.16</div>
+                  <div class="settings-desc" id="setVersionDesc">当前版本 v1.0.17</div>
                 </div>
                 <button type="button" class="ghost-btn" id="setCheckUpdateBtn">检查更新</button>
               </div>
@@ -735,6 +763,7 @@
             </div>
             <div class="dy-title" id="storyTitle">正在加载短视频...</div>
             <div class="dy-desc" id="storyDesc"></div>
+            <div class="dy-tags hidden" id="storyTags"></div>
             <button class="dy-music-pill hidden" id="storyMusicPill" type="button" title="点击查看识别到的音乐详情或重新识曲">
               <span class="dy-music-icon" id="storyMusicIcon">
                 <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
@@ -960,6 +989,10 @@
                 <span>图片</span>
               </button>
               <input type="file" id="storyImgFileInput" accept="image/*" multiple class="hidden" />
+              <button type="button" class="comment-tool-btn comment-trans-all-btn" id="storyTranslateAllBtn" title="一键翻译当前评论区的外语评论">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                <span>翻译外语</span>
+              </button>
               <span class="comment-tool-hint">支持粘贴图片</span>
             </div>
           </form>
@@ -1113,6 +1146,7 @@
               <button class="action-chip" id="playerShareBtn">分享</button>
               <button class="action-chip" id="playerDownloadBtn">下载</button>
               <button class="action-chip" id="playerWatchLaterBtn">稍后再看</button>
+              <button class="action-chip dislike-chip" id="playerDislikeBtn" title="不感兴趣或屏蔽该 UP 主 / 标签">不感兴趣</button>
             </div>
           </div>
 
@@ -1122,6 +1156,7 @@
             <div class="player-desc collapsed" id="playerDesc"></div>
             <button class="desc-toggle-btn hidden" id="playerDescToggle">展开简介</button>
           </div>
+          <div class="player-tags-bar hidden" id="playerTagsBar"></div>
         </div>
 
         <aside class="player-right">
@@ -1146,6 +1181,10 @@
                   <span>图片</span>
                 </button>
                 <input type="file" id="mainImgFileInput" accept="image/*" multiple class="hidden" />
+                <button type="button" class="comment-tool-btn comment-trans-all-btn" id="mainTranslateAllBtn" title="一键翻译当前评论区的外语评论">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                  <span>翻译外语</span>
+                </button>
                 <span class="comment-tool-hint">支持粘贴图片</span>
               </div>
             </form>

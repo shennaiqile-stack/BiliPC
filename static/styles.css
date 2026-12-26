@@ -8564,3 +8564,248 @@ body.rtx-vsr-active video {
   justify-content: space-between;
   gap: 10px;
 }
+
+/* ================================================================
+   Video Tags Bar (Player & Short Video), Comment Translation & Blocklist
+   ================================================================ */
+.player-tags-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 8px;
+}
+.video-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-sub);
+  font-size: 0.75rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+}
+.video-tag-chip:hover {
+  background: rgba(251, 114, 153, 0.14);
+  border-color: rgba(251, 114, 153, 0.42);
+  color: #fb7299;
+  transform: translateY(-1px);
+}
+.video-tag-chip.zone-chip {
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.28);
+  color: #38bdf8;
+  font-weight: 600;
+}
+[data-theme="light"] .video-tag-chip.zone-chip {
+  color: #0284c7;
+}
+[data-theme="light"] .video-tag-chip:hover {
+  color: #d6336c;
+}
+
+/* Compact tags inside short-video bottom info */
+.dy-tags {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+  pointer-events: auto;
+}
+.dy-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(15, 18, 28, 0.54);
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 0.72rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.dy-tag-chip:hover {
+  background: rgba(251, 114, 153, 0.28);
+  border-color: rgba(251, 114, 153, 0.65);
+  color: #fff;
+}
+
+/* Comment translation controls & translated block */
+.comment-translate-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-sub);
+  font-size: 0.72rem;
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+}
+.comment-translate-btn:hover {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+}
+.comment-translate-btn.is-foreign {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.1);
+  border-color: rgba(56, 189, 248, 0.25);
+  font-weight: 600;
+}
+[data-theme="light"] .comment-translate-btn.is-foreign,
+[data-theme="light"] .comment-translate-btn:hover {
+  color: #0284c7;
+}
+.comment-trans-box {
+  margin-top: 6px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  font-size: 0.84rem;
+  line-height: 1.5;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+[data-theme="light"] .comment-trans-box {
+  background: rgba(2, 132, 199, 0.06);
+  border-color: rgba(2, 132, 199, 0.2);
+}
+.comment-trans-label {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.18);
+  color: #38bdf8;
+  font-size: 0.68rem;
+  font-weight: 700;
+  vertical-align: 1px;
+}
+[data-theme="light"] .comment-trans-label {
+  color: #0369a1;
+}
+.comment-trans-all-btn {
+  margin-left: 2px;
+}
+.action-chip.dislike-chip:hover {
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #f87171;
+  background: rgba(248, 113, 113, 0.1);
+}
+
+/* Settings Blocklist Management */
+.blocklist-summary-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.blocklist-summary-text {
+  font-size: 0.8rem;
+  color: var(--text-sub);
+}
+.blocklist-groups {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.blocklist-group-title {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--text-sub);
+  margin-bottom: 6px;
+}
+.blocklist-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.blocklist-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 280px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: rgba(248, 113, 113, 0.1);
+  border: 1px solid rgba(248, 113, 113, 0.25);
+  color: var(--text);
+  font-size: 0.76rem;
+}
+.blocklist-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.blocklist-chip-rm {
+  border: none;
+  background: transparent;
+  color: var(--text-sub);
+  font-size: 0.85rem;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+.blocklist-chip-rm:hover {
+  color: #ef4444;
+}
+
+/* UP Space Public Favorites Folder Selector */
+.space-fav-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.space-fav-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-sub);
+  font-size: 0.8rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.space-fav-pill:hover {
+  border-color: rgba(251, 114, 153, 0.42);
+  color: var(--text);
+  background: var(--bg-hover);
+}
+.space-fav-pill.active {
+  background: rgba(251, 114, 153, 0.16);
+  border-color: rgba(251, 114, 153, 0.55);
+  color: #fb7299;
+  font-weight: 600;
+}
+[data-theme="light"] .space-fav-pill.active {
+  color: #d6336c;
+}
+.space-fav-kind {
+  font-size: 0.68rem;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+}
+[data-theme="light"] .space-fav-kind {
+  color: #0284c7;
+}

@@ -681,6 +681,44 @@ class BiliClient:
     # ------------------------------------------------------------------
     # Video Detail, PlayURL, Comments, Popular, Search, User Actions
     # ------------------------------------------------------------------
+    def get_video_tags(self, aid: str) -> list[dict[str, Any]]:
+        aid_s = str(aid or "").strip()
+        if not aid_s:
+            return []
+        cache = getattr(self, "_video_tags_cache", None)
+        if cache is None:
+            cache = {}
+            self._video_tags_cache = cache
+        if aid_s in cache:
+            return list(cache[aid_s])
+        res = self._request_json(
+            "https://api.bilibili.com/x/tag/archive/tags",
+            params={"aid": aid_s},
+            use_web_ua=True,
+            use_cookie=True,
+            timeout=6,
+        )
+        tags: list[dict[str, Any]] = []
+        if res.get("code") == 0 and isinstance(res.get("data"), list):
+            seen: set[str] = set()
+            for t in res["data"]:
+                name = str(t.get("tag_name") or "").strip()
+                if not name or name in seen:
+                    continue
+                seen.add(name)
+                tags.append(
+                    {
+                        "tag_id": int(t.get("tag_id") or 0),
+                        "tag_name": name,
+                        "tag_type": str(t.get("tag_type") or ""),
+                    }
+                )
+        if tags:
+            if len(cache) >= 512:
+                cache.pop(next(iter(cache)), None)
+            cache[aid_s] = tags
+        return list(tags)
+
     def get_video_detail(self, aid: str = "", bvid: str = "") -> dict[str, Any]:
         params: dict[str, Any] = {}
         if bvid:
@@ -698,33 +736,52 @@ class BiliClient:
             return res
 
         d = res["data"]
+        aid_str = str(d.get("aid", ""))
         dim = d.get("dimension") or {}
         is_vertical_dim = bool(
             dim.get("height") and dim.get("width") and int(dim.get("height", 0)) > int(dim.get("width", 0))
         )
         related = []
-        if not is_vertical_dim:
-            rel_res = self._request_json(
-                "https://api.bilibili.com/x/web-interface/archive/related",
-                params={"aid": str(d.get("aid"))},
-                use_web_ua=True,
-                use_cookie=True,
-            )
-            for r in (rel_res.get("data") or [])[:16]:
-                related.append(
-                    {
-                        "aid": str(r.get("aid", "")),
-                        "bvid": r.get("bvid", ""),
-                        "cid": str(r.get("cid", "")),
-                        "title": r.get("title", ""),
-                        "cover": r.get("pic", ""),
-                        "duration_sec": r.get("duration", 0),
-                        "up_name": (r.get("owner") or {}).get("name", ""),
-                        "views": (r.get("stat") or {}).get("view", 0),
-                        "danmaku": (r.get("stat") or {}).get("danmaku", 0),
-                        "pubdate": int(r.get("pubdate") or r.get("ctime") or 0),
-                    }
+        tags: list[dict[str, Any]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            tags_fut = pool.submit(self.get_video_tags, aid_str)
+            rel_fut = (
+                pool.submit(
+                    self._request_json,
+                    "https://api.bilibili.com/x/web-interface/archive/related",
+                    params={"aid": aid_str},
+                    use_web_ua=True,
+                    use_cookie=True,
                 )
+                if not is_vertical_dim
+                else None
+            )
+            try:
+                tags = tags_fut.result(timeout=5)
+            except Exception:
+                tags = []
+            if rel_fut is not None:
+                try:
+                    rel_res = rel_fut.result(timeout=8)
+                except Exception:
+                    rel_res = {}
+                for r in (rel_res.get("data") or [])[:16]:
+                    related.append(
+                        {
+                            "aid": str(r.get("aid", "")),
+                            "bvid": r.get("bvid", ""),
+                            "cid": str(r.get("cid", "")),
+                            "title": r.get("title", ""),
+                            "cover": r.get("pic", ""),
+                            "duration_sec": r.get("duration", 0),
+                            "up_id": str((r.get("owner") or {}).get("mid", "")),
+                            "up_name": (r.get("owner") or {}).get("name", ""),
+                            "tname": r.get("tname", ""),
+                            "views": (r.get("stat") or {}).get("view", 0),
+                            "danmaku": (r.get("stat") or {}).get("danmaku", 0),
+                            "pubdate": int(r.get("pubdate") or r.get("ctime") or 0),
+                        }
+                    )
 
         pages = [
             {
@@ -768,6 +825,7 @@ class BiliClient:
                 "dimension": d.get("dimension") or {},
                 "is_interactive": is_interactive,
                 "graph_version": graph_version,
+                "tags": tags,
                 "pages": pages,
                 "related": related,
             },
@@ -2175,52 +2233,124 @@ class BiliClient:
     # ------------------------------------------------------------------
     # Favorites (Folders, List, Add/Remove)
     # ------------------------------------------------------------------
-    def get_fav_folders(self, aid: str = "") -> dict[str, Any]:
-        if not self.cookie_header or not self.mid:
-            return {"code": -101, "message": "请先扫码登录查看收藏夹"}
-        params: dict[str, Any] = {"up_mid": str(self.mid)}
-        if aid:
+    def get_fav_folders(self, aid: str = "", up_mid: str = "") -> dict[str, Any]:
+        target_mid = str(up_mid or "").strip()
+        viewing_other = bool(target_mid and target_mid != str(self.mid or ""))
+        if not target_mid:
+            if not self.cookie_header or not self.mid:
+                return {"code": -101, "message": "请先扫码登录查看收藏夹"}
+            target_mid = str(self.mid)
+
+        params: dict[str, Any] = {"up_mid": target_mid}
+        if aid and not viewing_other:
             params["rid"] = str(aid)
             params["type"] = "2"
-        res = self._request_json(
-            "https://api.bilibili.com/x/v3/fav/folder/created/list-all",
-            params=params,
-            use_web_ua=True,
-            use_cookie=True,
-        )
-        if res.get("code") != 0:
-            return res
+
+        created_res: dict[str, Any] = {}
+        collected_res: dict[str, Any] = {}
+        if viewing_other:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f_created = pool.submit(
+                    self._request_json,
+                    "https://api.bilibili.com/x/v3/fav/folder/created/list-all",
+                    params=params,
+                    use_web_ua=True,
+                    use_cookie=True,
+                )
+                f_collected = pool.submit(
+                    self._request_json,
+                    "https://api.bilibili.com/x/v3/fav/folder/collected/list",
+                    params={"up_mid": target_mid, "pn": "1", "ps": "20", "platform": "web"},
+                    use_web_ua=True,
+                    use_cookie=True,
+                )
+                created_res = f_created.result()
+                try:
+                    collected_res = f_collected.result()
+                except Exception:
+                    collected_res = {}
+        else:
+            created_res = self._request_json(
+                "https://api.bilibili.com/x/v3/fav/folder/created/list-all",
+                params=params,
+                use_web_ua=True,
+                use_cookie=True,
+            )
+
+        if created_res.get("code") != 0 and (not viewing_other or collected_res.get("code") != 0):
+            return created_res
+
         folders = []
-        for f in (res.get("data") or {}).get("list") or []:
+        seen_keys: set[tuple[int, int]] = set()
+        for f in ((created_res.get("data") or {}).get("list") or []):
+            fid = int(f.get("id") or 0)
+            if not fid:
+                continue
+            attr = int(f.get("attr") or 0)
+            seen_keys.add((fid, 0))
             folders.append(
                 {
-                    "id": f.get("id"),
+                    "id": fid,
                     "title": f.get("title", "默认收藏夹"),
-                    "media_count": f.get("media_count", 0),
-                    "fav_state": f.get("fav_state", 0),
+                    "media_count": int(f.get("media_count") or 0),
+                    "fav_state": int(f.get("fav_state") or 0),
+                    "is_private": bool(attr & 1),
+                    "folder_type": 0,
+                    "kind": "created",
                 }
             )
-        return {"code": 0, "data": {"folders": folders}}
+        if viewing_other and collected_res.get("code") == 0:
+            for f in ((collected_res.get("data") or {}).get("list") or []):
+                fid = int(f.get("id") or 0)
+                ftype = int(f.get("type") or 0)
+                if not fid or (fid, ftype) in seen_keys:
+                    continue
+                seen_keys.add((fid, ftype))
+                folders.append(
+                    {
+                        "id": fid,
+                        "title": f.get("title", "订阅合集"),
+                        "media_count": int(f.get("media_count") or 0),
+                        "fav_state": 0,
+                        "is_private": False,
+                        "folder_type": ftype,
+                        "kind": "season" if ftype == 21 else "collected",
+                    }
+                )
+        return {"code": 0, "data": {"folders": folders, "up_mid": target_mid}}
 
-    def get_fav_resources(self, media_id: str, pn: int = 1) -> dict[str, Any]:
-        if not self.cookie_header:
-            return {"code": -101, "message": "请先扫码登录"}
-        res = self._request_json(
-            "https://api.bilibili.com/x/v3/fav/resource/list",
-            params={
-                "media_id": str(media_id),
-                "pn": str(pn),
-                "ps": "20",
-                "platform": "web",
-            },
-            use_web_ua=True,
-            use_cookie=True,
-        )
+    def get_fav_resources(self, media_id: str, pn: int = 1, folder_type: int = 0) -> dict[str, Any]:
+        if not str(media_id or "").strip():
+            return {"code": -400, "message": "缺少收藏夹 ID"}
+        if int(folder_type or 0) == 21:
+            res = self._request_json(
+                "https://api.bilibili.com/x/space/fav/season/list",
+                params={
+                    "season_id": str(media_id),
+                    "pn": str(pn),
+                    "ps": "20",
+                },
+                use_web_ua=True,
+                use_cookie=True,
+            )
+        else:
+            res = self._request_json(
+                "https://api.bilibili.com/x/v3/fav/resource/list",
+                params={
+                    "media_id": str(media_id),
+                    "pn": str(pn),
+                    "ps": "20",
+                    "platform": "web",
+                },
+                use_web_ua=True,
+                use_cookie=True,
+            )
         if res.get("code") != 0:
             return res
         data = res.get("data") or {}
+        raw_medias = data.get("medias") or []
         items = []
-        for it in data.get("medias") or []:
+        for it in raw_medias:
             upper = it.get("upper") or {}
             cnt = it.get("cnt_info") or {}
             items.append(
@@ -2238,14 +2368,19 @@ class BiliClient:
                     "up_id": upper.get("mid", 0),
                     "up_name": upper.get("name", ""),
                     "tname": "",
-                    "rcmd_reason": "已收藏",
+                    "rcmd_reason": "合集" if int(folder_type or 0) == 21 else "已收藏",
                     "dislike_reasons": [],
                     "feedback_reasons": [],
                 }
             )
+        if int(folder_type or 0) == 21:
+            total_cnt = int((data.get("info") or {}).get("media_count") or 0)
+            has_more = (pn * 20) < total_cnt if total_cnt > 0 else len(raw_medias) >= 20
+        else:
+            has_more = bool(data.get("has_more"))
         return {
             "code": 0,
-            "data": {"items": items, "has_more": bool(data.get("has_more"))},
+            "data": {"items": items, "has_more": has_more},
         }
 
     def deal_fav(

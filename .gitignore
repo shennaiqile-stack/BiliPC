@@ -5,6 +5,8 @@ gpu_config.json
 network_config.json
 download_config.json
 downloads_history.json
+blocklist.json
+.clip_cache/
 runtime_state.json
 link_router.json
 .edge_profile/
