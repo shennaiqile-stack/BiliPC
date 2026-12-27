@@ -30,6 +30,7 @@ from requests.adapters import HTTPAdapter
 from bili_api import BiliClient, WEB_UA, get_data_dir
 from content_tools import BlocklistManager, CommentTranslator, copy_image_bytes_to_clipboard
 from download_manager import DownloadManager
+from qq_bridge import QQBridgeWatcher
 
 if getattr(sys, "frozen", False):
     BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
@@ -44,9 +45,12 @@ CUSTOM_BG_GLOB = "custom_bg.*"
 GPU_CONFIG_FILE = ROOT_DIR / "gpu_config.json"
 RUNTIME_STATE_FILE = ROOT_DIR / "runtime_state.json"
 LINK_ROUTER_CONFIG_FILE = ROOT_DIR / "link_router.json"
+LINK_ROUTER_LOG_FILE = ROOT_DIR / "link_router_log.json"
 
 PENDING_DEEP_LINKS: list[str] = []
 DEEP_LINK_LOCK = threading.Lock()
+DEEP_LINK_SELFTEST_TS: float = 0.0
+_SELFTEST_TOKEN = "__bilipc_selftest__"
 
 _GPU_INFO_CACHE: dict[str, Any] | None = None
 _GPU_INFO_TS: float = 0.0
@@ -172,7 +176,7 @@ def trigger_self_restart() -> dict[str, Any]:
     threading.Thread(target=_do_restart, daemon=True).start()
     return {"code": 0, "message": "正在重启 BiliPC 以应用显卡硬件超分配置..."}
 
-APP_VERSION = "1.0.17"
+APP_VERSION = "1.0.18"
 GITHUB_REPO = "shennaiqile-stack/BiliPC"
 ALLOWED_UPDATE_HOSTS = (
     "github.com",
@@ -469,7 +473,7 @@ def _has_bilipc_window() -> bool:
 
 
 def bring_bilipc_to_front() -> bool:
-    """Restore (if minimized) and focus the BiliPC desktop window."""
+    """Restore (if minimized) and focus the BiliPC desktop window reliably across Windows foreground locks."""
     if sys.platform != "win32":
         return False
     hwnd = _find_bilipc_hwnd(include_minimized=True)
@@ -482,6 +486,17 @@ def bring_bilipc_to_front() -> bool:
         kernel32 = ctypes.windll.kernel32
         SW_RESTORE = 9
         SW_SHOW = 5
+        HWND_TOPMOST = -1
+        HWND_NOTOPMOST = -2
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_SHOWWINDOW = 0x0040
+        ASFW_ANY = 0xFFFFFFFF
+
+        try:
+            user32.AllowSetForegroundWindow(ASFW_ANY)
+        except Exception:
+            pass
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
         else:
@@ -497,6 +512,10 @@ def bring_bilipc_to_front() -> bool:
                 attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
             if target_tid and target_tid != cur_tid:
                 attached_tg = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
+            # Temporary TOPMOST bounce ensures the window visibly rises above QQ even when Windows denies SetForegroundWindow
+            if not WIN_PHONE_STATE.get("topmost"):
+                user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
             user32.BringWindowToTop(hwnd)
             user32.SetForegroundWindow(hwnd)
         finally:
@@ -512,7 +531,7 @@ def bring_bilipc_to_front() -> bool:
 # ----------------------------------------------------------------------
 # External Deep Links (QQ / WeChat / Browser -> BiliPC) & Link Router
 # ----------------------------------------------------------------------
-_BILI_SHORT_HOSTS = ("b23.tv", "acg.tv", "bili2233.cn", "b22.top")
+_BILI_SHORT_HOSTS = ("b23.tv", "acg.tv", "bili2233.cn", "b22.top", "bili22.cn", "bili23.cn", "bili33.cn")
 _BILI_WEB_EXCLUDE_HOSTS = (
     "passport.bilibili.com",
     "account.bilibili.com",
@@ -528,14 +547,51 @@ _BILI_WEB_EXCLUDE_HOSTS = (
 )
 
 
+def _is_selftest_url(raw: str) -> bool:
+    s = str(raw or "").strip().lower()
+    return _SELFTEST_TOKEN in s or s.startswith("bilipc://selftest")
+
+
+def _probe_qq_miniapp_short_url(url: str) -> str:
+    """Fast 1.2s redirect header probe ONLY for m.q.qq.com/a/s/... QQ miniapp shortlinks."""
+    try:
+        p = urllib.parse.urlparse(url)
+        host = (p.hostname or "").lower().rstrip(".")
+        if host != "m.q.qq.com" or not (p.path or "").startswith("/a/s/"):
+            return url
+        for sess in (MEDIA_SESSION_DIRECT, MEDIA_SESSION):
+            try:
+                r = sess.get(
+                    url,
+                    headers={"User-Agent": WEB_UA},
+                    allow_redirects=False,
+                    timeout=1.2,
+                )
+                loc = (r.headers.get("Location") or "").strip()
+                r.close()
+                if loc:
+                    return BiliClient.unwrap_external_redirect_url(urllib.parse.urljoin(url, loc))
+                break
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return url
+
+
 def is_bilibili_target_url(raw: str) -> bool:
     """Fast local check: returns True when a URL should be opened inside BiliPC instead of a web browser."""
     s = str(raw or "").strip()
     if not s:
         return False
+    if _is_selftest_url(s):
+        return True
     low = s.lower()
     if low.startswith("bilipc://"):
         return True
+    unwrapped = BiliClient.unwrap_external_redirect_url(s)
+    if unwrapped:
+        s = unwrapped
     try:
         p = urllib.parse.urlparse(s)
     except Exception:
@@ -544,7 +600,10 @@ def is_bilibili_target_url(raw: str) -> bool:
         return False
     host = (p.hostname or "").lower().rstrip(".")
     path = (p.path or "").lower()
+    qs = urllib.parse.parse_qs(p.query)
     if any(host == h or host.endswith("." + h) for h in _BILI_SHORT_HOSTS):
+        return True
+    if host in ("m.q.qq.com", "q.qq.com") and "/1109937557" in path:
         return True
     if host in _BILI_WEB_EXCLUDE_HOSTS:
         return False
@@ -561,6 +620,10 @@ def is_bilibili_target_url(raw: str) -> bool:
             return True
         if re.search(r"\bbv[0-9a-z]{10}\b", s, re.IGNORECASE):
             return True
+        for k in ("bvid", "aid", "avid"):
+            val = (qs.get(k) or [""])[0].strip()
+            if val and (val.isdigit() or re.match(r"^bv[0-9a-z]{10}$", val, re.IGNORECASE)):
+                return True
     return False
 
 
@@ -579,6 +642,45 @@ def _self_icon_path() -> str:
         return f"{Path(sys.executable).resolve()},0"
     ico = BUNDLE_DIR / "bili_pc.ico"
     return str(ico) if ico.is_file() else f"{Path(sys.executable).resolve()},0"
+
+
+def _query_windows_url_progid(scheme: str = "https") -> str:
+    """Return the active Windows ProgId for a URL scheme (compatible with Win10 & Win11 24H2/25H2 UserChoiceLatest)."""
+    if sys.platform != "win32":
+        return ""
+    # 1. Preferred: Win32 AssocQueryStringW — matches exact ShellExecute resolution on all Windows builds (incl. 24H2+ UserChoiceLatest)
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        shlwapi = ctypes.windll.shlwapi
+        ASSOCF_NONE = 0
+        ASSOCSTR_PROGID = 20
+        size = wintypes.DWORD(512)
+        buf = ctypes.create_unicode_buffer(512)
+        hr = shlwapi.AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_PROGID, str(scheme), "open", buf, ctypes.byref(size))
+        if hr == 0 and buf.value.strip():
+            return buf.value.strip()
+    except Exception:
+        pass
+    # 2. Fallback: explicit Win11 24H2+ UserChoiceLatest\ProgId, then legacy UserChoice
+    try:
+        import winreg
+
+        for sub in (
+            rf"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{scheme}\UserChoiceLatest\ProgId",
+            rf"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{scheme}\UserChoice",
+        ):
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, sub) as k:
+                    val, _ = winreg.QueryValueEx(k, "ProgId")
+                    if val and str(val).strip():
+                        return str(val).strip()
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return ""
 
 
 def detect_system_browsers() -> list[dict[str, str]]:
@@ -613,22 +715,64 @@ def detect_system_browsers() -> list[dict[str, str]]:
                     seen.add(norm)
                     found.append({"name": name, "path": p})
                 break
-    return found
 
-
-def _detect_current_default_browser_exe() -> str:
-    """Inspect HKCU UserChoice for https and return the real browser exe path (ignoring BiliPC)."""
+    # Also discover user/system StartMenuInternet browsers (e.g. Quark, 360, Vivaldi, Opera)
     if sys.platform == "win32":
         try:
             import shlex
             import winreg
 
-            with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
-            ) as k:
-                prog_id, _ = winreg.QueryValueEx(k, "ProgId")
-            if prog_id and str(prog_id) != "BiliPCURL":
+            for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                try:
+                    with winreg.OpenKey(root, r"Software\Clients\StartMenuInternet") as base_k:
+                        idx = 0
+                        while idx < 32:
+                            try:
+                                sub = winreg.EnumKey(base_k, idx)
+                                idx += 1
+                            except OSError:
+                                break
+                            low_sub = sub.lower()
+                            if "bilipc" in low_sub or "iexplore" in low_sub:
+                                continue
+                            try:
+                                with winreg.OpenKey(base_k, sub + r"\shell\open\command") as cmd_k:
+                                    cmd_str, _ = winreg.QueryValueEx(cmd_k, "")
+                                parts = shlex.split(str(cmd_str), posix=False)
+                                exe = parts[0].strip('"') if parts else ""
+                                if not exe or not os.path.isfile(exe) or "bilipc" in os.path.basename(exe).lower():
+                                    continue
+                                norm = os.path.normcase(os.path.abspath(exe))
+                                if norm in seen:
+                                    continue
+                                label = sub
+                                try:
+                                    with winreg.OpenKey(base_k, sub) as name_k:
+                                        v, _ = winreg.QueryValueEx(name_k, "")
+                                        if v and str(v).strip():
+                                            label = str(v).strip()
+                                except OSError:
+                                    pass
+                                seen.add(norm)
+                                found.append({"name": label, "path": exe})
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+        except Exception:
+            pass
+    return found
+
+
+def _detect_current_default_browser_exe() -> str:
+    """Inspect active Windows https handler and return the real browser exe path (ignoring BiliPC)."""
+    if sys.platform == "win32":
+        try:
+            import shlex
+            import winreg
+
+            prog_id = _query_windows_url_progid("https")
+            if prog_id and prog_id != "BiliPCURL":
                 with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, f"{prog_id}\\shell\\open\\command") as k2:
                     cmd_str, _ = winreg.QueryValueEx(k2, "")
                 parts = shlex.split(str(cmd_str), posix=False)
@@ -642,8 +786,47 @@ def _detect_current_default_browser_exe() -> str:
     return browsers[0]["path"] if browsers else ""
 
 
+def record_link_router_event(raw_url: str, unwrapped_url: str, action: str, ok: bool = True) -> None:
+    """Persist last 15 routed URL events for diagnostics in Settings."""
+    try:
+        items: list[dict[str, Any]] = []
+        if LINK_ROUTER_LOG_FILE.exists():
+            raw = json.loads(LINK_ROUTER_LOG_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                items = raw
+        items.append(
+            {
+                "ts": int(time.time()),
+                "raw_url": str(raw_url or "")[:240],
+                "unwrapped_url": str(unwrapped_url or "")[:240],
+                "action": str(action or ""),
+                "ok": bool(ok),
+            }
+        )
+        items = items[-15:]
+        LINK_ROUTER_LOG_FILE.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def read_link_router_log(limit: int = 5) -> list[dict[str, Any]]:
+    try:
+        if LINK_ROUTER_LOG_FILE.exists():
+            raw = json.loads(LINK_ROUTER_LOG_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return list(reversed(raw[-max(1, limit):]))
+    except Exception:
+        pass
+    return []
+
+
 def load_link_router_config() -> dict[str, Any]:
-    cfg: dict[str, Any] = {"fallback_browser": ""}
+    cfg: dict[str, Any] = {
+        "fallback_browser": "",
+        "qq_miniapp_auto": True,
+        "qq_miniapp_auto_close": True,
+        "clipboard_auto": False,
+    }
     try:
         if LINK_ROUTER_CONFIG_FILE.exists():
             raw = json.loads(LINK_ROUTER_CONFIG_FILE.read_text(encoding="utf-8"))
@@ -651,6 +834,12 @@ def load_link_router_config() -> dict[str, Any]:
                 fb = str(raw.get("fallback_browser") or "").strip()
                 if fb and os.path.isfile(fb) and "bilipc" not in os.path.basename(fb).lower():
                     cfg["fallback_browser"] = fb
+                if "qq_miniapp_auto" in raw:
+                    cfg["qq_miniapp_auto"] = bool(raw.get("qq_miniapp_auto"))
+                if "qq_miniapp_auto_close" in raw:
+                    cfg["qq_miniapp_auto_close"] = bool(raw.get("qq_miniapp_auto_close"))
+                if "clipboard_auto" in raw:
+                    cfg["clipboard_auto"] = bool(raw.get("clipboard_auto"))
     except Exception:
         pass
     if not cfg["fallback_browser"]:
@@ -658,13 +847,21 @@ def load_link_router_config() -> dict[str, Any]:
     return cfg
 
 
-def save_link_router_config(cfg: dict[str, Any]) -> dict[str, Any]:
-    clean = {"fallback_browser": str(cfg.get("fallback_browser") or "").strip()}
+def save_link_router_config(patch: dict[str, Any]) -> dict[str, Any]:
+    cur = load_link_router_config()
+    if "fallback_browser" in patch:
+        cur["fallback_browser"] = str(patch.get("fallback_browser") or "").strip()
+    if "qq_miniapp_auto" in patch:
+        cur["qq_miniapp_auto"] = bool(patch.get("qq_miniapp_auto"))
+    if "qq_miniapp_auto_close" in patch:
+        cur["qq_miniapp_auto_close"] = bool(patch.get("qq_miniapp_auto_close"))
+    if "clipboard_auto" in patch:
+        cur["clipboard_auto"] = bool(patch.get("clipboard_auto"))
     try:
-        LINK_ROUTER_CONFIG_FILE.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+        LINK_ROUTER_CONFIG_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
         pass
-    return clean
+    return cur
 
 
 def forward_url_to_browser(url: str) -> bool:
@@ -790,7 +987,10 @@ def unregister_windows_link_router() -> dict[str, Any]:
 def get_deeplink_status() -> dict[str, Any]:
     proto_ok = False
     router_reg = False
+    https_progid = ""
+    http_progid = ""
     is_default_https = False
+    is_default_http = False
     if sys.platform == "win32":
         try:
             import winreg
@@ -806,15 +1006,10 @@ def get_deeplink_status() -> dict[str, Any]:
                     router_reg = bool(val)
             except OSError:
                 router_reg = False
-            try:
-                with winreg.OpenKey(
-                    winreg.HKEY_CURRENT_USER,
-                    r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
-                ) as k:
-                    prog_id, _ = winreg.QueryValueEx(k, "ProgId")
-                    is_default_https = str(prog_id) == "BiliPCURL"
-            except OSError:
-                is_default_https = False
+            https_progid = _query_windows_url_progid("https")
+            http_progid = _query_windows_url_progid("http")
+            is_default_https = https_progid == "BiliPCURL"
+            is_default_http = http_progid == "BiliPCURL"
         except Exception:
             pass
 
@@ -823,13 +1018,21 @@ def get_deeplink_status() -> dict[str, Any]:
         "protocol_registered": proto_ok,
         "router_registered": router_reg,
         "is_default_https": is_default_https,
+        "is_default_http": is_default_http,
+        "https_progid": https_progid,
+        "http_progid": http_progid,
+        "selftest_ts": DEEP_LINK_SELFTEST_TS,
+        "recent_routes": read_link_router_log(5),
         "fallback_browser": cfg.get("fallback_browser") or "",
+        "qq_miniapp_auto": bool(cfg.get("qq_miniapp_auto", True)),
+        "qq_miniapp_auto_close": bool(cfg.get("qq_miniapp_auto_close", True)),
+        "clipboard_auto": bool(cfg.get("clipboard_auto", False)),
         "browsers": detect_system_browsers(),
     }
 
 
 def export_browser_bridge_extension() -> dict[str, Any]:
-    """Export a clean MV3 Edge/Chrome extension that redirects b23.tv / bilibili links into BiliPC via bilipc://."""
+    """Export a clean MV3 Edge/Chrome extension that redirects QQ/b23.tv/bilibili links into BiliPC via bilipc://."""
     ensure_bilipc_protocol_registered()
     desktop = Path.home() / "Desktop"
     base_dir = desktop if desktop.is_dir() else ROOT_DIR
@@ -839,8 +1042,8 @@ def export_browser_bridge_extension() -> dict[str, Any]:
         manifest = {
             "manifest_version": 3,
             "name": "BiliPC 跳转助手",
-            "version": "1.0.0",
-            "description": "在 QQ / 微信 / 网页点开 B 站分享链接时自动跳转到桌面端 BiliPC 并关闭中转标签页",
+            "version": "1.1.0",
+            "description": "在 QQ / 微信 / 网页点开 B 站分享链接或 QQ 中转页时自动跳转到桌面端 BiliPC 并关闭中转标签页",
             "permissions": ["storage", "tabs"],
             "action": {"default_popup": "popup.html", "default_title": "BiliPC 跳转助手"},
             "background": {"service_worker": "background.js"},
@@ -849,6 +1052,9 @@ def export_browser_bridge_extension() -> dict[str, Any]:
                     "matches": [
                         "*://b23.tv/*",
                         "*://acg.tv/*",
+                        "*://bili2233.cn/*",
+                        "*://c.pc.qq.com/*",
+                        "*://m.q.qq.com/a/p/1109937557*",
                         "*://www.bilibili.com/video/*",
                         "*://www.bilibili.com/s/video/*",
                         "*://m.bilibili.com/video/*",
@@ -871,19 +1077,31 @@ def export_browser_bridge_extension() -> dict[str, Any]:
         )
         content_js = (
             '(() => {\n'
-            '  const href = location.href;\n'
-            '  if (!href || href.includes("bilipc_stay=1")) return;\n'
-            '  const ok =\n'
-            '    /^https?:\\/\\/(b23\\.tv|acg\\.tv)\\//i.test(href) ||\n'
-            '    /^https?:\\/\\/(www|m)\\.bilibili\\.com\\/(s\\/)?video\\/(BV[0-9A-Za-z]{10}|av\\d+)/i.test(href) ||\n'
-            '    /^https?:\\/\\/(www|m)\\.bilibili\\.com\\/bangumi\\/play\\/(ep|ss)\\d+/i.test(href) ||\n'
-            '    /^https?:\\/\\/live\\.bilibili\\.com\\/(h5\\/|blanc\\/)?\\d+/i.test(href) ||\n'
-            '    /^https?:\\/\\/space\\.bilibili\\.com\\/\\d+/i.test(href);\n'
-            '  if (!ok) return;\n'
+            '  const rawHref = location.href;\n'
+            '  if (!rawHref || rawHref.includes("bilipc_stay=1") || rawHref.includes("__bilipc_selftest__")) return;\n'
+            '  const isBili = (u) =>\n'
+            '    /^https?:\\/\\/(b23\\.tv|acg\\.tv|bili2233\\.cn)\\//i.test(u) ||\n'
+            '    /^https?:\\/\\/m\\.q\\.qq\\.com\\/a\\/p\\/1109937557/i.test(u) ||\n'
+            '    /^https?:\\/\\/(www|m)\\.bilibili\\.com\\/(s\\/)?video\\/(BV[0-9A-Za-z]{10}|av\\d+)/i.test(u) ||\n'
+            '    /^https?:\\/\\/(www|m)\\.bilibili\\.com\\/bangumi\\/play\\/(ep|ss)\\d+/i.test(u) ||\n'
+            '    /^https?:\\/\\/live\\.bilibili\\.com\\/(h5\\/|blanc\\/)?\\d+/i.test(u) ||\n'
+            '    /^https?:\\/\\/space\\.bilibili\\.com\\/\\d+/i.test(u);\n'
+            '  let target = rawHref;\n'
+            '  try {\n'
+            '    const u = new URL(rawHref);\n'
+            '    if (u.hostname.toLowerCase() === "c.pc.qq.com") {\n'
+            '      const inner = u.searchParams.get("pfurl") || u.searchParams.get("url") || u.searchParams.get("jumpurl") || "";\n'
+            '      let dec = inner;\n'
+            '      try { if (dec && !/^https?:\\/\\//i.test(dec)) dec = decodeURIComponent(dec); } catch {}\n'
+            '      if (!dec || !isBili(dec)) return;\n'
+            '      target = dec;\n'
+            '    }\n'
+            '  } catch {}\n'
+            '  if (!isBili(target)) return;\n'
             '  chrome.storage.local.get({ enabled: true, autoClose: true }, (cfg) => {\n'
             '    if (!cfg.enabled) return;\n'
             '    try { window.stop(); } catch {}\n'
-            '    location.href = "bilipc://open?url=" + encodeURIComponent(href);\n'
+            '    location.href = "bilipc://open?url=" + encodeURIComponent(target);\n'
             '    if (cfg.autoClose) {\n'
             '      chrome.runtime.sendMessage({ type: "close_relay_tab" }).catch(() => {});\n'
             '    }\n'
@@ -960,13 +1178,24 @@ def dispatch_to_running_instance(url: str) -> bool:
         port = int(raw.get("port") or 0)
         if port <= 0:
             return False
+        # Grant foreground rights while this newly-spawned router process holds Windows activation lock
+        if sys.platform == "win32" and not _is_selftest_url(url):
+            try:
+                import ctypes
+
+                ctypes.windll.user32.AllowSetForegroundWindow(0xFFFFFFFF)
+            except Exception:
+                pass
         r = MEDIA_SESSION_DIRECT.post(
             f"http://127.0.0.1:{port}/api/deeplink/push",
             json={"url": url},
             headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
             timeout=1.5,
         )
-        return r.status_code == 200 and (r.json().get("code") == 0)
+        ok = r.status_code == 200 and (r.json().get("code") == 0)
+        if ok and not _is_selftest_url(url):
+            bring_bilipc_to_front()
+        return ok
     except Exception:
         return False
 
@@ -2253,6 +2482,12 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             self._send_json(client.get_search_suggest(term))
             return
 
+        if path == "/api/search/hot":
+            lim = qint("limit", 30)
+            force = q("force", "0") in ("1", "true", "yes")
+            self._send_json(client.get_search_hotwords(limit=lim, force=force))
+            return
+
         if path == "/api/msg/unread":
             self._send_json(client.get_msg_unread())
             return
@@ -3092,9 +3327,14 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/deeplink/push":
+            global DEEP_LINK_SELFTEST_TS
             raw_u = str(body.get("url") or "").strip()
             if not raw_u:
                 self._send_json({"code": -400, "message": "缺少链接"})
+                return
+            if _is_selftest_url(raw_u):
+                DEEP_LINK_SELFTEST_TS = time.time()
+                self._send_json({"code": 0, "selftest": True})
                 return
             with DEEP_LINK_LOCK:
                 PENDING_DEEP_LINKS.append(raw_u)
@@ -3123,6 +3363,61 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                     save_link_router_config({"fallback_browser": bpath})
                 self._send_json({"code": 0, "data": get_deeplink_status()})
                 return
+            if action == "set_watch":
+                patch: dict[str, Any] = {}
+                for k in ("qq_miniapp_auto", "qq_miniapp_auto_close", "clipboard_auto"):
+                    if k in body:
+                        patch[k] = bool(body.get(k))
+                if patch:
+                    save_link_router_config(patch)
+                self._send_json({"code": 0, "data": get_deeplink_status()})
+                return
+            if action == "test":
+                st_before = get_deeplink_status()
+                if sys.platform != "win32":
+                    self._send_json({"code": -1, "message": "仅支持 Windows 系统", "data": st_before})
+                    return
+                if not st_before.get("is_default_https"):
+                    self._send_json(
+                        {
+                            "code": -1,
+                            "message": f"当前系统 https 默认应用是 {st_before.get('https_progid') or '其他浏览器'}，尚未设为 BiliPC 链接路由",
+                            "data": st_before,
+                        }
+                    )
+                    return
+                prev_ts = DEEP_LINK_SELFTEST_TS
+                t0 = time.time()
+                try:
+                    os.startfile(f"https://b23.tv/{_SELFTEST_TOKEN}")
+                except Exception as e:
+                    self._send_json({"code": -1, "message": f"触发系统测试失败: {e}", "data": get_deeplink_status()})
+                    return
+                ok = False
+                deadline = t0 + 5.0
+                while time.time() < deadline:
+                    if DEEP_LINK_SELFTEST_TS > prev_ts:
+                        ok = True
+                        break
+                    time.sleep(0.1)
+                elapsed_ms = int((time.time() - t0) * 1000)
+                if ok:
+                    self._send_json(
+                        {
+                            "code": 0,
+                            "message": f"系统 https 链接路由实测通过（耗时 {elapsed_ms}ms）",
+                            "data": {**get_deeplink_status(), "selftest_ok": True, "elapsed_ms": elapsed_ms},
+                        }
+                    )
+                else:
+                    self._send_json(
+                        {
+                            "code": -1,
+                            "message": "系统未将 https 测试链接回调给当前 BiliPC，请重新点击「设为系统默认链接路由」或安装浏览器扩展",
+                            "data": {**get_deeplink_status(), "selftest_ok": False, "elapsed_ms": elapsed_ms},
+                        }
+                    )
+                return
             if action == "open_settings":
                 register_windows_link_router()
                 if sys.platform == "win32":
@@ -3133,7 +3428,7 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
                             os.startfile("ms-settings:defaultapps")
                         except Exception:
                             pass
-                self._send_json({"code": 0, "message": "已打开 Windows 默认应用设置，点击「设为默认值」即可生效", "data": get_deeplink_status()})
+                self._send_json({"code": 0, "message": "已打开 Windows 默认应用设置，把 http / https 设为「BiliPC 链接路由」即可", "data": get_deeplink_status()})
                 return
             self._send_json({"code": -400, "message": "未知操作"})
             return
@@ -3203,13 +3498,26 @@ def main() -> None:
     # Fast pre-launch link router: handles QQ / browser / bilipc:// clicks before starting any server!
     incoming_url = extract_target_url_from_argv(sys.argv)
     if incoming_url:
-        if not is_bilibili_target_url(incoming_url):
-            forward_url_to_browser(incoming_url)
+        if _is_selftest_url(incoming_url):
+            ok = dispatch_to_running_instance(incoming_url)
+            record_link_router_event(incoming_url, incoming_url, "selftest", ok=ok)
             return
-        if dispatch_to_running_instance(incoming_url):
+        unwrapped_url = BiliClient.unwrap_external_redirect_url(incoming_url) or incoming_url
+        if not is_bilibili_target_url(unwrapped_url):
+            # Fast single-hop check for QQ mini-program short links (m.q.qq.com/a/s/...)
+            probed = _probe_qq_miniapp_short_url(unwrapped_url)
+            if probed and probed != unwrapped_url:
+                unwrapped_url = probed
+        if not is_bilibili_target_url(unwrapped_url):
+            ok = forward_url_to_browser(incoming_url)
+            record_link_router_event(incoming_url, unwrapped_url, "forward_browser", ok=ok)
             return
+        if dispatch_to_running_instance(unwrapped_url):
+            record_link_router_event(incoming_url, unwrapped_url, "bilipc_running", ok=True)
+            return
+        record_link_router_event(incoming_url, unwrapped_url, "bilipc_cold", ok=True)
         with DEEP_LINK_LOCK:
-            PENDING_DEEP_LINKS.append(incoming_url)
+            PENDING_DEEP_LINKS.append(unwrapped_url)
 
     if not no_window:
         ensure_bilipc_protocol_registered()
@@ -3230,6 +3538,22 @@ def main() -> None:
     IMG_ORIGIN = f"http://127.0.0.1:{img_port}"
     threading.Thread(target=img_server.serve_forever, daemon=True).start()
 
+    def _on_qq_bridge_redirect(raw_desc: str, target_url: str, source: str) -> None:
+        with DEEP_LINK_LOCK:
+            PENDING_DEEP_LINKS.append(target_url)
+            if len(PENDING_DEEP_LINKS) > 20:
+                del PENDING_DEEP_LINKS[:-20]
+        record_link_router_event(raw_desc, target_url, source, ok=True)
+        bring_bilipc_to_front()
+
+    qq_watcher = QQBridgeWatcher(
+        get_config=load_link_router_config,
+        resolve_title_up=client.find_video_by_title_and_up,
+        is_bili_url=is_bilibili_target_url,
+        on_redirect=_on_qq_bridge_redirect,
+    )
+    qq_watcher.start()
+
     url = f"http://127.0.0.1:{port}"
     print(f"[BiliPC] 服务已启动: {url} (img: {IMG_ORIGIN})", flush=True)
 
@@ -3239,6 +3563,7 @@ def main() -> None:
         except KeyboardInterrupt:
             pass
         finally:
+            qq_watcher.stop()
             server.server_close()
         return
 
@@ -3351,6 +3676,7 @@ def main() -> None:
         except KeyboardInterrupt:
             pass
         finally:
+            qq_watcher.stop()
             try:
                 if RUNTIME_STATE_FILE.exists():
                     st_data = json.loads(RUNTIME_STATE_FILE.read_text(encoding="utf-8"))

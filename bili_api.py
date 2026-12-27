@@ -1537,6 +1537,71 @@ class BiliClient:
             )
         return {"code": 0, "data": {"items": items}}
 
+    def get_search_hotwords(self, limit: int = 30, force: bool = False) -> dict[str, Any]:
+        lim = max(1, min(30, int(limit or 30)))
+        now = time.time()
+        cache = getattr(self, "_hotwords_cache", None)
+        if not force and cache and (now - cache[0]) < 180.0 and len(cache[1]) >= min(lim, 10):
+            return {"code": 0, "data": {"items": cache[1][:lim]}}
+
+        raw_list: list[dict[str, Any]] = []
+        # 1. Primary: WBI search/square returns up to 30 real-time Bilibili hot-search items with heat_score & icon
+        sq = self._request_json(
+            "https://api.bilibili.com/x/web-interface/wbi/search/square",
+            params={"limit": str(max(lim, 30))},
+            use_web_ua=True,
+            use_cookie=True,
+            use_wbi=True,
+            timeout=6,
+        )
+        if sq.get("code") == 0:
+            raw_list = (((sq.get("data") or {}).get("trending") or {}).get("list") or [])
+
+        # 2. Secondary: Mobile app trending ranking (30 items)
+        if not raw_list:
+            app_tr = self._request_json(
+                "https://app.bilibili.com/x/v2/search/trending/ranking",
+                params={"limit": str(max(lim, 30))},
+                use_web_ua=False,
+                use_cookie=True,
+                timeout=6,
+            )
+            if app_tr.get("code") == 0:
+                raw_list = ((app_tr.get("data") or {}).get("list") or [])
+
+        # 3. Tertiary fallback: classic main/hotword endpoint (10 items)
+        if not raw_list:
+            res = self._request_json(
+                "https://s.search.bilibili.com/main/hotword",
+                use_web_ua=True,
+                use_cookie=True,
+                timeout=6,
+            )
+            if res.get("code") == 0 and isinstance(res.get("list"), list):
+                raw_list = res["list"]
+
+        items: list[dict[str, Any]] = []
+        for idx, it in enumerate(raw_list[:30], start=1):
+            kw = str(it.get("keyword") or it.get("show_name") or "").strip()
+            if not kw:
+                continue
+            icon = str(it.get("icon") or "").strip()
+            if icon.startswith("http://"):
+                icon = "https://" + icon[7:]
+            items.append(
+                {
+                    "rank": idx,
+                    "keyword": kw,
+                    "show_name": str(it.get("show_name") or kw).strip(),
+                    "icon": icon,
+                    "word_type": int(it.get("word_type") or 0),
+                    "heat_score": int(it.get("heat_score") or 0),
+                }
+            )
+        if items:
+            self._hotwords_cache = (now, items)
+        return {"code": 0, "data": {"items": items[:lim]}}
+
     def get_search_suggest(self, term: str) -> dict[str, Any]:
         kw = (term or "").strip()
         if not kw:
@@ -4614,38 +4679,135 @@ class BiliClient:
     # ------------------------------------------------------------------
     # External Deep Link & b23.tv Short Link Resolution (QQ / Browser)
     # ------------------------------------------------------------------
+    @staticmethod
+    def unwrap_external_redirect_url(raw_text: str) -> str:
+        """Unwrap bilipc://, QQ safe-jump (c.pc.qq.com), WeChat jump, and Bilibili QQ mini-program URLs."""
+        cur = str(raw_text or "").strip()
+        if not cur:
+            return ""
+        for _ in range(4):
+            prev = cur
+            low = cur.lower()
+            if low.startswith("bilipc://"):
+                p_custom = urllib.parse.urlparse(cur)
+                qs_c = urllib.parse.parse_qs(p_custom.query)
+                inner = (qs_c.get("url") or [""])[0].strip()
+                if inner:
+                    cur = urllib.parse.unquote(inner)
+                    continue
+                host_c = (p_custom.hostname or "").lower()
+                tail_c = p_custom.path.strip("/")
+                if host_c in ("video", "av", "bv") and tail_c:
+                    cur = f"https://www.bilibili.com/video/{tail_c}"
+                elif host_c == "live" and tail_c.isdigit():
+                    cur = f"https://live.bilibili.com/{tail_c}"
+                elif host_c == "space" and tail_c.isdigit():
+                    cur = f"https://space.bilibili.com/{tail_c}"
+                elif host_c in ("anime", "bangumi") and tail_c:
+                    cur = f"https://www.bilibili.com/bangumi/play/{tail_c}"
+                break
+
+            if not low.startswith(("http://", "https://")):
+                break
+            try:
+                p = urllib.parse.urlparse(cur)
+            except Exception:
+                break
+            host = (p.hostname or "").lower().rstrip(".")
+            path = p.path or ""
+            qs = urllib.parse.parse_qs(p.query)
+
+            # 1. QQ / WeChat intermediate safety redirect wrappers (c.pc.qq.com/middlem.html?pfurl=...)
+            if host in ("c.pc.qq.com", "weixin110.qq.com", "qm.qq.com") or host.endswith(".pc.qq.com"):
+                extracted = ""
+                for key in ("pfurl", "url", "jumpurl", "jump_url", "target", "redirect_url", "u"):
+                    val = (qs.get(key) or [""])[0].strip()
+                    if val:
+                        # Handle double-encoded pfurl values from QQ
+                        dec = val
+                        for _d in range(2):
+                            if dec.lower().startswith(("http://", "https://")):
+                                break
+                            dec = urllib.parse.unquote(dec)
+                        if dec.lower().startswith(("http://", "https://")):
+                            extracted = dec
+                            break
+                        if re.match(r"^(?:www\.|m\.|live\.|space\.)?bilibili\.com/|b23\.tv/", dec, re.IGNORECASE):
+                            extracted = "https://" + dec
+                            break
+                if extracted:
+                    cur = extracted
+                    continue
+
+            # 2. Bilibili QQ Mini-Program share URL: https://m.q.qq.com/a/p/1109937557?s=pages%2Fvideo%2Fvideo%3Favid%3D...
+            if host in ("m.q.qq.com", "q.qq.com") and ("/1109937557" in path or "bilibili" in cur.lower()):
+                raw_s = (qs.get("s") or qs.get("path") or qs.get("page") or [""])[0].strip()
+                dec_s = urllib.parse.unquote(raw_s)
+                if "%" in dec_s:
+                    dec_s = urllib.parse.unquote(dec_s)
+                inner_qs = urllib.parse.parse_qs(dec_s.split("?", 1)[1]) if "?" in dec_s else {}
+                m_bv = re.search(r"\b(BV[0-9A-Za-z]{10})\b", dec_s)
+                if m_bv:
+                    cur = f"https://www.bilibili.com/video/{m_bv.group(1)}"
+                    continue
+                avid = (inner_qs.get("avid") or inner_qs.get("aid") or qs.get("avid") or qs.get("aid") or [""])[0].strip()
+                if avid.isdigit():
+                    cur = f"https://www.bilibili.com/video/av{avid}"
+                    continue
+                room = (inner_qs.get("roomid") or inner_qs.get("room_id") or inner_qs.get("cid") or [""])[0].strip()
+                if "live" in dec_s.lower() and room.isdigit():
+                    cur = f"https://live.bilibili.com/{room}"
+                    continue
+                ep = (inner_qs.get("ep_id") or inner_qs.get("epid") or [""])[0].strip()
+                if ep.isdigit():
+                    cur = f"https://www.bilibili.com/bangumi/play/ep{ep}"
+                    continue
+                ss = (inner_qs.get("season_id") or inner_qs.get("ssid") or [""])[0].strip()
+                if ss.isdigit():
+                    cur = f"https://www.bilibili.com/bangumi/play/ss{ss}"
+                    continue
+                mid = (inner_qs.get("mid") or inner_qs.get("vmid") or [""])[0].strip()
+                if mid.isdigit():
+                    cur = f"https://space.bilibili.com/{mid}"
+                    continue
+                m_inner_url = re.search(r"https?://[^\s\"'<>]+", dec_s, re.IGNORECASE)
+                if m_inner_url:
+                    cur = m_inner_url.group(0)
+                    continue
+
+            if cur == prev:
+                break
+        return cur
+
     def resolve_bilibili_link(self, raw_text: str) -> dict[str, Any]:
         """Resolve QQ/WeChat/browser Bilibili URLs, b23.tv short links, or bare BV/av IDs."""
         text = str(raw_text or "").strip()
         if not text:
             return {"code": -400, "message": "未提供链接"}
 
-        # Unwrap bilipc://open?url=... or bilipc://video/BV...
-        if text.lower().startswith("bilipc://"):
-            p_custom = urllib.parse.urlparse(text)
-            qs_c = urllib.parse.parse_qs(p_custom.query)
-            inner = (qs_c.get("url") or [""])[0].strip()
-            if inner:
-                text = inner
-            else:
-                host_c = (p_custom.hostname or "").lower()
-                tail_c = p_custom.path.strip("/")
-                if host_c in ("video", "av", "bv") and tail_c:
-                    text = f"https://www.bilibili.com/video/{tail_c}"
-                elif host_c == "live" and tail_c.isdigit():
-                    text = f"https://live.bilibili.com/{tail_c}"
-                elif host_c == "space" and tail_c.isdigit():
-                    text = f"https://space.bilibili.com/{tail_c}"
-                elif host_c in ("anime", "bangumi") and tail_c:
-                    text = f"https://www.bilibili.com/bangumi/play/{tail_c}"
+        text = self.unwrap_external_redirect_url(text)
 
         # Extract embedded URL from QQ/WeChat share text (e.g. "【标题】 https://b23.tv/xxxx")
         m_url = re.search(r"https?://[^\s\"'<>，。！？）】》]+", text, re.IGNORECASE)
         target_url = m_url.group(0).rstrip(".,;:!?)]}>，。！？）】》") if m_url else ""
+        if target_url:
+            target_url = self.unwrap_external_redirect_url(target_url)
 
         # Allowlist for short-link redirect resolution (prevents SSRF)
-        short_hosts = ("b23.tv", "acg.tv", "bili2233.cn", "b22.top")
-        allowed_bili_suffixes = ("bilibili.com", "b23.tv", "acg.tv", "bili2233.cn", "b22.top")
+        short_hosts = ("b23.tv", "acg.tv", "bili2233.cn", "b22.top", "bili22.cn", "bili23.cn", "bili33.cn", "m.q.qq.com")
+        allowed_bili_suffixes = (
+            "bilibili.com",
+            "b23.tv",
+            "acg.tv",
+            "bili2233.cn",
+            "b22.top",
+            "bili22.cn",
+            "bili23.cn",
+            "bili33.cn",
+            "m.q.qq.com",
+            "q.qq.com",
+            "c.pc.qq.com",
+        )
 
         def _is_allowed_bili_host(u: str) -> bool:
             try:
@@ -4657,14 +4819,20 @@ class BiliClient:
             except Exception:
                 return False
 
-        # Resolve b23.tv / acg.tv short link manually step-by-step (staying inside allowed Bilibili domains)
+        # Resolve b23.tv / acg.tv / m.q.qq.com short link manually step-by-step (staying inside allowed domains)
         if target_url:
             parsed_u = urllib.parse.urlparse(target_url)
             host_u = (parsed_u.hostname or "").lower().rstrip(".")
             if any(host_u == sh or host_u.endswith("." + sh) for sh in short_hosts):
                 cur_u = target_url
                 headers = {"User-Agent": WEB_UA, "Accept": "text/html,*/*;q=0.8"}
-                for _ in range(5):
+                for _ in range(6):
+                    unwrapped = self.unwrap_external_redirect_url(cur_u)
+                    if unwrapped != cur_u and _is_allowed_bili_host(unwrapped):
+                        cur_u = unwrapped
+                        u_host = (urllib.parse.urlparse(cur_u).hostname or "").lower().rstrip(".")
+                        if not any(u_host == sh or u_host.endswith("." + sh) for sh in short_hosts):
+                            break
                     resp = None
                     for sess in (self._http_direct, self._http):
                         try:
@@ -4681,14 +4849,14 @@ class BiliClient:
                         pass
                     if not loc:
                         break
-                    nxt = urllib.parse.urljoin(cur_u, loc)
+                    nxt = self.unwrap_external_redirect_url(urllib.parse.urljoin(cur_u, loc))
                     if not _is_allowed_bili_host(nxt):
                         break
                     cur_u = nxt
                     nxt_host = (urllib.parse.urlparse(cur_u).hostname or "").lower().rstrip(".")
                     if not any(nxt_host == sh or nxt_host.endswith("." + sh) for sh in short_hosts):
                         break
-                target_url = cur_u
+                target_url = self.unwrap_external_redirect_url(cur_u)
 
         probe = target_url or text
         parsed = urllib.parse.urlparse(target_url) if target_url else None
@@ -4799,6 +4967,144 @@ class BiliClient:
             }
 
         return {"code": -404, "message": "未识别到支持的 B 站视频 / 番剧 / 直播 / UP 主链接", "data": {"type": "unknown", "url": target_url or probe}}
+
+    def find_video_by_title_and_up(self, title: str, up_name: str = "") -> dict[str, Any]:
+        """Find the exact Bilibili video matching a title and optional UP name (used by QQ Mini-Program bridge)."""
+        import difflib
+
+        raw_title = str(title or "").strip()
+        raw_up = str(up_name or "").strip()
+        if not raw_title:
+            return {"code": -400, "message": "缺少视频标题"}
+
+        def _norm(s: str) -> str:
+            s = re.sub(r"<[^>]+>", "", str(s or ""))
+            s = re.sub(r"[\s\W_]+", "", s, flags=re.UNICODE)
+            return s.lower()
+
+        nt = _norm(raw_title)
+        nu = _norm(raw_up)
+        if not nt:
+            return {"code": -400, "message": "无效的视频标题"}
+
+        def _score(cand_title: str, cand_up: str) -> tuple[float, float, float]:
+            ct = _norm(cand_title)
+            cu = _norm(cand_up)
+            if not ct:
+                return 0.0, 0.0, 0.0
+            if ct == nt:
+                tsim = 1.0
+            elif len(nt) >= 5 and (nt in ct or ct in nt):
+                tsim = 0.94
+            else:
+                tsim = difflib.SequenceMatcher(None, nt, ct).ratio()
+            if not nu:
+                usim = 0.0
+                return tsim, tsim, usim
+            if cu == nu:
+                usim = 1.0
+            elif len(nu) >= 2 and (nu in cu or cu in nu):
+                usim = 0.9
+            else:
+                usim = difflib.SequenceMatcher(None, nu, cu).ratio()
+            return tsim * 1.1 + usim * 0.9, tsim, usim
+
+        candidates: list[dict[str, Any]] = []
+
+        def _fetch_by_title() -> list[dict[str, Any]]:
+            try:
+                r = self.search_videos(raw_title, page=1)
+                return list((r.get("data") or {}).get("items") or [])
+            except Exception:
+                return []
+
+        def _fetch_by_up() -> list[dict[str, Any]]:
+            if not raw_up:
+                return []
+            try:
+                ures = self._request_json(
+                    "https://api.bilibili.com/x/web-interface/wbi/search/type",
+                    params={"search_type": "bili_user", "keyword": raw_up, "page": "1"},
+                    use_web_ua=True,
+                    use_cookie=True,
+                    use_wbi=True,
+                    timeout=6,
+                )
+                users = (ures.get("data") or {}).get("result") or []
+                best_mid = ""
+                best_uname = ""
+                best_usim = 0.0
+                for u in users[:6]:
+                    uname = str(u.get("uname") or "").strip()
+                    mid = str(u.get("mid") or "").strip()
+                    if not mid or not uname:
+                        continue
+                    cu = _norm(uname)
+                    sim = 1.0 if cu == nu else difflib.SequenceMatcher(None, nu, cu).ratio()
+                    if sim > best_usim:
+                        best_usim = sim
+                        best_mid = mid
+                        best_uname = uname
+                if not best_mid or best_usim < 0.72:
+                    return []
+                vres = self.get_up_videos(best_mid, up_name=best_uname)
+                items = list((vres.get("data") or {}).get("items") or [])
+                # Check if title already matched on page 1; if not and cursor exists, fetch page 2 once
+                has_hit = any(_score(it.get("title", ""), it.get("up_name", best_uname))[1] >= 0.85 for it in items)
+                if not has_hit and items:
+                    last_aid = str(items[-1].get("aid") or "")
+                    if last_aid:
+                        vres2 = self.get_up_videos(best_mid, aid=last_aid, up_name=best_uname)
+                        items.extend((vres2.get("data") or {}).get("items") or [])
+                return items
+            except Exception:
+                return []
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_title = pool.submit(_fetch_by_title)
+            f_up = pool.submit(_fetch_by_up)
+            candidates.extend(f_title.result())
+            candidates.extend(f_up.result())
+
+        best_item: dict[str, Any] | None = None
+        best_total = 0.0
+        best_tsim = 0.0
+        best_usim = 0.0
+        seen_ids: set[str] = set()
+        for it in candidates:
+            aid = str(it.get("aid") or "").strip()
+            bvid = str(it.get("bvid") or "").strip()
+            key = bvid or aid
+            if not key or key in seen_ids:
+                continue
+            seen_ids.add(key)
+            total, tsim, usim = _score(it.get("title", ""), it.get("up_name", ""))
+            if total > best_total:
+                best_total, best_tsim, best_usim = total, tsim, usim
+                best_item = it
+
+        # Strict acceptance threshold to prevent opening a wrong video
+        accepted = False
+        if best_item:
+            if nu:
+                accepted = (best_tsim >= 0.78 and best_usim >= 0.75) or (best_tsim >= 0.94 and best_usim >= 0.45)
+            else:
+                accepted = best_tsim >= 0.90
+
+        if not accepted or not best_item:
+            return {"code": -404, "message": f"未精确匹配到视频：{raw_title}"}
+
+        return {
+            "code": 0,
+            "data": {
+                "type": "video",
+                "aid": str(best_item.get("aid") or ""),
+                "bvid": str(best_item.get("bvid") or ""),
+                "title": str(best_item.get("title") or ""),
+                "up_name": str(best_item.get("up_name") or ""),
+                "score": round(best_total, 3),
+            },
+        }
 
 
 def _xml_esc(s: str) -> str:

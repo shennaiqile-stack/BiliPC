@@ -8241,6 +8241,20 @@ body.rtx-vsr-active video {
   gap: 8px;
   flex-wrap: wrap;
 }
+.deeplink-diag {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+[data-theme="light"] .deeplink-diag {
+  background: rgba(15, 23, 42, 0.04);
+}
 .deeplink-quick-open {
   display: flex;
   align-items: center;
@@ -8808,4 +8822,102 @@ body.rtx-vsr-active video {
 }
 [data-theme="light"] .space-fav-kind {
   color: #0284c7;
+}
+
+/* Search Dropdown Real-Time Trending Hotlist */
+.search-dropdown {
+  min-width: min(460px, calc(100vw - 260px));
+}
+.sd-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 10px 0;
+}
+.sd-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.sd-hot-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 10px;
+}
+.sd-hot-list.expanded {
+  max-height: 360px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.sd-hot-heat {
+  flex-shrink: 0;
+  font-size: 0.68rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 900px) {
+  .sd-hot-list {
+    grid-template-columns: 1fr;
+  }
+}
+.sd-hot-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 9px;
+  cursor: pointer;
+  color: var(--text);
+  font-size: 0.8rem;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.sd-hot-item:hover {
+  background: var(--bg-hover);
+  color: var(--pink);
+}
+.sd-hot-rank {
+  width: 18px;
+  flex-shrink: 0;
+  text-align: center;
+  font-weight: 700;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+.sd-hot-rank.r1 {
+  color: #ff4d6d;
+}
+.sd-hot-rank.r2 {
+  color: #ff7b3b;
+}
+.sd-hot-rank.r3 {
+  color: #f59e0b;
+}
+.sd-hot-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sd-hot-icon {
+  height: 14px;
+  width: auto;
+  flex-shrink: 0;
+  object-fit: contain;
+}
+.sd-hot-badge {
+  flex-shrink: 0;
+  font-size: 0.66rem;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 4px;
+  line-height: 1.2;
+}
+.sd-hot-badge.hot {
+  background: rgba(255, 77, 109, 0.18);
+  color: #ff5c7c;
+}
+.sd-hot-badge.new {
+  background: rgba(245, 158, 11, 0.18);
+  color: #f59e0b;
 }

@@ -9,6 +9,7 @@ blocklist.json
 .clip_cache/
 runtime_state.json
 link_router.json
+link_router_log.json
 .edge_profile/
 
 # Python & PyInstaller build artifacts

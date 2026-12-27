@@ -468,3 +468,131 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(st2, 200)
         self.assertIn("/x/space/fav/season/list", req.call_args.args[0])
         self.assertEqual(json.loads(body2)["data"]["items"][0]["title"], "测试合集视频")
+
+    def test_search_hotwords_route_with_fallback(self):
+        server.client._hotwords_cache = None
+        with patch.object(server.client, "_request_json", return_value={
+            "code": 0,
+            "list": [
+                {"keyword": "测试热搜1", "show_name": "测试热搜1", "icon": "http://i0.hdslb.com/hot.png", "word_type": 5, "heat_score": 12345},
+                {"keyword": "测试热搜2", "show_name": "测试热搜2", "icon": "", "word_type": 4, "heat_score": 9999},
+            ],
+        }):
+            st, _, body = self.request("/api/search/hot?limit=30&force=1")
+        self.assertEqual(st, 200)
+        items = json.loads(body)["data"]["items"]
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["keyword"], "测试热搜1")
+        self.assertEqual(items[0]["icon"], "https://i0.hdslb.com/hot.png")
+
+    def test_qq_redirect_and_miniapp_link_unwrapping(self):
+        # 1. QQ safe redirect wrapper around b23.tv (including double-encoded pfurl)
+        qq_b23 = "https://c.pc.qq.com/middlem.html?pfurl=https%3A%2F%2Fb23.tv%2Fabc1234"
+        self.assertTrue(server.is_bilibili_target_url(qq_b23))
+        self.assertEqual(server.client.unwrap_external_redirect_url(qq_b23), "https://b23.tv/abc1234")
+
+        qq_non_bili = "https://c.pc.qq.com/middlem.html?pfurl=https%3A%2F%2Fexample.com%2Ffoo"
+        self.assertFalse(server.is_bilibili_target_url(qq_non_bili))
+
+        # 2. Bilibili QQ Mini-Program share URL (AppID 1109937557) with avid & bvid & live
+        qq_mini_av = "https://m.q.qq.com/a/p/1109937557?s=pages%2Fvideo%2Fvideo%3Favid%3D170001"
+        self.assertTrue(server.is_bilibili_target_url(qq_mini_av))
+        res_av = server.client.resolve_bilibili_link(qq_mini_av)
+        self.assertEqual(res_av["code"], 0)
+        self.assertEqual(res_av["data"]["type"], "video")
+        self.assertEqual(res_av["data"]["aid"], "170001")
+
+        qq_mini_bv = "https://c.pc.qq.com/middlex.html?pfurl=https%3A%2F%2Fm.q.qq.com%2Fa%2Fp%2F1109937557%3Fs%3Dpages%252Fvideo%252Fvideo%253Fbvid%253DBV1xx411c7mD"
+        self.assertTrue(server.is_bilibili_target_url(qq_mini_bv))
+        res_bv = server.client.resolve_bilibili_link(qq_mini_bv)
+        self.assertEqual(res_bv["code"], 0)
+        self.assertEqual(res_bv["data"]["bvid"], "BV1xx411c7mD")
+
+        qq_mini_live = "https://m.q.qq.com/a/p/1109937557?s=pages%2Flive%2Flive%3Froomid%3D22637261"
+        self.assertTrue(server.is_bilibili_target_url(qq_mini_live))
+        res_live = server.client.resolve_bilibili_link(qq_mini_live)
+        self.assertEqual(res_live["code"], 0)
+        self.assertEqual(res_live["data"]["type"], "live")
+        self.assertEqual(res_live["data"]["room_id"], "22637261")
+
+    def test_deeplink_selftest_ack_does_not_queue_playback(self):
+        prev_ts = server.DEEP_LINK_SELFTEST_TS
+        with server.DEEP_LINK_LOCK:
+            server.PENDING_DEEP_LINKS.clear()
+        st, _, body = self.request(
+            "/api/deeplink/push",
+            body={"url": f"https://b23.tv/{server._SELFTEST_TOKEN}"},
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(body).get("selftest"))
+        self.assertGreater(server.DEEP_LINK_SELFTEST_TS, prev_ts)
+        with server.DEEP_LINK_LOCK:
+            self.assertEqual(len(server.PENDING_DEEP_LINKS), 0)
+
+    def test_qq_miniapp_ocr_parser_and_exact_video_match(self):
+        import qq_bridge
+
+        # 1. Standard video layout with OCR CJK spacing + avatar icon artifact
+        t1, u1 = qq_bridge.parse_qq_miniapp_ocr_lines([
+            "打 开 App ， 流 畅 又 高 清",
+            "艾 慕 杰 宇 宙 圣 诞 节 特 辑",
+            "《 》 雾 夕 凇",
+            "相 关 推 荐",
+            "评 论 39",
+        ])
+        self.assertEqual(t1, "艾慕杰宇宙圣诞节特辑")
+        self.assertEqual(u1, "雾夕凇")
+
+        # 2. Multi-line wrapped title + mixed CJK/ASCII
+        t2, u2 = qq_bridge.parse_qq_miniapp_ocr_lines([
+            "打开App，流畅又高清",
+            "超 长 标 题 Part 1",
+            "后 半 段 标 题 v",
+            "· 测 试 UP 主",
+            "评论 12",
+        ])
+        self.assertEqual(t2, "超长标题Part 1后半段标题")
+        self.assertEqual(u2, "测试UP主")
+
+        # 3. No anchors (loading / non-video page) -> ignored cleanly
+        self.assertEqual(qq_bridge.parse_qq_miniapp_ocr_lines(["哔 哩 哔 哩", "加 载 中"]), ("", ""))
+
+        # 4. find_video_by_title_and_up prefers exact (title + up) via UP fallback even when global search misses
+        with patch.object(server.client, "search_videos", return_value={
+            "code": 0,
+            "data": {"items": [{"aid": "111", "bvid": "BV1111111111", "title": "这期有点可爱", "up_name": "别的UP主"}]},
+        }), patch.object(server.client, "_request_json", return_value={
+            "code": 0,
+            "data": {"result": [{"mid": 9999, "uname": "垢嗜"}]},
+        }), patch.object(server.client, "get_up_videos", return_value={
+            "code": 0,
+            "data": {"items": [{"aid": "222", "bvid": "BV2222222222", "title": "这期有点可爱", "up_name": "垢嗜"}]},
+        }):
+            hit = server.client.find_video_by_title_and_up("这期有点可爱", "垢嗜")
+        self.assertEqual(hit["code"], 0)
+        self.assertEqual(hit["data"]["aid"], "222")
+        self.assertEqual(hit["data"]["up_name"], "垢嗜")
+
+        # 5. Low-similarity candidates must be rejected (no random wrong video!)
+        with patch.object(server.client, "search_videos", return_value={
+            "code": 0,
+            "data": {"items": [{"aid": "333", "bvid": "BV3333333333", "title": "完全无关的视频标题", "up_name": "陌生人"}]},
+        }), patch.object(server.client, "_request_json", return_value={"code": 0, "data": {"result": []}}):
+            miss = server.client.find_video_by_title_and_up("艾慕杰宇宙圣诞节特辑", "雾夕凇")
+        self.assertNotEqual(miss["code"], 0)
+
+    def test_deeplink_watch_config_toggle_preserves_fallback_browser(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "link_router.json"
+            with patch.object(server, "LINK_ROUTER_CONFIG_FILE", cfg_path):
+                server.save_link_router_config({"fallback_browser": r"C:\Windows\notepad.exe"})
+                st, _, body = self.request(
+                    "/api/deeplink/router",
+                    body={"action": "set_watch", "qq_miniapp_auto": False, "clipboard_auto": True},
+                )
+                self.assertEqual(st, 200)
+                d = json.loads(body)["data"]
+                self.assertFalse(d["qq_miniapp_auto"])
+                self.assertTrue(d["qq_miniapp_auto_close"])
+                self.assertTrue(d["clipboard_auto"])
+                self.assertEqual(d["fallback_browser"], r"C:\Windows\notepad.exe")

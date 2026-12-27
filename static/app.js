@@ -83,7 +83,7 @@
     prevView: "feed",
     loggedIn: false,
     user: null,
-    appVersion: "1.0.17",
+    appVersion: "1.0.18",
     imgOrigin: "",
     updateInfo: null,
     updatePollTimer: null,
@@ -7606,6 +7606,30 @@
     let suggestSeq = 0;
     let suggestItems = [];
     let suggestActiveIdx = -1;
+    let searchHotItems = [];
+    let searchHotLoadedAt = 0;
+    let searchHotFetching = false;
+    let searchHotExpanded = false;
+
+    const loadSearchHotwords = async (force = false) => {
+      if (searchHotFetching) return;
+      if (!force && searchHotItems.length && (Date.now() - searchHotLoadedAt) < 180000) return;
+      searchHotFetching = true;
+      try {
+        const res = await apiGet(`/api/search/hot?limit=30${force ? "&force=1" : ""}`);
+        if (res.code === 0 && Array.isArray(res.data?.items)) {
+          searchHotItems = res.data.items;
+          searchHotLoadedAt = Date.now();
+          if (document.activeElement === searchInputEl && !searchInputEl.value.trim()) {
+            renderSearchHistoryDropdown();
+          }
+        }
+      } finally {
+        searchHotFetching = false;
+      }
+    };
+    // Preload trending hotlist silently so opening the search box feels instantaneous
+    setTimeout(() => loadSearchHotwords(false), 900);
 
     const closeSearchDropdown = () => {
       searchDropEl?.classList.add("hidden");
@@ -7647,33 +7671,88 @@
       const list = loadSearchHistory();
       suggestItems = [];
       suggestActiveIdx = -1;
-      if (!list.length) {
-        closeSearchDropdown();
-        return;
+      if (!searchHotItems.length && !searchHotFetching) {
+        loadSearchHotwords(false);
       }
+
+      const historyHtml = list.length
+        ? `
+          <div class="sd-head">
+            <span>搜索历史</span>
+            <button type="button" class="sd-clear-btn" id="sdClearAllBtn">清空</button>
+          </div>
+          <div class="sd-history-chips">
+            ${list
+              .map(
+                (item) => `
+              <span class="sd-chip" data-term="${escapeHtml(item)}">
+                <span class="sd-chip-text">${escapeHtml(item)}</span>
+                <span class="sd-chip-del" data-del="${escapeHtml(item)}" title="删除">×</span>
+              </span>`
+              )
+              .join("")}
+          </div>
+          <div class="sd-divider"></div>`
+        : "";
+
+      const visibleHot = searchHotExpanded ? searchHotItems : searchHotItems.slice(0, 10);
+      const canExpandHot = searchHotItems.length > 10;
+      const hotBodyHtml = visibleHot.length
+        ? `<div class="sd-hot-list${searchHotExpanded ? " expanded" : ""}">
+            ${visibleHot
+              .map((h, i) => {
+                const rank = Number(h.rank || i + 1);
+                const rankCls = rank <= 3 ? ` r${rank}` : "";
+                let badgeHtml = "";
+                if (h.icon) {
+                  badgeHtml = `<img class="sd-hot-icon" src="${proxyImg(h.icon)}" alt="" />`;
+                } else if (h.word_type === 4) {
+                  badgeHtml = `<span class="sd-hot-badge new">新</span>`;
+                } else if (h.word_type === 5) {
+                  badgeHtml = `<span class="sd-hot-badge hot">热</span>`;
+                }
+                const heat = Number(h.heat_score || 0);
+                const heatText = heat >= 10000 ? `${(heat / 10000).toFixed(1)}万` : (heat > 0 ? String(heat) : "");
+                const heatHtml = searchHotExpanded && heatText ? `<span class="sd-hot-heat">${escapeHtml(heatText)}</span>` : "";
+                const tip = `${h.show_name || h.keyword}${heatText ? ` · 热度 ${heatText}` : ""}`;
+                return `
+                  <div class="sd-hot-item" data-term="${escapeHtml(h.keyword)}" title="${escapeHtml(tip)}">
+                    <span class="sd-hot-rank${rankCls}">${rank}</span>
+                    <span class="sd-hot-text">${escapeHtml(h.show_name || h.keyword)}</span>
+                    ${badgeHtml}
+                    ${heatHtml}
+                  </div>`;
+              })
+              .join("")}
+          </div>`
+        : `<div class="empty-tip" style="padding: 12px 0;">正在加载 B 站热搜榜...</div>`;
+
       searchDropEl.innerHTML = `
+        ${historyHtml}
         <div class="sd-head">
-          <span>搜索历史</span>
-          <button type="button" class="sd-clear-btn" id="sdClearAllBtn">清空</button>
+          <span>B 站热搜榜</span>
+          <div class="sd-head-actions">
+            ${canExpandHot ? `<button type="button" class="sd-clear-btn" id="sdToggleHotBtn">${searchHotExpanded ? "收起" : `完整热榜 (${searchHotItems.length})`}</button>` : ""}
+            <button type="button" class="sd-clear-btn" id="sdRefreshHotBtn">刷新</button>
+          </div>
         </div>
-        <div class="sd-history-chips">
-          ${list
-            .map(
-              (item) => `
-            <span class="sd-chip" data-term="${escapeHtml(item)}">
-              <span class="sd-chip-text">${escapeHtml(item)}</span>
-              <span class="sd-chip-del" data-del="${escapeHtml(item)}" title="删除">×</span>
-            </span>`
-            )
-            .join("")}
-        </div>
+        ${hotBodyHtml}
       `;
       searchDropEl.classList.remove("hidden");
 
       $("sdClearAllBtn")?.addEventListener("mousedown", (e) => {
         e.preventDefault();
         saveSearchHistory([]);
-        closeSearchDropdown();
+        renderSearchHistoryDropdown();
+      });
+      $("sdToggleHotBtn")?.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        searchHotExpanded = !searchHotExpanded;
+        renderSearchHistoryDropdown();
+      });
+      $("sdRefreshHotBtn")?.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        loadSearchHotwords(true);
       });
       searchDropEl.querySelectorAll(".sd-chip-del").forEach((delBtn) => {
         delBtn.addEventListener("mousedown", (e) => {
@@ -7689,6 +7768,12 @@
           if (e.target.closest(".sd-chip-del")) return;
           e.preventDefault();
           executeSearch(chip.dataset.term);
+        });
+      });
+      searchDropEl.querySelectorAll(".sd-hot-item").forEach((row) => {
+        row.addEventListener("mousedown", (e) => {
+          e.preventDefault();
+          executeSearch(row.dataset.term);
         });
       });
     };
@@ -10802,7 +10887,7 @@
     $("setPhoneTopmostSwitch")?.classList.toggle("on", Boolean(state.phoneTopmost));
 
     const verDesc = $("setVersionDesc");
-    if (verDesc) verDesc.textContent = `当前版本 v${state.appVersion || "1.0.17"}`;
+    if (verDesc) verDesc.textContent = `当前版本 v${state.appVersion || "1.0.18"}`;
     const histDesc = $("setSearchHistDesc");
     if (histDesc) {
       try {
@@ -10883,6 +10968,8 @@
     const pill = $("deeplinkStatusPill");
     const sel = $("deeplinkFallbackBrowser");
     const desc = $("deeplinkDesc");
+    const setBtn = $("deeplinkSetDefaultBtn");
+    const diagEl = $("deeplinkDiag");
     if (!pill && !sel) return;
     try {
       const res = await apiGet("/api/deeplink/status");
@@ -10900,10 +10987,37 @@
           pill.classList.add("pending");
         }
       }
+      if (setBtn) {
+        setBtn.textContent = d.is_default_https
+          ? "打开系统默认应用设置"
+          : "设为系统默认链接路由（推荐 · 零闪烁）";
+      }
       if (desc) {
         desc.innerHTML = d.is_default_https
-          ? "当前已由 <strong>BiliPC 链接路由</strong> 接管系统链接：在 QQ 点击 B 站分享卡片将<strong>零闪烁直达 BiliPC</strong>，其他网页自动交回下方浏览器。"
-          : "已自动注册 <code>bilipc://</code> 协议。点击下方「设为系统默认链接路由」（零闪烁直达）或「导出浏览器跳转扩展」，即可让 QQ 里的 B 站分享卡片自动跳到 BiliPC；也可在界面内随时 <code>Ctrl+V</code> 粘贴链接直达。";
+          ? "当前已由 <strong>BiliPC 链接路由</strong> 接管系统链接：QQ 网址链接、<code>c.pc.qq.com</code> 中转页与 <strong>QQ「哔哩哔哩」小程序卡片</strong>均会自动转入 BiliPC 播放，其他网页秒交回下方浏览器。"
+          : "已自动注册 <code>bilipc://</code> 协议，且已开启 <strong>QQ「哔哩哔哩」小程序弹窗自动转跳</strong>（BiliPC 运行期间点击 QQ 里的 B 站小程序卡片会自动识别并转入播放）。也可设为系统默认链接路由或导出浏览器扩展接管普通网页链接。";
+      }
+      $("setQqMiniappAutoSwitch")?.classList.toggle("on", d.qq_miniapp_auto !== false);
+      $("setQqMiniappCloseSwitch")?.classList.toggle("on", d.qq_miniapp_auto_close !== false);
+      $("setClipboardAutoSwitch")?.classList.toggle("on", Boolean(d.clipboard_auto));
+      if (diagEl) {
+        const routes = Array.isArray(d.recent_routes) ? d.recent_routes : [];
+        if (routes.length) {
+          const latest = routes[0];
+          const actMap = {
+            bilipc_running: "已直达 BiliPC",
+            bilipc_cold: "已拉起 BiliPC",
+            forward_browser: "已转交浏览器",
+            selftest: "路由自检通过",
+            qq_miniapp: "QQ小程序自动转跳",
+            clipboard: "剪贴板自动接管",
+          };
+          const tStr = latest.ts ? new Date(latest.ts * 1000).toLocaleTimeString() : "";
+          diagEl.textContent = `最近路由 (${tStr})：${actMap[latest.action] || latest.action} · ${latest.unwrapped_url || latest.raw_url || ""}`;
+          diagEl.classList.remove("hidden");
+        } else {
+          diagEl.classList.add("hidden");
+        }
       }
       if (sel && Array.isArray(d.browsers)) {
         sel.innerHTML = d.browsers
@@ -11130,6 +11244,18 @@
       toast(res.message || "已打开 Windows 默认应用设置");
       setTimeout(refreshDeepLinkStatus, 1500);
     });
+    $("deeplinkTestBtn")?.addEventListener("click", async () => {
+      const btn = $("deeplinkTestBtn");
+      if (btn) btn.disabled = true;
+      toast("正在通过 Windows 系统协议实测 https 链接跳转...");
+      try {
+        const res = await apiPost("/api/deeplink/router", { action: "test" });
+        toast(res.message || (res.code === 0 ? "路由测试通过" : "路由测试未通过"));
+        refreshDeepLinkStatus();
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
     $("deeplinkExportExtBtn")?.addEventListener("click", async () => {
       const res = await apiPost("/api/deeplink/export-extension", {});
       toast(res.code === 0 ? "已导出浏览器跳转扩展文件夹，拖进扩展页即可启用" : (res.message || "导出失败"));
@@ -11143,6 +11269,38 @@
       await apiPost("/api/deeplink/router", { action: "set_browser", browser });
       toast("已更新非 B 站网页回退浏览器");
     });
+    const bindWatchSwitch = (elId, field, onMsg, offMsg) => {
+      $(elId)?.addEventListener("click", async () => {
+        const el = $(elId);
+        const next = !el.classList.contains("on");
+        el.classList.toggle("on", next);
+        const res = await apiPost("/api/deeplink/router", { action: "set_watch", [field]: next });
+        if (res.code === 0) {
+          toast(next ? onMsg : offMsg);
+        } else {
+          el.classList.toggle("on", !next);
+          toast(res.message || "保存失败");
+        }
+      });
+    };
+    bindWatchSwitch(
+      "setQqMiniappAutoSwitch",
+      "qq_miniapp_auto",
+      "已开启 QQ「哔哩哔哩」小程序弹窗自动转跳",
+      "已关闭 QQ 小程序弹窗自动转跳"
+    );
+    bindWatchSwitch(
+      "setQqMiniappCloseSwitch",
+      "qq_miniapp_auto_close",
+      "转跳后将自动关闭 QQ 小程序弹窗",
+      "转跳后将保留 QQ 小程序弹窗"
+    );
+    bindWatchSwitch(
+      "setClipboardAutoSwitch",
+      "clipboard_auto",
+      "已开启剪贴板 B 站链接自动接管",
+      "已关闭剪贴板自动接管"
+    );
     const runQuickLinkOpen = async () => {
       const inp = $("deeplinkQuickInput");
       if (!inp) return;
@@ -11623,8 +11781,8 @@
       pollPendingDeepLinks();
     });
     setInterval(() => {
-      if (!document.hidden) pollPendingDeepLinks();
-    }, 1800);
+      pollPendingDeepLinks();
+    }, 900);
     window.addEventListener("beforeunload", () => {
       if (navigator.sendBeacon) navigator.sendBeacon("/api/bye");
     });
