@@ -176,7 +176,7 @@ def trigger_self_restart() -> dict[str, Any]:
     threading.Thread(target=_do_restart, daemon=True).start()
     return {"code": 0, "message": "正在重启 BiliPC 以应用显卡硬件超分配置..."}
 
-APP_VERSION = "1.0.18"
+APP_VERSION = "1.0.19"
 GITHUB_REPO = "shennaiqile-stack/BiliPC"
 ALLOWED_UPDATE_HOSTS = (
     "github.com",
@@ -2526,7 +2526,13 @@ class BiliRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/video":
             aid = q("aid", "")
             bvid = q("bvid", "")
-            res = client.get_video_detail(aid=aid, bvid=bvid)
+            res = client.get_video_detail(aid=aid, bvid=bvid, brief=q("brief", "0") == "1")
+            self._send_json(_filter_blocked_response(res, "related"))
+            return
+
+        if path == "/api/video/related":
+            related = client.get_video_related(q("aid", ""))
+            res = {"code": 0, "data": {"related": related}}
             self._send_json(_filter_blocked_response(res, "related"))
             return
 

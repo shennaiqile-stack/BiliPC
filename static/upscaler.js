@@ -160,12 +160,8 @@
       this.gl = null;
       this.program = null;
       this.texture = null;
-      this.supported = false;
+      this.supported = null; // Probe WebGL only when this player first needs it.
       this._ro = null;
-
-      this._initGL();
-      window.addEventListener("resize", () => this.resize());
-      this._observeParent();
     }
 
     _observeParent() {
@@ -188,16 +184,7 @@
       const next = Boolean(flag);
       if (next === this.suspended) return;
       this.suspended = next;
-      if (this.suspended) {
-        this._cancelLoop();
-        this.canvas.classList.add("hidden");
-        return;
-      }
-      if (!this.supported || this.mode === "off") return;
-      this.lastVW = 0;
-      this.lastVH = 0;
-      this.resize(true);
-      if (!this.rafId && !this.rvfcId) this._loop();
+      this._sync();
     }
 
     setVideo(newVideo) {
@@ -205,18 +192,12 @@
       const changed = newVideo !== this.video;
       this._cancelLoop();
       this.video = newVideo;
-      if (changed) this._observeParent();
-      this.lastVW = 0;
-      this.lastVH = 0;
-      if (!this.supported || this.mode === "off" || this.suspended) {
-        this.canvas.classList.add("hidden");
-        return;
-      }
-      this.resize(true);
-      if (!this.rafId && !this.rvfcId) this._loop();
+      if (changed && this.supported) this._observeParent();
+      this._sync();
     }
 
     _initGL() {
+      this.supported = false;
       const gl = this.canvas.getContext("webgl2", {
         alpha: false,
         antialias: false,
@@ -273,23 +254,31 @@
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       this.texture = tex;
       this.supported = true;
+      window.addEventListener("resize", () => this.resize());
+      this._observeParent();
     }
 
     _cancelLoop() {
-      if (this.rafId) {
+      if (this.rafId !== null) {
         cancelAnimationFrame(this.rafId);
         this.rafId = null;
       }
-      if (this.rvfcId && this.video && typeof this.video.cancelVideoFrameCallback === "function") {
+      if (this.rvfcId !== null && this.video && typeof this.video.cancelVideoFrameCallback === "function") {
         try { this.video.cancelVideoFrameCallback(this.rvfcId); } catch {}
         this.rvfcId = null;
       }
     }
 
     setMode(mode, split = this.split) {
-      this.mode = mode || "off";
+      this.mode = ["cas_std", "cas_high", "anime"].includes(mode) ? mode : "off";
       this.split = Boolean(split);
-      if (!this.supported || this.mode === "off" || this.suspended) {
+      this._sync();
+    }
+
+    _sync() {
+      const active = this.mode !== "off" && !this.suspended;
+      if (active && this.supported === null) this._initGL();
+      if (!active || !this.supported) {
         this.canvas.classList.add("hidden");
         this._cancelLoop();
         return;
@@ -300,11 +289,11 @@
       this.lastVW = 0;
       this.lastVH = 0;
       this.resize(true);
-      if (!this.rafId && !this.rvfcId) this._loop();
+      if (this.rafId === null && this.rvfcId === null) this._loop();
     }
 
     resize(redrawNow = false) {
-      if (!this.gl || this.mode === "off" || this.suspended) return;
+      if (!this.supported || this.mode === "off" || this.suspended) return;
       const parent = this.video?.parentElement;
       if (!parent) return;
       const vw = this.video.videoWidth;
@@ -349,12 +338,14 @@
         bufferReset = true;
       }
       this.gl.viewport(0, 0, targetW, targetH);
+      this.lastVW = vw;
+      this.lastVH = vh;
       if ((bufferReset || redrawNow) && this.video.readyState >= 2) {
-        this._drawFrame(true);
+        this._drawFrame();
       }
     }
 
-    _drawFrame(fromResize = false) {
+    _drawFrame() {
       if (this.mode === "off" || this.suspended) {
         this.canvas.classList.add("hidden");
         return;
@@ -364,10 +355,10 @@
         this.canvas.classList.add("hidden");
         return;
       }
-      if (!fromResize && (v.videoWidth !== this.lastVW || v.videoHeight !== this.lastVH)) {
-        this.lastVW = v.videoWidth;
-        this.lastVH = v.videoHeight;
-        this.resize(false);
+      if (v.videoWidth !== this.lastVW || v.videoHeight !== this.lastVH) {
+        // resize(true) paints the resized frame, including the first decoded one.
+        this.resize(true);
+        return;
       }
 
       const gl = this.gl;

@@ -101,6 +101,7 @@ class BiliClient:
         self._wbi_keys_ts: float = 0.0
         self._wbi_lock = threading.Lock()
         self._buvid_lock = threading.Lock()
+        self._status_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
         self._load_session()
 
     def _load_session(self) -> None:
@@ -719,7 +720,36 @@ class BiliClient:
             cache[aid_s] = tags
         return list(tags)
 
-    def get_video_detail(self, aid: str = "", bvid: str = "") -> dict[str, Any]:
+    def get_video_related(self, aid: str) -> list[dict[str, Any]]:
+        if not aid:
+            return []
+        res = self._request_json(
+            "https://api.bilibili.com/x/web-interface/archive/related",
+            params={"aid": str(aid)},
+            use_web_ua=True,
+            use_cookie=True,
+        )
+        if res.get("code") != 0 or not isinstance(res.get("data"), list):
+            return []
+        return [
+            {
+                "aid": str(r.get("aid", "")),
+                "bvid": r.get("bvid", ""),
+                "cid": str(r.get("cid", "")),
+                "title": r.get("title", ""),
+                "cover": r.get("pic", ""),
+                "duration_sec": r.get("duration", 0),
+                "up_id": str((r.get("owner") or {}).get("mid", "")),
+                "up_name": (r.get("owner") or {}).get("name", ""),
+                "tname": r.get("tname", ""),
+                "views": (r.get("stat") or {}).get("view", 0),
+                "danmaku": (r.get("stat") or {}).get("danmaku", 0),
+                "pubdate": int(r.get("pubdate") or r.get("ctime") or 0),
+            }
+            for r in res["data"][:16]
+        ]
+
+    def get_video_detail(self, aid: str = "", bvid: str = "", *, brief: bool = False) -> dict[str, Any]:
         params: dict[str, Any] = {}
         if bvid:
             params["bvid"] = bvid
@@ -743,45 +773,19 @@ class BiliClient:
         )
         related = []
         tags: list[dict[str, Any]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            tags_fut = pool.submit(self.get_video_tags, aid_str)
-            rel_fut = (
-                pool.submit(
-                    self._request_json,
-                    "https://api.bilibili.com/x/web-interface/archive/related",
-                    params={"aid": aid_str},
-                    use_web_ua=True,
-                    use_cookie=True,
-                )
-                if not is_vertical_dim
-                else None
-            )
-            try:
-                tags = tags_fut.result(timeout=5)
-            except Exception:
-                tags = []
-            if rel_fut is not None:
+        if not brief:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                tags_fut = pool.submit(self.get_video_tags, aid_str)
+                rel_fut = None if is_vertical_dim else pool.submit(self.get_video_related, aid_str)
                 try:
-                    rel_res = rel_fut.result(timeout=8)
+                    tags = tags_fut.result(timeout=5)
                 except Exception:
-                    rel_res = {}
-                for r in (rel_res.get("data") or [])[:16]:
-                    related.append(
-                        {
-                            "aid": str(r.get("aid", "")),
-                            "bvid": r.get("bvid", ""),
-                            "cid": str(r.get("cid", "")),
-                            "title": r.get("title", ""),
-                            "cover": r.get("pic", ""),
-                            "duration_sec": r.get("duration", 0),
-                            "up_id": str((r.get("owner") or {}).get("mid", "")),
-                            "up_name": (r.get("owner") or {}).get("name", ""),
-                            "tname": r.get("tname", ""),
-                            "views": (r.get("stat") or {}).get("view", 0),
-                            "danmaku": (r.get("stat") or {}).get("danmaku", 0),
-                            "pubdate": int(r.get("pubdate") or r.get("ctime") or 0),
-                        }
-                    )
+                    tags = []
+                if rel_fut is not None:
+                    try:
+                        related = rel_fut.result(timeout=8)
+                    except Exception:
+                        related = []
 
         pages = [
             {
@@ -2522,41 +2526,25 @@ class BiliClient:
                 "code": 0,
                 "data": {"liked": False, "coins": 0, "favoured": False, "following": False},
             }
-        r_like = self._request_json(
-            "https://api.bilibili.com/x/web-interface/archive/has/like",
-            params={"aid": str(aid)},
-            use_web_ua=True,
-            use_cookie=True,
-        )
-        r_coin = self._request_json(
-            "https://api.bilibili.com/x/web-interface/archive/coins",
-            params={"aid": str(aid)},
-            use_web_ua=True,
-            use_cookie=True,
-        )
-        r_fav = self._request_json(
-            "https://api.bilibili.com/x/v2/fav/video/favoured",
-            params={"aid": str(aid)},
-            use_web_ua=True,
-            use_cookie=True,
-        )
-        following = False
-        if up_mid and str(up_mid).isdigit():
-            r_rel = self._request_json(
-                "https://api.bilibili.com/x/relation",
-                params={"fid": str(up_mid)},
-                use_web_ua=True,
-                use_cookie=True,
+
+        def query(path: str, **params: str) -> dict[str, Any]:
+            return self._request_json(
+                f"https://api.bilibili.com/x/{path}", params=params, use_web_ua=True, use_cookie=True
             )
-            attr = (r_rel.get("data") or {}).get("attribute", 0)
-            following = attr in (2, 6)
+
+        # Share the four slots across videos, including rapid swipes in Story mode.
+        pool = self._status_pool
+        like = pool.submit(query, "web-interface/archive/has/like", aid=str(aid))
+        coin = pool.submit(query, "web-interface/archive/coins", aid=str(aid))
+        fav = pool.submit(query, "v2/fav/video/favoured", aid=str(aid))
+        rel = pool.submit(query, "relation", fid=str(up_mid)) if up_mid and str(up_mid).isdigit() else None
         return {
             "code": 0,
             "data": {
-                "liked": r_like.get("data") == 1,
-                "coins": (r_coin.get("data") or {}).get("multiply", 0),
-                "favoured": bool((r_fav.get("data") or {}).get("favoured")),
-                "following": following,
+                "liked": like.result().get("data") == 1,
+                "coins": (coin.result().get("data") or {}).get("multiply", 0),
+                "favoured": bool((fav.result().get("data") or {}).get("favoured")),
+                "following": rel is not None and (rel.result().get("data") or {}).get("attribute") in (2, 6),
             },
         }
 

@@ -48,12 +48,17 @@ function setup() {
   };
   vm.runInNewContext(source.replace("  boot();", `
     globalThis.app = { state, initNetworkSettings, switchView, loadFeed, loadPopular, loadSearch, loadSimpleList,
+      bindMessageEvents, openDmConversation, loadMsgFeed, refreshStatus,
+      generateQr, closeLoginModal,
       renderCards, openLivePlayer, closeLivePlayer, pollLiveChat, loadLiveSchedule,
       loadAnimeIndex, loadAnimeTimeline, loadAnimeCurrentTab, openAnimePlayer, playAnimeEpisode,
       tryPlayNextAnimeEpisode, restorePlayer, runStoryMusicRecognition,
+      loadStoryBatch,
+      bindStoryReactions, loadStoryUserStatus, saveFavModal, closeFavModal,
       getStoryVideo, pauseStoryByUser, playCurrentStory, preloadUpcomingStories, preloadStoryItem, storyPreloadCache,
       flushStoryWork, summarizeStoryTimings, initStoryMusicForItem, cancelStoryMusicRecognition, stepStory,
       openPlayer, handlePlayerBack, loadMainVideoStream, closePlayer, initSteinVideo, loadSteinEdge,
+      openDownloadModal, closeDownloadModal, bindDownloadEvents, refreshDownloadsView,
       uploadCommentFiles, clearCommentDraftImages, hasUploadingCommentImages, getReadyCommentDraftImages,
       setMainDanmaku(engine) { mainDanmaku = engine; }, setMediaSource, clearMediaSource };
   `), context);
@@ -68,6 +73,93 @@ function setup() {
 const room = (room_id, qn = 80) => ({
   room_id, live_status: 1, hls_url: "https://example.com/" + qn + ".m3u8",
   current_qn: qn, qualities: [{ qn, desc: String(qn) }],
+});
+
+test("late messages and notifications never replace the current conversation or tab", async () => {
+  const a = setup();
+  a.state.loggedIn = true;
+  const first = a.openDmConversation({ talker_id: "1", uname: "A" });
+  const second = a.openDmConversation({ talker_id: "2", uname: "B" });
+  a.requests[1].reply({ items: [{ text: "current chat" }] });
+  await second;
+  a.requests[0].reply({ items: [{ text: "old chat" }] });
+  await first;
+  assert.equal(a.get("msgChatPeerName").textContent, "B");
+  assert.match(a.get("msgChatBody").children[0].children[0].innerHTML, /current chat/);
+
+  const reply = a.loadMsgFeed("reply");
+  const sys = a.loadMsgFeed("sys");
+  a.requests.find(r => r.url.endsWith("kind=sys")).reply({ items: [{ content: "current tab" }] });
+  await sys;
+  a.requests.find(r => r.url.endsWith("kind=reply")).fail();
+  await reply;
+  assert.match(a.get("msgFeedList").children[0].children[0].innerHTML, /current tab/);
+});
+
+test("DM sends stay with their recipient and failed drafts survive switching chats", async () => {
+  const a = setup();
+  a.state.loggedIn = true;
+  a.bindMessageEvents();
+  const input = a.get("msgDmInput");
+  const open = id => a.openDmConversation({ talker_id: id });
+  const send = () => a.get("msgDmForm").submit({ preventDefault() {} });
+  open("1");
+  input.value = "first";
+  const first = send();
+  assert.deepEqual(a.requests[1].body, { talker_id: "1", text: "first" });
+  open("2");
+  assert.equal(input.value, "");
+  input.value = "second";
+  a.requests[1].reply({});
+  await first;
+  assert.equal(input.value, "second");
+  assert.equal(a.requests.length, 3, "no refresh of the unrelated chat");
+  const second = send();
+  open("1");
+  assert.equal(input.value, "");
+  open("2");
+  assert.equal(input.disabled, true);
+  await send();
+  assert.equal(a.requests.length, 6, "cannot send the same draft twice");
+  open("1");
+  a.requests[3].fail();
+  await second;
+  open("2");
+  assert.equal(input.value, "second");
+  assert.equal(input.disabled, false);
+  input.focus = () => {};
+  const retry = send();
+  a.requests.at(-1).reply({});
+  await retry;
+  assert.equal(input.value, "");
+  assert.match(a.requests.at(-1).url, /session_msgs\?talker_id=2$/);
+});
+
+test("switching accounts clears DM drafts and invalidates pending messages for the same recipient", async () => {
+  const a = setup();
+  a.bindMessageEvents();
+  const login = async mid => {
+    const status = a.refreshStatus();
+    a.requests.at(-1).reply({ logged_in: true, mid });
+    await status;
+  };
+  await login(100);
+  const peer = { talker_id: "1" };
+  const first = a.openDmConversation(peer);
+  const input = a.get("msgDmInput");
+  input.value = "old account";
+  const sending = a.get("msgDmForm").submit({ preventDefault() {} });
+  await login(200);
+  assert.equal(a.state.msgActivePeer, null);
+  a.openDmConversation(peer);
+  assert.equal(input.value, "");
+  assert.equal(input.disabled, false);
+  input.value = "new account";
+  a.requests[1].reply({ items: [{ text: "private" }] });
+  a.requests[2].reply({});
+  await Promise.all([first, sending]);
+  assert.equal(input.value, "new account");
+  assert.equal(a.get("msgChatBody").children.length, 0);
 });
 
 test("a new view can start before the previous request finishes", async () => {
@@ -163,13 +255,78 @@ test("interrupted refresh preserves the cursor of the cached feed", async () => 
   await initial;
   const refresh = a.loadFeed(true);
   a.switchView("feed");
-  a.requests[1].reply({ items: [], next_idx: 0 });
-  await refresh;
+  assert.equal(a.get("refreshBtn").disabled, false);
   const more = a.loadFeed(false);
+  a.requests[1].reply({ items: [{ aid: "stale" }], next_idx: 0 });
+  await refresh;
+  assert.equal(a.get("refreshBtn").disabled, true);
   assert.match(a.requests[2].url, /idx=64&pull=false&flush=1&/);
   a.requests[2].reply({ items: [{ aid: "next" }], next_idx: 102 });
   await more;
   assert.equal(a.state.feedCache.length, 2);
+});
+
+test("failed and empty refreshes keep the original cards, scroll position and pagination cursor", async () => {
+  const a = setup();
+  const first = a.loadFeed(true);
+  a.requests[0].reply({ items: [{ aid: "1" }], next_idx: 56 });
+  await first;
+  const grid = a.get("videoGrid"), cards = grid.children[0];
+  a.get("gridView").scrollTop = 320;
+  for (const fail of [true, false]) {
+    const before = a.requests.length;
+    const refresh = a.loadFeed(true);
+    await a.loadFeed(true);
+    await a.loadFeed(false);
+    assert.equal(a.requests.length, before + 1);
+    assert.equal(a.get("refreshBtn").disabled, true);
+    assert.equal(grid.children[0], cards);
+    if (fail) a.requests[before].fail();
+    else a.requests[before].reply({ items: [], next_idx: 0 });
+    await refresh;
+    assert.equal(grid.children[0], cards);
+    assert.equal(a.get("gridView").scrollTop, 320);
+    assert.equal(a.get("refreshBtn").disabled, false);
+    assert.equal(grid.getAttribute("aria-busy"), "false");
+    assert.equal(a.state.feedCache[0].aid, "1");
+    assert.equal(a.state.feedIdx, 56);
+    assert.equal(a.state.feedFlush, 1);
+  }
+});
+
+test("the first-page feed retry button preserves the login event and replaces loading placeholders", async () => {
+  const a = setup();
+  const grid = a.get("videoGrid"), retry = {};
+  grid.querySelector = selector => selector === ".grid-retry" ? retry : null;
+  const first = a.loadFeed(true, 1);
+  assert.match(grid.innerHTML, /feed-skeleton/);
+  a.requests[0].fail();
+  await first;
+  assert.match(grid.innerHTML, /grid-retry/);
+  assert.equal(a.get("refreshBtn").disabled, false);
+  const second = retry.onclick();
+  assert.equal(a.requests[1].url, a.requests[0].url);
+  a.requests[1].reply({ items: [{ aid: "2" }] });
+  await second;
+  assert.equal(grid.children[0].children[0].dataset.aid, "2");
+  assert.equal(a.get("refreshBtn").disabled, false);
+});
+
+test("feed pagination deduplicates numeric and string IDs until a successful refresh", async () => {
+  const a = setup();
+  async function load(reset, ids, next_idx) {
+    const request = a.loadFeed(reset);
+    a.requests.at(-1).reply({ items: ids.map(aid => ({ aid })), next_idx });
+    await request;
+  }
+  await load(true, [1, "1", 2], 20);
+  await load(false, ["2", 3, "3"], 40);
+  await load(false, [3], 60);
+  assert.equal(a.state.feedIdx, 60);
+  assert.deepEqual(Array.from(a.state.feedCache, item => item.aid), [1, 2, 3]);
+  assert.deepEqual(a.get("videoGrid").children.flatMap(batch => batch.children.map(c => c.dataset.aid)), [1, 2, 3]);
+  await load(true, [2, 1], 10);
+  assert.deepEqual(Array.from(a.state.feedCache, item => item.aid), [2, 1]);
 });
 
 test("a failed first page leaves the loading state and allows retry", async () => {
@@ -229,6 +386,43 @@ test("returning before the next video loads ignores its late detail response", a
   assert.equal(a.state.playerStack.length, 0);
 });
 
+test("retrying a failed video detail keeps the original return destination", async () => {
+  const a = setup();
+  const first = a.openPlayer("1");
+  a.requests[0].reply(detail("1", "11"));
+  await first;
+  const second = a.openPlayer("2", "", "22", true);
+  a.requests.at(-1).fail();
+  await second;
+  assert.equal(a.get("playerErrorTitle").textContent, "视频信息加载失败");
+  const retry = a.get("playerRetryBtn").onclick();
+  a.requests.at(-1).reply(detail("2", "22"));
+  await retry;
+  assert.equal(a.get("playerRetryBtn").onclick, null);
+  assert.equal(a.get("playerTitle").textContent, "video 2");
+  assert.equal(a.state.playerStack.length, 1);
+  assert.equal(a.state.playerStack[0].aid, "1");
+});
+
+test("stream retry reuses pending metadata and a failed quality switch keeps the video", async () => {
+  const a = setup();
+  Object.assign(a.state, { playerOpen: true, playerAid: "1", playerCid: "11" });
+  const first = a.loadMainVideoStream("1", "11", 21, true);
+  streamsFor(a)[0].fail();
+  await first;
+  assert.equal(a.get("playerErrorTitle").textContent, "暂时无法播放");
+  const before = a.requests.length;
+  const retry = a.get("playerRetryBtn").onclick();
+  assert.equal(a.requests.length, before + 1);
+  streamsFor(a)[1].reply(video("source"));
+  await retry;
+  const change = a.loadMainVideoStream("1", "11", 31, false);
+  streamsFor(a)[2].fail();
+  await change;
+  assert.match(a.get("mainVideo").src, /source$/);
+  assert.equal(a.get("playerRetryBtn").onclick, null);
+});
+
 test("a late part cannot replace the active video or its danmaku", async () => {
   const a = setup();
   const shown = [];
@@ -266,7 +460,7 @@ test("leaving a video stops playback and never attributes its progress to an uno
   const a = setup();
   Object.assign(a.state, { playerOpen: true, playerAid: "1", playerCid: "11", loggedIn: true });
   const playing = a.loadMainVideoStream("1", "11");
-  a.requests.at(-1).reply(video("one"));
+  streamsFor(a)[0].reply(video("one"));
   await playing;
   a.get("mainVideo").currentTime = 47;
   a.openPlayer("2", "", "22", true);
@@ -277,6 +471,34 @@ test("leaving a video stops playback and never attributes its progress to an uno
   const history = a.requests.filter(r => r.url === "/api/history/report").map(r => r.body);
   assert.equal(history.at(-1).aid, "1");
   assert.equal(history.at(-1).progress, 47);
+});
+
+test("a regular video requests playback first, then side content once, ignoring stale results", async () => {
+  const a = setup();
+  const open = a.openPlayer("1");
+  assert.match(a.requests[0].url, /brief=1/);
+  a.requests[0].reply(detail("1", "11"));
+  await open;
+  assert.match(a.requests[1].url, /^\/api\/playurl\?/);
+  const extras = () => a.requests.filter(r => /^\/api\/video\/(tags|related)\?/.test(r.url));
+  assert.equal(extras().length, 0);
+  streamsFor(a)[0].reply(video("one"));
+  await tick();
+  a.get("mainVideo").loadeddata();
+  a.fire(1000);
+  assert.equal(extras().length, 2);
+  const next = a.openPlayer("2");
+  a.requests.at(-1).reply(detail("2", "22"));
+  await next;
+  a.fire(1000);
+  assert.equal(extras().length, 4);
+  for (const i of [2, 0]) {
+    const name = i ? "current" : "stale";
+    for (const req of extras().slice(i, i+2)) req.reply({tags:[name], related:[{title:name}]});
+    await tick();
+  }
+  assert.match(a.get("playerRelatedPanel").innerHTML, /current/);
+  assert.equal(a.get("playerTagsBar").children[0].textContent, "# current");
 });
 
 test("interactive video keeps the latest story choice", async () => {
@@ -469,6 +691,178 @@ function storySetup() {
   return { ...a, items, video };
 }
 
+test("late interactions on a previous story never change the next video or uploader", async () => {
+  const a = storySetup();
+  a.bindStoryReactions();
+  a.state.storyUpMid = "101";
+  const buttons = ["storyLikeBtn", "storyCoinBtn", "storyTripleBtn", "storyWatchLaterBtn", "storyFollowBtn"];
+  const pending = buttons.map(id => a.get(id).click());
+  assert.deepEqual(a.requests.map(r => r.body.aid || r.body.fid), ["1", "1", "1", "1", "101"]);
+  a.state.storyIndex = 1;
+  a.state.storyUpMid = "102";
+  const writes = [];
+  for (const id of [...buttons, "storyFavBtn"]) {
+    a.get(id).classList.toggle = a.get(id).classList.add = () => writes.push(id);
+  }
+  a.requests.forEach(r => r.reply({}));
+  await Promise.all(pending);
+  assert.deepEqual(writes, []);
+  assert.equal(a.state.storyFollowing, false);
+  assert.equal(a.get("toastContainer").children.length, 0);
+});
+
+test("a delayed initial story status preserves successful interactions and fills untouched fields", async () => {
+  const a = storySetup();
+  a.bindStoryReactions();
+  Object.assign(a.state, { loggedIn:true, storyUpMid:"101" });
+  const selected = {};
+  for (const id of ["storyLikeBtn", "storyFavBtn", "storyCoinBtn"]) {
+    a.get(id).classList.toggle = (_, value) => { selected[id] = value; };
+  }
+  const status = a.loadStoryUserStatus("1", "101");
+  const like = a.get("storyLikeBtn").click();
+  const follow = a.get("storyFollowBtn").click();
+  a.requests[1].reply({});
+  a.requests[2].reply({});
+  await Promise.all([like, follow]);
+  a.requests[0].reply({liked:false, coins:1, favoured:true, following:false});
+  await status;
+  assert.deepEqual(selected, {storyLikeBtn:true, storyFavBtn:true, storyCoinBtn:true});
+  assert.equal(a.state.storyFollowing, true);
+  const unfollow = a.get("storyFollowBtn").click();
+  assert.deepEqual(a.requests[3].body, {fid:"101", act:2});
+  a.requests[3].reply({});
+  await unfollow;
+  assert.equal(a.state.storyFollowing, false);
+});
+
+test("stale favorite lists and saves cannot overwrite a replacement dialog or star another story", async () => {
+  const a = storySetup();
+  a.bindStoryReactions();
+  a.state.loggedIn = true;
+  const star = a.get("storyFavBtn");
+  const writes = [];
+  star.classList.toggle = (_, value) => writes.push(value);
+  const first = star.click();
+  a.closeFavModal();
+  const second = star.click();
+  await a.saveFavModal();
+  assert.equal(a.requests.length, 2);
+  a.requests[1].reply({folders:[{id:2,title:"current"}]});
+  await second;
+  a.requests[0].reply({folders:[{id:1,title:"stale",fav_state:1}]});
+  await first;
+  const list = a.get("favFolderList");
+  assert.match(list.innerHTML, /current/);
+  list.querySelectorAll = () => [{value:"2"}];
+  const save = a.saveFavModal();
+  await a.saveFavModal();
+  assert.equal(a.requests.length, 3);
+  assert.deepEqual(a.requests[2].body, {aid:"1", add_media_ids:"2", del_media_ids:""});
+  a.closeFavModal();
+  a.state.storyIndex = 1;
+  const third = star.click();
+  a.requests[2].reply({});
+  await save;
+  assert.deepEqual(writes, []);
+  a.requests[3].reply({folders:[{id:2,title:"next"}]});
+  await third;
+  const currentSave = a.saveFavModal();
+  a.requests[4].reply({});
+  await currentSave;
+  assert.deepEqual(writes, [true]);
+});
+
+test("an empty story screen allows retries after errors and empty responses", async () => {
+  const a = storySetup();
+  a.state.storyList = [];
+  const initial = a.loadStoryBatch("12", true);
+  a.requests[0].fail();
+  await initial;
+  const retry = a.get("storyRetryBtn");
+  assert.equal(a.get("storyErrorTitle").textContent, "短视频加载失败");
+  const second = retry.onclick();
+  assert.match(a.requests[1].url, /^\/api\/story\?aid=12&/);
+  assert.equal(retry.onclick, null);
+  a.requests[1].reply({items:[]});
+  await second;
+  assert.equal(a.get("storyErrorTitle").textContent, "暂无短视频");
+  const third = retry.onclick();
+  a.requests[2].reply({items: a.items});
+  await third;
+  assert.equal(retry.onclick, null);
+  assert.equal(a.get("storyCounter").textContent, "1 / 12");
+  assert.equal(streamsFor(a).length, 1);
+});
+
+test("story playback retry requests the failed clip and is discarded on a switch", async () => {
+  const a = storySetup();
+  const open = a.playCurrentStory();
+  streamsFor(a)[0].fail();
+  await open;
+  assert.equal(a.get("storyErrorTitle").textContent, "暂时无法播放");
+  const retry = a.get("storyRetryBtn");
+  const second = retry.onclick();
+  assert.equal(retry.onclick, null);
+  assert.match(streamsFor(a)[1].url, /^\/api\/playurl\?aid=1&/);
+  a.state.storyIndex = 1;
+  a.playCurrentStory();
+  streamsFor(a)[1].fail();
+  await second;
+  assert.equal(retry.onclick, null);
+});
+
+test("a feed story starts its video first and keeps metadata from its own queue", async () => {
+  const a = storySetup();
+  const open = a.loadStoryBatch("42", true, {aid:"42", cid:"73", title:"brief"});
+  assert.equal(a.requests.length, 1);
+  assert.match(a.requests[0].url, /^\/api\/playurl\?aid=42&cid=73/);
+  a.fire(140);
+  await tick();
+  assert.match(a.requests[1].url, /^\/api\/story\?aid=42&/);
+  a.requests[1].reply({items:[{aid:"42",owner:{name:"author"},stat:{like:99}}, ...a.items]});
+  await open;
+  assert.equal(a.get("storyUpName").textContent,"@author");
+  assert.equal(a.get("storyLikeNum").textContent,"99");
+  assert.equal(a.state.storyList.length, a.items.length + 1);
+  assert.equal(a.state.storyFetching, false);
+});
+
+test("superseded story batches cannot release or replace a newer queue", async () => {
+  const a = storySetup();
+  const first = a.loadStoryBatch("1", true, a.items[0]);
+  a.fire(140);
+  await tick();
+  const old = a.requests.at(-1);
+  const next = a.loadStoryBatch("2", true, a.items[1]);
+  old.reply({items:[{aid:"old"}]});
+  await first;
+  assert.equal(a.state.storyFetching, true);
+  assert.equal(a.state.storyList.length, 1);
+  assert.equal(a.state.storyList[0].aid, "2");
+  a.state.view = "feed";
+  a.fire(140);
+  await next;
+  assert.equal(a.state.storyFetching, false);
+  assert.equal(a.requests.filter(r => r.url.startsWith("/api/story?")).length, 1);
+});
+
+test("a repeated story batch stops automatic refills and late results stay off other views", async () => {
+  const a = storySetup();
+  a.state.storyList = [a.items[0]];
+  const first = a.loadStoryBatch("1");
+  a.requests[0].reply({items:[a.items[0]]});
+  await first;
+  a.fire(180);
+  assert.equal(a.requests.length,1);
+  const retry = a.loadStoryBatch("1");
+  a.state.view = "feed";
+  a.requests[1].reply({items:[a.items[1]]});
+  await retry;
+  assert.equal(a.state.storyFetching, false);
+  assert.equal(a.state.storyList.length,1);
+});
+
 test("only contiguous playback time counts for preloading and auto music", () => {
   const a = storySetup();
   const {video, items} = a;
@@ -654,11 +1048,17 @@ test("early URL lookup leaves the decoder idle until the buffer is safe", async 
   const a = storySetup();
   a.video.buffered.end = () => 5.5;
   a.preloadUpcomingStories();
+  assert.equal(a.requests.length,0);
+  a.video.buffered.end = () => 6; // 1 s ahead of the playhead: URL lookup only.
+  a.flushStoryWork();
   assert.equal(a.requests.length,1);
   a.requests[0].reply({url:"next",mode:"mp4"});
   await tick();
   assert.equal(a.get("storyVideoAlt").src,undefined);
   a.video.buffered.end = () => 7;
+  a.flushStoryWork();
+  assert.equal(a.get("storyVideoAlt").src,undefined);
+  a.video.buffered.end = () => 9; // 4 s ahead: safe to start the standby decoder.
   a.flushStoryWork();
   assert.match(a.get("storyVideoAlt").src,/url=next/);
 });
@@ -938,4 +1338,129 @@ test("network settings distinguish the active connection from the next launch", 
   await save;
   assert.equal(btn["aria-checked"],"true");
   assert.match(a.get("setProxyDesc").textContent,/当前直连.*重新打开.*使用系统代理/);
+});
+
+test("downloads stop polling when idle and coalesce manual refreshes during a request", async () => {
+  const a = setup();
+  a.state.view = "downloads";
+  const pending = a.refreshDownloadsView();
+  a.refreshDownloadsView();
+  a.refreshDownloadsView();
+  assert.equal(a.requests.length, 1);
+  a.requests[0].reply({ active_count: 1, tasks: [{ id: "a", status: "queued" }] });
+  await tick();
+  assert.equal(a.requests.length, 2);
+  a.requests[1].reply({ active_count: 0, tasks: [] });
+  await pending;
+  assert.match(a.get("dlTaskList").innerHTML, /暂无下载任务/);
+  a.fire(800);
+  assert.equal(a.requests.length, 2);
+  assert.equal(a.timers.size, 0);
+});
+
+test("background downloads retry transient failures and notify completion once without rendering the list", async () => {
+  const a = setup();
+  a.state.view = "feed";
+  const task = { id: "a", title: "example", status: "downloading" };
+  const done = { active_count: 0, tasks: [{ ...task, status: "done" }] };
+  const first = a.refreshDownloadsView();
+  a.requests[0].reply({ active_count: 1, tasks: [task] });
+  await first;
+  assert.equal(a.get("dlNavBadge").textContent, "1");
+  a.fire(800);
+  a.fire(800);
+  assert.equal(a.requests.length, 2);
+  a.requests[1].fail();
+  await tick();
+  a.fire(2400);
+  a.requests[2].reply(done);
+  await tick();
+  assert.equal(a.get("dlTaskList").innerHTML, undefined);
+  assert.equal(a.get("toastContainer").children[0].textContent, "下载完成：example");
+  a.fire(800);
+  assert.equal(a.requests.length, 3);
+  a.state.view = "downloads";
+  const visible = a.refreshDownloadsView();
+  a.requests[3].reply(done);
+  await visible;
+  assert.match(a.get("dlTaskList").innerHTML, /example/);
+  assert.equal(a.get("toastContainer").children.length, 1);
+});
+
+test("download options and start responses belong to the modal that requested them", async () => {
+  const a = setup();
+  a.bindDownloadEvents();
+  const options = (cid, qn) => ({ cid, options: [{ label: String(qn), qn, mode: "video" }] });
+  const old = a.openDownloadModal({ aid: "1", cid: "11", ep_id: "" });
+  a.closeDownloadModal();
+  const current = a.openDownloadModal({ aid: "2", cid: "22", ep_id: "" });
+  a.requests[1].reply(options("22", 80));
+  await current;
+  a.requests[0].reply(options("11", 16));
+  await old;
+  const start = a.get("dlModalStartBtn").click();
+  assert.equal(a.requests[2].body.cid, "22");
+  assert.equal(a.requests[2].body.qn, 80);
+  a.closeDownloadModal();
+  const next = a.openDownloadModal({ aid: "2", cid: "23", ep_id: "" });
+  a.requests[2].reply({ id: "fast", title: "part 1" });
+  await start;
+  assert.equal(a.requests[4].url, "/api/download/list");
+  a.requests[4].reply({ active_count: 0, tasks: [{ id: "fast", title: "part 1", status: "done" }] });
+  a.requests[3].reply(options("23", 64));
+  await next;
+  assert.equal(a.get("toastContainer").children[1].textContent, "下载完成：part 1");
+  assert.equal(a.get("dlModalStartBtn").disabled, false);
+  assert.match(a.get("dlModalQualities").children[0].innerHTML, /64/);
+});
+
+test("QR responses cannot replace a newer code or restart polling after closing", async () => {
+  const a = setup();
+  a.window.renderQRCodeSVG = url => url;
+  const old = a.generateQr();
+  const current = a.generateQr();
+  a.requests[1].reply({ url: "new", auth_code: "new" });
+  await current;
+  a.requests[0].reply({ url: "old", auth_code: "old" });
+  await old;
+  assert.equal(a.get("qrBox").innerHTML, "new");
+  const last = a.generateQr();
+  a.closeLoginModal();
+  a.requests[2].reply({ url: "late", auth_code: "late" });
+  await last;
+  a.fire(2000);
+  assert.equal(a.state.qrTimer, null);
+  assert.equal(a.requests.length, 3);
+});
+
+test("QR polls never overlap, retry on failure and ignore success for a replaced code", async () => {
+  const a = setup();
+  a.window.renderQRCodeSVG = url => url;
+  const open = a.generateQr();
+  a.requests[0].reply({ url: "first", auth_code: "1" });
+  await open;
+  a.fire(2000);
+  a.fire(2000);
+  assert.equal(a.requests.length, 2);
+  a.requests[1].fail();
+  await tick();
+  a.fire(2000);
+  assert.match(a.requests[2].url, /auth_code=1$/);
+  const next = a.generateQr();
+  a.requests[3].reply({ url: "second", auth_code: "2" });
+  await next;
+  a.requests[2].reply({});
+  await tick();
+  assert.equal(a.requests.length, 4);
+  a.fire(2000);
+  assert.match(a.requests[4].url, /auth_code=2$/);
+  a.requests[4].reply({});
+  await tick();
+  assert.equal(a.requests[5].url, "/api/status");
+  a.requests[5].reply({ logged_in: true, mid: 42 });
+  await tick();
+  a.fire(450);
+  a.fire(2000);
+  assert.equal(a.requests.length, 7);
+  assert.match(a.requests[6].url, /^\/api\/feed\?.*login_event=1/);
 });

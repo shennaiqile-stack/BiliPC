@@ -37,6 +37,80 @@ class IntegrationTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_video_brief_only_fetches_playback_metadata(self):
+        view = {"aid": 123, "cid": 45, "pages": [{"cid": 45, "part": "P1"}]}
+        with patch.object(server.client, "_request_json", return_value={"code": 0, "data": view}) as remote:
+            data = json.loads(self.request("/api/video?bvid=BVtest&brief=1")[2])["data"]
+            remote.assert_called_once()
+            self.assertTrue(remote.call_args.args[0].endswith("/view"))
+            self.assertEqual(remote.call_args.kwargs["params"], {"bvid": "BVtest"})
+        self.assertEqual((data["aid"], data["cid"], data["pages"][0]["cid"]), ("123", "45", "45"))
+        self.assertEqual((data["tags"], data["related"]), ([], []))
+
+        view["rights"] = {"is_stein_gate": 1}
+        with patch.object(server.client, "_request_json", side_effect=[
+            {"code": 0, "data": view},
+            {"code": 0, "data": {"interaction": {"graph_version": 7}}},
+        ]) as remote:
+            interactive = json.loads(self.request("/api/video?aid=123&brief=1")[2])["data"]
+        self.assertTrue(interactive["is_interactive"])
+        self.assertEqual(interactive["graph_version"], 7)
+        self.assertTrue(remote.call_args.args[0].endswith("/x/player/v2"))
+
+    def test_related_route_matches_full_detail_and_filters_blocked_uploaders(self):
+        def remote(url, *, params, **kwargs):
+            self.assertEqual(params, {"aid": "123"})
+            if url.endswith("/view"):
+                return {"code": 0, "data": {"aid": 123}}
+            self.assertTrue(url.endswith("/archive/related"))
+            return {"code": 0, "data": [
+                {"aid": 1, "owner": {"mid": 99}},
+                {"aid": 2, "cid": 4, "owner": {"mid": 5, "name": "UP"}, "ctime": 12},
+            ]}
+
+        tags = [{"tag_name": "标签"}]
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(server, "BLOCKLIST", server.BlocklistManager(Path(folder))), \
+             patch.object(server.client, "_request_json", side_effect=remote) as api, \
+             patch.object(server.client, "get_video_tags", return_value=tags) as get_tags:
+            server.BLOCKLIST.add("up", mid="99")
+            full = json.loads(self.request("/api/video?aid=123")[2])["data"]
+            separate = json.loads(self.request("/api/video/related?aid=123")[2])
+            get_tags.assert_called_once_with("123")
+            self.assertEqual(api.call_count, 3)
+        self.assertEqual(full["tags"], tags)
+        self.assertEqual(separate, {"code": 0, "data": {"related": full["related"]}})
+        self.assertEqual([r["aid"] for r in full["related"]], ["2"])
+        item = full["related"][0]
+        self.assertEqual((item["cid"], item["up_id"], item["up_name"], item["pubdate"]), ("4", "5", "UP", 12))
+
+    def test_video_status_overlaps_independent_requests(self):
+        started = threading.Barrier(4, timeout=2)
+        results = {"like": 1, "coins": {"multiply": 2}, "favoured": {"favoured": True}, "relation": {"attribute": 6}}
+
+        def remote(url, *, params, **kwargs):
+            key = url.rsplit("/", 1)[-1]
+            self.assertEqual(params, {"fid": "8"} if key == "relation" else {"aid": "7"})
+            started.wait()  # No request can finish until the other three have started.
+            return {"code": 0, "data": results[key]}
+
+        with patch.object(server.client, "cookies", {"test": "1"}), \
+             patch.object(server.client, "_request_json", side_effect=remote):
+            data = json.loads(self.request("/api/video/status?aid=7&up_mid=8")[2])["data"]
+        self.assertEqual(data, {"liked": True, "coins": 2, "favoured": True, "following": True})
+
+    def test_video_status_skips_unavailable_checks(self):
+        with patch.object(server.client, "_request_json", return_value={"code": -1}) as remote:
+            with patch.object(server.client, "cookies", {}):
+                guest = server.client.get_video_user_status("7", "8")
+                remote.assert_not_called()
+            with patch.object(server.client, "cookies", {"test": "1"}):
+                result = server.client.get_video_user_status("7", "invalid")
+                self.assertEqual(remote.call_count, 3)
+                self.assertFalse(any(c.args[0].endswith("/relation") for c in remote.call_args_list))
+        self.assertEqual(result, guest)
+        self.assertEqual(guest["data"], {"liked": False, "coins": 0, "favoured": False, "following": False})
+
     def test_episode_fallback_preserves_episode_and_preview(self):
         with patch.object(server.client, "_request_json", side_effect=[
             {"code": 0, "result": {"dash": {}, "is_preview": 1}},
